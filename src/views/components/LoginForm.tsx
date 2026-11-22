@@ -5,6 +5,33 @@ interface LoginFormProps {
   savedUsername?: string;
 }
 
+let authTokenCache = '';
+
+async function getAuthToken(): Promise<string> {
+  if (authTokenCache) return authTokenCache;
+  try {
+    const res = await fetch('http://127.0.0.1:48080/api/auth/token');
+    if (res.ok) {
+      const data = await res.json();
+      if (data?.token) {
+        authTokenCache = data.token;
+        return authTokenCache;
+      }
+    }
+  } catch (_) {}
+  return '';
+}
+
+async function authFetch(url: string, options: RequestInit = {}): Promise<Response> {
+  const token = await getAuthToken();
+  const headers = new Headers(options.headers || {});
+  if (token) {
+    headers.set('X-Auth-Token', token);
+    headers.set('Authorization', `Bearer ${token}`);
+  }
+  return fetch(url, { ...options, headers });
+}
+
 export const LoginForm: React.FC<LoginFormProps> = ({ onLoginSuccess, savedUsername = '' }) => {
   const [authTab, setAuthTab] = useState<'unified' | 'qrcode' | 'legacy'>('unified');
   const [username, setUsername] = useState(savedUsername);
@@ -14,21 +41,26 @@ export const LoginForm: React.FC<LoginFormProps> = ({ onLoginSuccess, savedUsern
   const [errorMsg, setErrorMsg] = useState('');
   const [showPassword, setShowPassword] = useState(false);
 
-  // 本地硬件加密记住的凭据与快捷填入
-  const [savedCreds, setSavedCreds] = useState<{ username: string; password?: string; authType?: string; studentName?: string } | null>(null);
+  // 本地硬件加密记住的凭据（安全脱敏规范：严禁回显或存储明文密码，仅依据 hasSaved 状态判定）
+  const [savedCreds, setSavedCreds] = useState<{
+    hasSaved: boolean;
+    username: string;
+    authType?: string;
+    studentName?: string;
+  } | null>(null);
   const [autoFillTip, setAutoFillTip] = useState('');
 
-  // 挂载时拉取本地已保存的密码凭据
+  // 挂载时拉取本地已保存的账号凭据状态（脱敏接口：不回传 password 字段）
   useEffect(() => {
     async function loadSaved() {
       try {
-        const resp = await fetch('http://127.0.0.1:48080/api/auth/saved-credentials');
+        const resp = await authFetch('http://127.0.0.1:48080/api/auth/saved-credentials');
         if (resp.ok) {
           const d = await resp.json();
-          if (d.hasSaved && d.username && d.password) {
+          if (d.hasSaved && d.username) {
             setSavedCreds(d);
             setUsername(d.username);
-            setPassword(d.password);
+            setPassword(''); // 密码已脱敏，前端不持有也不填充明文密码
             if (d.authType === 'legacy_urp') {
               setAuthTab('legacy');
             } else {
@@ -41,14 +73,35 @@ export const LoginForm: React.FC<LoginFormProps> = ({ onLoginSuccess, savedUsern
     loadSaved();
   }, []);
 
-  const handleAutoFill = () => {
-    if (savedCreds) {
-      setUsername(savedCreds.username);
-      if (savedCreds.password) setPassword(savedCreds.password);
-      if (savedCreds.authType === 'legacy_urp') setAuthTab('legacy');
-      else setAuthTab('unified');
-      setAutoFillTip('已快捷填入已保存的凭据');
-      setTimeout(() => setAutoFillTip(''), 3000);
+  // 使用后台已加密保存的凭据一键免密快捷登录
+  const handleQuickLogin = async () => {
+    if (!savedCreds?.username) return;
+    setLoading(true);
+    setErrorMsg('');
+    setAutoFillTip('');
+
+    try {
+      const authType = savedCreds.authType || (authTab === 'legacy' ? 'legacy_urp' : 'unified_sso');
+      const resp = await authFetch('http://127.0.0.1:48080/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          use_saved: true,
+          username: savedCreds.username,
+          authType,
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        setErrorMsg(data.detail || '快捷免密登录失败，请尝试重新输入密码');
+      } else {
+        setAutoFillTip('快捷登录成功');
+        onLoginSuccess(data.studentName || savedCreds.username);
+      }
+    } catch (err: any) {
+      setErrorMsg(`连接本地服务失败: ${err.message}，请确认本地 Python 后端已启动。`);
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -64,7 +117,7 @@ export const LoginForm: React.FC<LoginFormProps> = ({ onLoginSuccess, savedUsern
     setQrStatusText('正在获取统一认证动态二维码...');
     setErrorMsg('');
     try {
-      const resp = await fetch('http://127.0.0.1:48080/api/auth/qrcode/new');
+      const resp = await authFetch('http://127.0.0.1:48080/api/auth/qrcode/new');
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.detail || '获取二维码失败');
       setQrCodeData(data);
@@ -81,7 +134,7 @@ export const LoginForm: React.FC<LoginFormProps> = ({ onLoginSuccess, savedUsern
     if (pollTimerRef.current) clearInterval(pollTimerRef.current);
     pollTimerRef.current = setInterval(async () => {
       try {
-        const resp = await fetch(`http://127.0.0.1:48080/api/auth/qrcode/status?code=${encodeURIComponent(code)}`);
+        const resp = await authFetch(`http://127.0.0.1:48080/api/auth/qrcode/status?code=${encodeURIComponent(code)}`);
         const data = await resp.json();
         if (data.status === 'SUCCESS') {
           clearInterval(pollTimerRef.current);
@@ -110,7 +163,13 @@ export const LoginForm: React.FC<LoginFormProps> = ({ onLoginSuccess, savedUsern
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!username || !password) {
+    const canUseSaved = Boolean(
+      savedCreds?.hasSaved &&
+      (!password || password.trim() === '') &&
+      (!username || username === savedCreds.username)
+    );
+
+    if (!canUseSaved && (!username || !password)) {
       setErrorMsg('请输入学号和密码');
       return;
     }
@@ -119,19 +178,32 @@ export const LoginForm: React.FC<LoginFormProps> = ({ onLoginSuccess, savedUsern
 
     try {
       const authType = authTab === 'unified' ? 'unified_sso' : 'legacy_urp';
-      const resp = await fetch('http://127.0.0.1:48080/api/auth/login', {
+      const payload = canUseSaved
+        ? {
+            use_saved: true,
+            username: savedCreds?.username || username,
+            authType: savedCreds?.authType || authType,
+          }
+        : { username, password, authType, remember };
+
+      const resp = await authFetch('http://127.0.0.1:48080/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username, password, authType, remember }),
+        body: JSON.stringify(payload),
       });
       const data = await resp.json();
       if (!resp.ok) {
         setErrorMsg(data.detail || '认证失败，请检查账号密码');
       } else {
         if (remember) {
-          setSavedCreds({ username, password, authType, studentName: data.studentName || username });
+          setSavedCreds({
+            hasSaved: true,
+            username: username || savedCreds?.username || '',
+            authType,
+            studentName: data.studentName || username,
+          });
         }
-        onLoginSuccess(data.studentName || username);
+        onLoginSuccess(data.studentName || username || savedCreds?.username || '');
       }
     } catch (err: any) {
       setErrorMsg(`连接本地服务失败: ${err.message}，请确认本地 Python 后端已启动。`);
@@ -144,11 +216,11 @@ export const LoginForm: React.FC<LoginFormProps> = ({ onLoginSuccess, savedUsern
     <div className="scu-card" style={{ marginTop: '20px', padding: '20px' }}>
       <h3 style={{ margin: '0 0 8px 0', fontSize: '16px', fontWeight: 600 }}>四川大学统一身份认证接入</h3>
       <p style={{ fontSize: '12px', color: 'var(--scu-text-sub)', marginBottom: '16px', lineHeight: 1.5 }}>
-        通过统一认证中枢，一次登录即可全量打通综合教务处与宿舍电费系统，本地硬件加密存储，支持记住密码与快捷自动填入。
+        通过统一认证中枢，一次登录即可全量打通综合教务处与宿舍电费系统，本地硬件加密存储，支持凭据脱敏安全记住与一键快捷免密登录。
       </p>
 
-      {/* 记住密码快捷填入胶囊条 */}
-      {savedCreds && (
+      {/* 记住凭据快捷免密登录胶囊条 */}
+      {savedCreds?.hasSaved && (
         <div style={{
           display: 'flex',
           alignItems: 'center',
@@ -162,23 +234,25 @@ export const LoginForm: React.FC<LoginFormProps> = ({ onLoginSuccess, savedUsern
         }}>
           <div>
             <span>已安全记住本设备凭据: <strong>{savedCreds.username}</strong></span>
+            <span style={{ color: '#10b981', marginLeft: '6px', fontSize: '11px' }}>(安全脱敏保护)</span>
             {autoFillTip && <span style={{ color: '#10b981', marginLeft: '6px' }}>✓ {autoFillTip}</span>}
           </div>
           <button
             type="button"
-            onClick={handleAutoFill}
+            disabled={loading}
+            onClick={handleQuickLogin}
             style={{
-              padding: '3px 8px',
+              padding: '4px 10px',
               fontSize: '11px',
               borderRadius: '4px',
               border: '1px solid rgba(16, 185, 129, 0.4)',
-              background: 'transparent',
+              background: 'rgba(16, 185, 129, 0.1)',
               color: '#10b981',
               cursor: 'pointer',
               fontWeight: 600
             }}
           >
-            快捷填入
+            {loading ? '正在登录...' : '快捷免密登录'}
           </button>
         </div>
       )}
@@ -233,7 +307,11 @@ export const LoginForm: React.FC<LoginFormProps> = ({ onLoginSuccess, savedUsern
               <input
                 className="scu-input"
                 type={showPassword ? 'text' : 'password'}
-                placeholder="统一身份认证平台密码 (id.scu.edu.cn)"
+                placeholder={
+                  savedCreds?.hasSaved && savedCreds.username === username
+                    ? '已安全记住凭据 (留空直接使用已保存凭据登录)'
+                    : '统一身份认证平台密码 (id.scu.edu.cn)'
+                }
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 style={{ paddingRight: '40px' }}
@@ -270,7 +348,7 @@ export const LoginForm: React.FC<LoginFormProps> = ({ onLoginSuccess, savedUsern
               onChange={(e) => setRemember(e.target.checked)}
             />
             <label htmlFor="rememberMe" style={{ fontSize: '12px', color: 'var(--scu-text-sub)', cursor: 'pointer' }}>
-              记住密码并在本地硬件安全加密存储（下次自动快捷填入）
+              记住密码并在本地硬件安全加密存储（脱敏保护，下次支持一键免密快捷登录）
             </label>
           </div>
 
@@ -329,7 +407,11 @@ export const LoginForm: React.FC<LoginFormProps> = ({ onLoginSuccess, savedUsern
               <input
                 className="scu-input"
                 type={showPassword ? 'text' : 'password'}
-                placeholder="四川大学综合教务系统独立密码"
+                placeholder={
+                  savedCreds?.hasSaved && savedCreds.username === username
+                    ? '已安全记住凭据 (留空直接使用已保存凭据登录)'
+                    : '四川大学综合教务系统独立密码'
+                }
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 style={{ paddingRight: '40px' }}

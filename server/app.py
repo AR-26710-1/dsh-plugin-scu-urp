@@ -52,6 +52,12 @@ from pydantic import BaseModel
 from typing import Optional, List, Dict, Any
 
 from crypto_store import CredentialStore
+from auth_security import (
+    SecurityAuthMiddleware,
+    require_auth_token,
+    get_secret_token,
+    verify_token,
+)
 from urp_client import SCUUrpClient
 from ele_client import ele_client
 from wfw_client import wfw_client
@@ -147,6 +153,9 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="SCU URP & Electricity Harness Bridge", version="2.0.0", lifespan=lifespan)
 
+# 注册全局安全鉴权中间件 (先注册鉴权中间件，再注册 CORSMiddleware，确保 CORS 覆盖包括 401 在内的所有响应)
+app.add_middleware(SecurityAuthMiddleware)
+
 # 启用 CORS 允许 Harness 客户端跨域访问
 app.add_middleware(
     CORSMiddleware,
@@ -158,10 +167,49 @@ app.add_middleware(
 
 
 class LoginRequest(BaseModel):
-    username: str
-    password: str
-    authType: str = "unified_sso"  # "unified_sso" (统一认证，推荐) | "legacy_urp" (教务独立密码)
-    remember: bool = True
+    username: Optional[str] = ""
+    password: Optional[str] = ""
+    authType: Optional[str] = "unified_sso"  # "unified_sso" (统一认证，推荐) | "legacy_urp" (教务独立密码)
+    remember: Optional[bool] = True
+    use_saved: Optional[bool] = False
+    useSaved: Optional[bool] = False
+
+
+@app.get("/api/health")
+async def get_health():
+    """轻量健康检查端点 (免鉴权)"""
+    return {"status": "ok", "service": "scu-urp-bridge", "version": "2.0.0"}
+
+
+@app.get("/api/auth/token")
+async def get_auth_token_endpoint(request: Request):
+    """
+    本地客户端鉴权 Token 引导获取端点 (免鉴权，但严格实施来源安全隔离)
+    仅允许同机本地请求 (127.0.0.1/localhost) 及受信任的本地 Webview 来源，阻断任何第三方网站跨域窃取
+    """
+    client_host = request.client.host if request.client else ""
+    origin = request.headers.get("origin", "")
+
+    if origin:
+        lower_origin = origin.lower()
+        trusted_prefixes = (
+            "http://localhost",
+            "http://127.0.0.1",
+            "https://localhost",
+            "https://127.0.0.1",
+            "null",
+            "cordis://",
+            "vscode-webview://",
+            "devtools://",
+            "app://",
+        )
+        if not any(lower_origin.startswith(pref) for pref in trusted_prefixes):
+            raise HTTPException(status_code=403, detail="Forbidden: 仅允许本地可信源请求此接口")
+
+    if client_host and client_host not in ("127.0.0.1", "::1", "localhost", "testclient"):
+        raise HTTPException(status_code=403, detail="Forbidden: 仅允许本地回环地址请求此接口")
+
+    return {"token": get_secret_token()}
 
 
 @app.get("/api/status")
@@ -191,22 +239,28 @@ async def get_status():
 
 @app.get("/api/auth/saved-credentials")
 async def get_saved_credentials():
-    """读取本地基于硬件特征加密安全保存的账号凭据，供前端快捷填入"""
+    """读取本地基于硬件特征加密安全保存的账号凭据状态（安全脱敏规范：严禁回传明文 password 字段）"""
     creds = cred_store.load_credentials()
     if not creds:
-        return {"hasSaved": False, "username": "", "password": "", "authType": "unified_sso", "studentName": ""}
+        return {
+            "hasSaved": False,
+            "username": "",
+            "studentName": "",
+            "authType": "unified_sso"
+        }
 
     username = creds.get("username", "")
     password = creds.get("password", "")
+    cookies = creds.get("cookies", {})
     auth_type = creds.get("authType", "unified_sso")
     student_name = creds.get("studentName", "")
+    has_saved = bool(username and (password or cookies))
 
     return {
-        "hasSaved": bool(username and password),
-        "username": username,
-        "password": password,
-        "authType": auth_type,
-        "studentName": student_name
+        "hasSaved": has_saved,
+        "username": username if has_saved else "",
+        "studentName": student_name if has_saved else "",
+        "authType": auth_type
     }
 
 
@@ -276,16 +330,40 @@ async def check_sso_qrcode_status(code: str = Query(..., description="临时二�
 async def login_api(req: LoginRequest):
     """
     多模态统一登录接口：
-    1. 默认 authType="unified_sso" (统一身份认证，国密 SM2 + 本地自动识别验证码，一键打通教务与电费)
-    2. 可选 authType="legacy_urp" (教务系统原生独立密码，兼容旧习惯)
+    1. 支持后台凭据委托登录 (use_saved: true)：直接调取本地加密凭据完成认证，前端不接触明文密码
+    2. 默认 authType="unified_sso" (统一身份认证，国密 SM2 + 本地自动识别验证码，一键打通教务与电费)
+    3. 可选 authType="legacy_urp" (教务系统原生独立密码，兼容旧习惯)
     """
-    username = req.username.strip()
-    password = req.password.strip()
+    use_saved = bool(req.use_saved or req.useSaved)
+    username = (req.username or "").strip()
+    password = (req.password or "").strip()
+    auth_type = req.authType or "unified_sso"
+    remember = req.remember if req.remember is not None else True
+
+    if use_saved:
+        creds = cred_store.load_credentials()
+        if not creds:
+            raise HTTPException(status_code=400, detail="未找到本地已保存的登录凭据，请手动输入学号和密码")
+
+        saved_user = (creds.get("username") or "").strip()
+        if username and saved_user and username != saved_user:
+            raise HTTPException(status_code=400, detail=f"请求学号 ({username}) 与已保存凭据学号 ({saved_user}) 不一致")
+        username = username or saved_user
+
+        saved_pwd = (creds.get("password") or "").strip()
+        if not saved_pwd:
+            raise HTTPException(status_code=400, detail="本地保存的凭据中未包含密码，请手动输入密码登录")
+        password = saved_pwd
+
+        if not req.authType or req.authType == "unified_sso":
+            auth_type = creds.get("authType") or "unified_sso"
+        else:
+            auth_type = req.authType
 
     if not username or not password:
         raise HTTPException(status_code=400, detail="学号或密码不能为空")
 
-    if req.authType == "unified_sso":
+    if auth_type == "unified_sso":
         try:
             # 1. 登录统一认证并换取 access_token
             access_token = auth_hub.login_by_password(username, password)
@@ -304,7 +382,7 @@ async def login_api(req: LoginRequest):
             student_name = client.student_name or ele_client.cus_name or username
 
             # 4. 记住凭据 (硬件特征加密保存)
-            if req.remember:
+            if remember:
                 cred_store.save_credentials(
                     username=username,
                     password=password,
@@ -331,14 +409,14 @@ async def login_api(req: LoginRequest):
         except Exception as e:
             raise HTTPException(status_code=500, detail=f"统一身份认证系统通信异常: {str(e)}")
 
-    elif req.authType == "legacy_urp":
+    elif auth_type == "legacy_urp":
         # 原教务处独立密码通道 (向后兼容)
         client.update_credentials(username, password)
         ok, msg = client.login()
         if not ok:
             raise HTTPException(status_code=400, detail=f"教务系统原生登录失败: {msg}")
 
-        if req.remember:
+        if remember:
             cred_store.save_credentials(
                 username=username,
                 password=password,
@@ -360,7 +438,7 @@ async def login_api(req: LoginRequest):
         }
 
     else:
-        raise HTTPException(status_code=400, detail=f"不支持的认证类型: {req.authType}")
+        raise HTTPException(status_code=400, detail=f"不支持的认证类型: {auth_type}")
 
 
 @app.post("/api/logout")

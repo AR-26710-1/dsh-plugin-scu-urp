@@ -35,6 +35,9 @@ ENV/
 
 # Local sensitive credentials & store
 .credentials.json
+.auth_secret
+server/.auth_secret
+*.auth_secret
 .session.cache
 *.secret
 ele_session.json

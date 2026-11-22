@@ -14,6 +14,44 @@ window.__ModuleLoader__.load({
 
     const SERVICE_URL = 'http://127.0.0.1:48080'
 
+    // ================== 本地 API 安全鉴权 Token 统一拦截与注入 ==================
+    let localAuthToken = ''
+    async function getAuthToken() {
+      if (localAuthToken) return localAuthToken
+      try {
+        const res = await originalFetch(`${SERVICE_URL}/api/auth/token`)
+        if (res.ok) {
+          const d = await res.json()
+          if (d && d.token) {
+            localAuthToken = d.token
+            return localAuthToken
+          }
+        }
+      } catch (_) {}
+      return ''
+    }
+
+    const originalFetch = (typeof window !== 'undefined' && window.fetch) ? window.fetch.bind(window) : fetch
+    const fetch = async (url, options = {}) => {
+      if (typeof url === 'string' && url.startsWith(SERVICE_URL) && !url.includes('/api/auth/token')) {
+        const token = await getAuthToken()
+        if (token) {
+          let headers = options.headers
+          if (headers && typeof headers.set === 'function') {
+            headers = new Headers(headers)
+            headers.set('X-Auth-Token', token)
+            headers.set('Authorization', `Bearer ${token}`)
+          } else {
+            headers = { ...(headers || {}) }
+            headers['X-Auth-Token'] = token
+            headers['Authorization'] = `Bearer ${token}`
+          }
+          return originalFetch(url, { ...options, headers })
+        }
+      }
+      return originalFetch(url, options)
+    }
+
     // ================== 原生自适应样式定义 (无大红、完全跟随 DSH 主题 Token) ==================
     const S = {
       page: {
@@ -11143,17 +11181,17 @@ window.__ModuleLoader__.load({
       const [qrStatusText, setQrStatusText] = useState('')
       const pollTimerRef = useRef(null)
 
-      // 挂载时拉取本地基于硬件加密保存的凭据并自动快捷预填
+      // 挂载时拉取本地基于硬件加密保存的凭据并自动快捷预填 (安全脱敏：不回显明文密码)
       useEffect(() => {
         async function loadSavedCredentials() {
           try {
             const resp = await fetch(`${SERVICE_URL}/api/auth/saved-credentials`)
             if (resp.ok) {
               const d = await resp.json()
-              if (d.hasSaved && d.username && d.password) {
+              if (d.hasSaved && d.username) {
                 setSavedCreds(d)
                 setUsername(d.username)
-                setPassword(d.password)
+                setPassword('')
                 if (d.authType === 'legacy_urp') {
                   setAuthTab('legacy')
                 } else {
@@ -11166,15 +11204,29 @@ window.__ModuleLoader__.load({
         loadSavedCredentials()
       }, [])
 
-      // 一键快捷重新填入已记住的凭据
-      const handleAutoFill = () => {
-        if (savedCreds) {
-          setUsername(savedCreds.username)
-          setPassword(savedCreds.password)
-          if (savedCreds.authType === 'legacy_urp') setAuthTab('legacy')
-          else setAuthTab('unified')
-          setAutoFillTip('已快捷填入已保存的凭据')
-          setTimeout(() => setAutoFillTip(''), 3000)
+      // 一键快捷免密登录 (无需前端获取或回传明文密码，后端加载加密凭据)
+      const handleQuickLogin = async () => {
+        if (!savedCreds || !savedCreds.username) return
+        setSubmitting(true)
+        setMsg({ text: '', isError: false })
+        try {
+          const authType = savedCreds.authType || (authTab === 'legacy' ? 'legacy_urp' : 'unified_sso')
+          const resp = await fetch(`${SERVICE_URL}/api/auth/login`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ use_saved: true, username: savedCreds.username, authType }),
+          })
+          const d = await resp.json()
+          if (!resp.ok) {
+            setMsg({ text: d.detail || '快捷免密登录失败，请尝试重新输入密码', isError: true })
+          } else {
+            setMsg({ text: d.message || '快捷免密登录成功！', isError: false })
+            onLoginSuccess(d.studentName || savedCreds.username)
+          }
+        } catch (err) {
+          setMsg({ text: `连接本地服务失败: ${err.message}`, isError: true })
+        } finally {
+          setSubmitting(false)
         }
       }
 
@@ -11234,20 +11286,29 @@ window.__ModuleLoader__.load({
         }
       }, [authTab, fetchNewQrCode])
 
-      // 统一表单登录处理
+      // 统一表单登录处理 (支持使用已保存加密凭据免密委托登录)
       const handleLogin = async (e) => {
         e.preventDefault()
-        if (!username || !password) {
+        const canUseSaved = Boolean(
+          savedCreds && savedCreds.hasSaved &&
+          (!password || password.trim() === '') &&
+          (!username || username === savedCreds.username)
+        )
+        if (!canUseSaved && (!username || !password)) {
           return setMsg({ text: '请填写学号与密码', isError: true })
         }
         setSubmitting(true)
         setMsg({ text: '', isError: false })
         try {
           const authType = authTab === 'unified' ? 'unified_sso' : 'legacy_urp'
+          const payload = canUseSaved
+            ? { use_saved: true, username: savedCreds?.username || username, authType: savedCreds?.authType || authType }
+            : { username, password, authType, remember }
+
           const resp = await fetch(`${SERVICE_URL}/api/auth/login`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ username, password, authType, remember }),
+            body: JSON.stringify(payload),
           })
           const d = await resp.json()
           if (!resp.ok) {
@@ -11255,9 +11316,9 @@ window.__ModuleLoader__.load({
           } else {
             setMsg({ text: d.message || '登录成功！已基于主机密钥加密保存凭据。', isError: false })
             if (remember) {
-              setSavedCreds({ username, password, authType, studentName: d.studentName || username })
+              setSavedCreds({ hasSaved: true, username: username || savedCreds?.username || '', authType, studentName: d.studentName || username })
             }
-            onLoginSuccess(d.studentName || username)
+            onLoginSuccess(d.studentName || username || savedCreds?.username || '')
           }
         } catch (err) {
           setMsg({ text: `连接本地服务失败: ${err.message}`, isError: true })
@@ -11343,8 +11404,8 @@ window.__ModuleLoader__.load({
             h('h3', { style: { margin: 0, fontSize: '16px', fontWeight: 600 } }, '四川大学统一身份认证')
           ),
 
-          // 记住密码快捷填入胶囊条
-          savedCreds && h('div', {
+          // 记住密码快捷登录胶囊条 (安全脱敏：严禁回传明文密码，支持一键免密委托登录)
+          savedCreds && savedCreds.hasSaved && h('div', {
             style: {
               display: 'flex',
               alignItems: 'center',
@@ -11360,6 +11421,7 @@ window.__ModuleLoader__.load({
             h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
               h(KeyIcon, { size: 14, style: { color: '#10b981' } }),
               h('span', null, `已记住账号: `, h('strong', { style: { fontWeight: 600 } }, savedCreds.username)),
+              h('span', { style: { color: '#10b981', fontSize: '11px', marginLeft: '4px' } }, '(脱敏保护)'),
               autoFillTip && h('span', { style: { color: '#10b981', fontWeight: 500, marginLeft: '4px' } }, `✓ ${autoFillTip}`)
             ),
             h('button', {
@@ -11373,8 +11435,9 @@ window.__ModuleLoader__.load({
                 background: 'rgba(16, 185, 129, 0.05)',
                 fontWeight: 600,
               },
-              onClick: handleAutoFill,
-            }, '快捷填入')
+              disabled: submitting,
+              onClick: handleQuickLogin,
+            }, submitting ? '正在登录...' : '快捷免密登录')
           ),
 
           // 提示消息
@@ -11443,7 +11506,9 @@ window.__ModuleLoader__.load({
               h('input', {
                 style: { ...S.input, marginBottom: 0, paddingRight: '42px' },
                 type: showPassword ? 'text' : 'password',
-                placeholder: '四川大学统一身份认证密码',
+                placeholder: (savedCreds && savedCreds.hasSaved && savedCreds.username === username)
+                  ? '已安全记住凭据 (留空直接使用已保存凭据登录)'
+                  : '四川大学统一身份认证密码',
                 value: password,
                 onChange: (e) => setPassword(e.target.value),
               }),
@@ -11475,7 +11540,7 @@ window.__ModuleLoader__.load({
                 checked: remember,
                 onChange: (e) => setRemember(e.target.checked),
               }),
-              '记住账号与密码'
+              '记住账号与密码 (安全脱敏存储，支持一键免密快捷登录)'
             ),
             h('div', { style: { display: 'flex', gap: '10px' } },
               h('button', {
@@ -11554,7 +11619,9 @@ window.__ModuleLoader__.load({
               h('input', {
                 style: { ...S.input, marginBottom: 0, paddingRight: '42px' },
                 type: showPassword ? 'text' : 'password',
-                placeholder: '四川大学综合教务处独立密码',
+                placeholder: (savedCreds && savedCreds.hasSaved && savedCreds.username === username)
+                  ? '已安全记住凭据 (留空直接使用已保存凭据登录)'
+                  : '四川大学综合教务处独立密码',
                 value: password,
                 onChange: (e) => setPassword(e.target.value),
               }),

@@ -36,13 +36,39 @@ export function apply(ctx, config) {
   const serviceUrl = config?.serviceUrl || 'http://127.0.0.1:48080'
   const autoStart = config?.autoStartServer !== false
 
+  function getAuthToken() {
+    try {
+      const p1 = path.resolve(__dirname, 'server', '.auth_secret')
+      if (fs.existsSync(p1)) {
+        const t = fs.readFileSync(p1, 'utf-8').trim()
+        if (t) return t
+      }
+      const p2 = path.resolve(__dirname, '.auth_secret')
+      if (fs.existsSync(p2)) {
+        const t = fs.readFileSync(p2, 'utf-8').trim()
+        if (t) return t
+      }
+    } catch (_) {}
+    return ''
+  }
+
+  function authFetch(url, options = {}) {
+    const token = getAuthToken()
+    const headers = { ...(options.headers || {}) }
+    if (token) {
+      headers['X-Auth-Token'] = token
+      headers['Authorization'] = `Bearer ${token}`
+    }
+    return fetch(url, { ...options, headers })
+  }
+
   // 0. 自动托管：如果后台服务未运行，则静默自动拉起 Python 后端独立守护进程
   if (autoStart) {
     let daemonSpawned = false
 
     async function isServiceAlive() {
       try {
-        const res = await fetch(`${serviceUrl}/api/status`, { signal: AbortSignal.timeout(1000) })
+        const res = await authFetch(`${serviceUrl}/api/status`, { signal: AbortSignal.timeout(1000) })
         return res.ok
       } catch (_) {
         return false
@@ -195,7 +221,7 @@ export function apply(ctx, config) {
     },
     async execute(args) {
       try {
-        const resp = await fetch(`${serviceUrl}/api/schedule`)
+        const resp = await authFetch(`${serviceUrl}/api/schedule`)
         if (!resp.ok) {
           const err = await resp.json().catch(() => ({}))
           return { success: false, error: err.detail || `HTTP ${resp.status}` }
@@ -267,7 +293,7 @@ export function apply(ctx, config) {
     },
     async execute(args = {}) {
       try {
-        const resp = await fetch(`${serviceUrl}/api/grades`)
+        const resp = await authFetch(`${serviceUrl}/api/grades`)
         if (!resp.ok) {
           const err = await resp.json().catch(() => ({}))
           return { success: false, error: err.detail || `HTTP ${resp.status}` }
@@ -331,7 +357,7 @@ export function apply(ctx, config) {
     },
     async execute() {
       try {
-        const resp = await fetch(`${serviceUrl}/api/exams`)
+        const resp = await authFetch(`${serviceUrl}/api/exams`)
         if (!resp.ok) {
           const err = await resp.json().catch(() => ({}))
           return { success: false, error: err.detail || `HTTP ${resp.status}` }
@@ -391,7 +417,7 @@ export function apply(ctx, config) {
         const query = new URLSearchParams()
         if (args.startDate) query.set('startDate', args.startDate)
         if (typeof args.alarmMinutes === 'number') query.set('alarmMinutes', args.alarmMinutes.toString())
-        const resp = await fetch(`${serviceUrl}/api/schedule/export-ics?${query.toString()}`)
+        const resp = await authFetch(`${serviceUrl}/api/schedule/export-ics?${query.toString()}`)
         if (!resp.ok) {
           const err = await resp.json().catch(() => ({}))
           return { success: false, error: err.detail || `HTTP ${resp.status}` }
@@ -483,7 +509,7 @@ export function apply(ctx, config) {
         if (args.onlyFreeNow) query.set('onlyFreeNow', 'true')
         if (typeof args.minCapacity === 'number') query.set('minCapacity', args.minCapacity.toString())
 
-        const resp = await fetch(`${serviceUrl}/api/classrooms/free?${query.toString()}`)
+        const resp = await authFetch(`${serviceUrl}/api/classrooms/free?${query.toString()}`)
         if (!resp.ok) {
           const err = await resp.json().catch(() => ({}))
           return { success: false, error: err.detail || `HTTP ${resp.status}` }
@@ -531,7 +557,7 @@ export function apply(ctx, config) {
     },
     async execute() {
       try {
-        const resp = await fetch(`${serviceUrl}/api/program/scheme`)
+        const resp = await authFetch(`${serviceUrl}/api/program/scheme`)
         if (!resp.ok) {
           const err = await resp.json().catch(() => ({}))
           return { success: false, error: err.detail || `HTTP ${resp.status}` }
@@ -589,7 +615,7 @@ export function apply(ctx, config) {
     },
     async execute() {
       try {
-        const resp = await fetch(`${serviceUrl}/api/electricity/status`)
+        const resp = await authFetch(`${serviceUrl}/api/electricity/status`)
         if (!resp.ok) {
           const err = await resp.json().catch(() => ({}))
           return { success: false, error: err.detail || `HTTP ${resp.status}` }
@@ -653,7 +679,7 @@ export function apply(ctx, config) {
     async execute(args = {}) {
       try {
         const days = args.days || 14
-        const resp = await fetch(`${serviceUrl}/api/electricity/history?days=${days}`)
+        const resp = await authFetch(`${serviceUrl}/api/electricity/history?days=${days}`)
         if (!resp.ok) {
           const err = await resp.json().catch(() => ({}))
           return { success: false, error: err.detail || `HTTP ${resp.status}` }
@@ -715,7 +741,7 @@ export function apply(ctx, config) {
     },
     async execute(args) {
       try {
-        const resp = await fetch(`${serviceUrl}/api/electricity/recharge`, {
+        const resp = await authFetch(`${serviceUrl}/api/electricity/recharge`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -801,7 +827,7 @@ export function apply(ctx, config) {
     async execute(args = {}) {
       try {
         const refreshParam = args.refresh ? '?refresh=true' : ''
-        const resp = await fetch(`${serviceUrl}/api/wfw/card/status${refreshParam}`)
+        const resp = await authFetch(`${serviceUrl}/api/wfw/card/status${refreshParam}`)
         if (!resp.ok) {
           const err = await resp.json().catch(() => ({}))
           return { success: false, error: err.detail || `HTTP ${resp.status}` }
@@ -866,7 +892,7 @@ export function apply(ctx, config) {
     async execute(args = {}) {
       try {
         const refreshParam = args.refresh ? '?refresh=true' : ''
-        const resp = await fetch(`${serviceUrl}/api/wfw/card/bookkeeping${refreshParam}`)
+        const resp = await authFetch(`${serviceUrl}/api/wfw/card/bookkeeping${refreshParam}`)
         if (!resp.ok) {
           const err = await resp.json().catch(() => ({}))
           return { success: false, error: err.detail || `HTTP ${resp.status}` }
@@ -932,7 +958,7 @@ export function apply(ctx, config) {
     async execute(args = {}) {
       try {
         const refreshParam = args.refresh ? '?refresh=true' : ''
-        const resp = await fetch(`${serviceUrl}/api/wfw/network/status${refreshParam}`)
+        const resp = await authFetch(`${serviceUrl}/api/wfw/network/status${refreshParam}`)
         if (!resp.ok) {
           const err = await resp.json().catch(() => ({}))
           return { success: false, error: err.detail || `HTTP ${resp.status}` }
@@ -991,7 +1017,7 @@ export function apply(ctx, config) {
       }
       try {
         const cleanMac = args.deviceId.replace(/[:-]/g, '').toUpperCase().trim()
-        const resp = await fetch(`${serviceUrl}/api/wfw/network/offline`, {
+        const resp = await authFetch(`${serviceUrl}/api/wfw/network/offline`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ deviceId: cleanMac, ip: args.ip || '' }),
@@ -1061,7 +1087,7 @@ export function apply(ctx, config) {
       try {
         const kw = args.keyword ? encodeURIComponent(args.keyword.trim()) : ''
         const url = kw ? `${serviceUrl}/api/wfw/apps/search?keyword=${kw}` : `${serviceUrl}/api/wfw/apps/all`
-        const resp = await fetch(url)
+        const resp = await authFetch(url)
         if (!resp.ok) {
           const err = await resp.json().catch(() => ({}))
           return { success: false, error: err.detail || `HTTP ${resp.status}` }
@@ -1125,7 +1151,7 @@ export function apply(ctx, config) {
     },
     async execute() {
       try {
-        const resp = await fetch(`${serviceUrl}/api/wfw/bus/schedule`)
+        const resp = await authFetch(`${serviceUrl}/api/wfw/bus/schedule`)
         if (!resp.ok) {
           const err = await resp.json().catch(() => ({}))
           return { success: false, error: err.detail || `HTTP ${resp.status}` }
@@ -1191,7 +1217,7 @@ export function apply(ctx, config) {
     async execute(args = {}) {
       try {
         const sidParam = args.student_id ? `?student_id=${encodeURIComponent(args.student_id.trim())}` : ''
-        const resp = await fetch(`${serviceUrl}/api/wfw/card/lost_found${sidParam}`)
+        const resp = await authFetch(`${serviceUrl}/api/wfw/card/lost_found${sidParam}`)
         if (!resp.ok) {
           const err = await resp.json().catch(() => ({}))
           return { success: false, error: err.detail || `HTTP ${resp.status}` }
@@ -1243,7 +1269,7 @@ export function apply(ctx, config) {
     async execute(args = {}) {
       try {
         const refreshParam = args.refresh ? '?refresh=true' : ''
-        const resp = await fetch(`${serviceUrl}/api/wfw/library/status${refreshParam}`)
+        const resp = await authFetch(`${serviceUrl}/api/wfw/library/status${refreshParam}`)
         if (!resp.ok) {
           const err = await resp.json().catch(() => ({}))
           return { success: false, error: err.detail || `HTTP ${resp.status}` }

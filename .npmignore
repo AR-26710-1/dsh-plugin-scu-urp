@@ -4,6 +4,8 @@
 bin/
 server/__pycache__/
 server/.credentials.json
+server/.auth_secret
+.auth_secret
 server/data/
 *.log
 start.bat

@@ -41,3 +41,8 @@ def get_data_dir() -> str:
 def get_credentials_path() -> Path:
     """获取加密凭据存储文件绝对路径 (server/.credentials.json)"""
     return get_base_dir() / ".credentials.json"
+
+
+def get_auth_secret_path() -> Path:
+    """获取本地 API 鉴权密钥文件绝对路径 (server/.auth_secret)"""
+    return get_base_dir() / ".auth_secret"
