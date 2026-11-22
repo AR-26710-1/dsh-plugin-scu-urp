@@ -15,22 +15,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 // Cordis 框架会判定依赖未满足而直接跳过激活本插件，导致 apply() 内的后台服务无法自动拉起。
 // 正确做法是在 apply() 内部使用 ctx.inject(['tools'], (ctx) => { ... }) 进行可选注入。
 
-export const Config = {
-  type: 'object',
-  properties: {
-    serviceUrl: {
-      type: 'string',
-      description: '本地 Python URP 适配服务的 HTTP 地址',
-      default: 'http://127.0.0.1:48080',
-    },
-    autoStartServer: {
-      type: 'boolean',
-      description: '是否在插件加载时自动在后台拉起 Python 适配服务',
-      default: true,
-    },
-  },
-  additionalProperties: false,
-}
+// 注意：DSH 底层基于 Cordis 4.x，如果导出 Config 则必须符合 Standard Schema 规范（如 schemastery/zod 的 '~standard'）。
+// 若导出普通 JSON Schema 字典，Cordis 会在读取 '~standard.validate' 时抛出 TypeError。
+// 本插件在 apply(ctx, config) 内部已自带健壮的配置默认值降级与兜底机制，因此无需导出 Config 校验器。
 
 export function apply(ctx, config) {
   const serviceUrl = config?.serviceUrl || 'http://127.0.0.1:48080'

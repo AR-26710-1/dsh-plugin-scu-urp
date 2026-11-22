@@ -5,9 +5,7 @@
  * 彻底消除悬浮窗，自适应原生主题与深浅色模式，修复退出会话逻辑
  */
 
-window.__ModuleLoader__.load({
-  id: '@local/scu-urp',
-  factory(require) {
+function __scu_urp_client_factory__(require) {
     const React = require('react')
     const h = React.createElement
     const { useState, useEffect, useCallback, useMemo, useRef } = React
@@ -11935,5 +11933,16 @@ window.__ModuleLoader__.load({
         )
       },
     }
-  },
-})
+  }
+
+  if (typeof window !== 'undefined' && window.__ModuleLoader__) {
+    // 同时兼容本地 link 模式与市场分发包名，确保 DSH 前端加载器 100% 成功命中工厂
+    window.__ModuleLoader__.load({
+      id: '@local/scu-urp',
+      factory: __scu_urp_client_factory__,
+    })
+    window.__ModuleLoader__.load({
+      id: 'dsh-plugin-scu-urp',
+      factory: __scu_urp_client_factory__,
+    })
+  }
