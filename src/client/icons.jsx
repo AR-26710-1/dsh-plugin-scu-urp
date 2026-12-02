@@ -89,6 +89,7 @@ export const CrosshairIcon = createIcon(['M12 2v4', 'M12 18v4', 'M2 12h4', 'M18 
 export const PlayIcon = createIcon(['M5 3l14 9-14 9V3z'])
 export const SquareStopIcon = createIcon([], [], [], [{ x: 4, y: 4, w: 16, h: 16, rx: 2 }])
 export const AlertTriangleIcon = createIcon(['M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z'], [], [{ x1: 12, y1: 9, x2: 12, y2: 13 }, { x1: 12, y1: 17, x2: 12.01, y2: 17 }])
+export const InfoIcon = createIcon([], [{ cx: 12, cy: 12, r: 10 }], [{ x1: 12, y1: 16, x2: 12, y2: 12 }, { x1: 12, y1: 8, x2: 12.01, y2: 8 }])
 export const TerminalIcon = createIcon(['M4 17l6-6-6-6'], [], [{ x1: 12, y1: 19, x2: 20, y2: 19 }])
 export const AwardIcon = createIcon(['M12 15a7 7 0 1 0 0-14 7 7 0 0 0 0 14z', 'M8.21 13.89L7 23l5-3 5 3-1.21-9.12'])
 export const TrendingUpIcon = createIcon(['M23 6l-9.5 9.5-5-5L1 18'], [], [{ x1: 17, y1: 6, x2: 23, y2: 6 }, { x1: 23, y1: 6, x2: 23, y2: 12 }])

@@ -45,23 +45,118 @@ export function calculateCurrentAcademicWeek(firstMondayStr) {
   return Math.min(25, Math.max(1, Math.floor(diffDays / 7) + 1))
 }
 
+/**
+ * 按本地时区格式化日期为 YYYY-MM-DD（避免 toISOString 的 UTC 偏移问题）
+ */
+export function formatLocalDate(date = new Date(), offsetDays = 0) {
+  let base
+  if (date instanceof Date) {
+    base = new Date(date.getTime())
+  } else if (date != null) {
+    base = new Date(date)
+  } else {
+    base = new Date()
+  }
+  if (Number.isNaN(base.getTime())) {
+    base = new Date()
+  }
+  const offset = Number(offsetDays) || 0
+  if (offset !== 0) {
+    base.setDate(base.getDate() + offset)
+  }
+  const y = base.getFullYear()
+  const m = String(base.getMonth() + 1).padStart(2, '0')
+  const d = String(base.getDate()).padStart(2, '0')
+  return `${y}-${m}-${d}`
+}
+
+/**
+ * 四川大学官方标准 4.0 绩点换算（支持百分制数值与常见等级制字符串）
+ * 90+=4.0, 85+=3.7, 82+=3.3, 78+=3.0, 75+=2.7, 72+=2.3, 68+=2.0, 64+=1.5, 60+=1.0, <60=0.0
+ */
+const LETTER_GPA_MAP = {
+  'A+': 4.0,
+  A: 4.0,
+  'A-': 3.7,
+  'B+': 3.3,
+  B: 3.0,
+  'B-': 2.7,
+  'C+': 2.3,
+  C: 2.0,
+  'C-': 1.7,
+  'D+': 1.3,
+  D: 1.0,
+  F: 0.0,
+  优秀: 4.0,
+  良好: 3.3,
+  中等: 2.3,
+  及格: 1.0,
+  通过: 1.0,
+  合格: 1.0,
+  不及格: 0.0,
+  不通过: 0.0,
+  不合格: 0.0,
+}
+
+export function scoreToScuGpa(score) {
+  if (score == null || score === '') return 0.0
+  if (typeof score === 'string') {
+    const trimmed = score.trim()
+    const upper = trimmed.toUpperCase()
+    if (Object.prototype.hasOwnProperty.call(LETTER_GPA_MAP, upper)) {
+      return LETTER_GPA_MAP[upper]
+    }
+    if (Object.prototype.hasOwnProperty.call(LETTER_GPA_MAP, trimmed)) {
+      return LETTER_GPA_MAP[trimmed]
+    }
+  }
+  const num = Number(score)
+  if (!Number.isFinite(num)) return 0.0
+  if (num >= 90) return 4.0
+  if (num >= 85) return 3.7
+  if (num >= 82) return 3.3
+  if (num >= 78) return 3.0
+  if (num >= 75) return 2.7
+  if (num >= 72) return 2.3
+  if (num >= 68) return 2.0
+  if (num >= 64) return 1.5
+  if (num >= 60) return 1.0
+  return 0.0
+}
+
+/**
+ * 12 种低饱和度、高通透感、浅/深双主题皆克制耐看的 DSH 课表色板
+ */
 export const COURSE_PALETTES = [
-  { bg: 'rgba(59, 130, 246, 0.11)', border: 'rgba(59, 130, 246, 0.30)', accent: '#3b82f6' },
-  { bg: 'rgba(16, 185, 129, 0.11)', border: 'rgba(16, 185, 129, 0.30)', accent: '#10b981' },
-  { bg: 'rgba(139, 92, 246, 0.11)', border: 'rgba(139, 92, 246, 0.30)', accent: '#8b5cf6' },
-  { bg: 'rgba(245, 158, 11, 0.11)', border: 'rgba(245, 158, 11, 0.30)', accent: '#f59e0b' },
-  { bg: 'rgba(236, 72, 153, 0.11)', border: 'rgba(236, 72, 153, 0.30)', accent: '#ec4899' },
-  { bg: 'rgba(14, 165, 233, 0.11)', border: 'rgba(14, 165, 233, 0.30)', accent: '#0ea5e9' },
-  { bg: 'rgba(20, 184, 166, 0.11)', border: 'rgba(20, 184, 166, 0.30)', accent: '#14b8a6' },
-  { bg: 'rgba(99, 102, 241, 0.11)', border: 'rgba(99, 102, 241, 0.30)', accent: '#6366f1' },
+  { bg: 'rgba(79, 125, 243, 0.11)', border: 'rgba(79, 125, 243, 0.28)', accent: '#4f7df3' }, // 雾霭蓝
+  { bg: 'rgba(31, 157, 122, 0.11)', border: 'rgba(31, 157, 122, 0.28)', accent: '#1f9d7a' }, // 青玉绿
+  { bg: 'rgba(124, 106, 230, 0.11)', border: 'rgba(124, 106, 230, 0.28)', accent: '#7c6ae6' }, // 柔紫罗兰
+  { bg: 'rgba(217, 138, 43, 0.12)', border: 'rgba(217, 138, 43, 0.30)', accent: '#d98a2b' }, // 琥珀暖金
+  { bg: 'rgba(212, 98, 140, 0.11)', border: 'rgba(212, 98, 140, 0.28)', accent: '#d4628c' }, // 玫瑰柔粉
+  { bg: 'rgba(44, 142, 201, 0.11)', border: 'rgba(44, 142, 201, 0.28)', accent: '#2c8ec9' }, // 晴空青
+  { bg: 'rgba(35, 155, 149, 0.11)', border: 'rgba(35, 155, 149, 0.28)', accent: '#239b95' }, // 孔雀青
+  { bg: 'rgba(99, 112, 220, 0.11)', border: 'rgba(99, 112, 220, 0.28)', accent: '#6370dc' }, // 柔和靛蓝
+  { bg: 'rgba(220, 111, 87, 0.11)', border: 'rgba(220, 111, 87, 0.28)', accent: '#dc6f57' }, // 柔和珊瑚
+  { bg: 'rgba(98, 153, 76, 0.12)', border: 'rgba(98, 153, 76, 0.28)', accent: '#62994c' }, // 苔藓绿
+  { bg: 'rgba(167, 103, 204, 0.11)', border: 'rgba(167, 103, 204, 0.28)', accent: '#a767cc' }, // 丁香紫
+  { bg: 'rgba(100, 125, 150, 0.12)', border: 'rgba(100, 125, 150, 0.30)', accent: '#647d96' }, // 石板蓝灰
 ]
 
-export function getCoursePalette(name) {
-  let hash = 0
-  for (let i = 0; i < (name || '').length; i++) {
-    hash = ((hash << 5) - hash + name.charCodeAt(i)) | 0
+/**
+ * 基于 FNV-1a 哈希稳定映射课程色板，空名称按 fallbackIdx 兜底
+ */
+export function getCoursePalette(name, fallbackIdx = 0) {
+  const key = typeof name === 'string' ? name.trim() : ''
+  if (!key) {
+    const idx = Math.abs(Math.trunc(Number(fallbackIdx) || 0)) % COURSE_PALETTES.length
+    return COURSE_PALETTES[idx]
   }
-  return COURSE_PALETTES[Math.abs(hash) % COURSE_PALETTES.length]
+  let hash = 0x811c9dc5
+  for (let i = 0; i < key.length; i++) {
+    hash ^= key.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return COURSE_PALETTES[(hash >>> 0) % COURSE_PALETTES.length]
 }
 
 export const TIMETABLE_WANGJIANG_HUAXI = [

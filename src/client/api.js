@@ -63,6 +63,26 @@ export async function apiFetch(path, options = {}) {
   return resp
 }
 
+/**
+ * 申请短时效作用域票据（供 SSE / 支付收银台 / 下载等 URL 参数场景使用）
+ * 若后端尚未启用票据接口或请求失败，自动安全回退到主 Token
+ */
+export async function getAuthTicket(scope = 'download') {
+  try {
+    const resp = await apiFetch('/api/auth/ticket', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope }),
+    })
+    if (resp.ok) {
+      const data = await resp.json().catch(() => null)
+      const ticket = data?.ticket || data?.token
+      if (ticket) return ticket
+    }
+  } catch {}
+  return getAuthToken()
+}
+
 export async function apiJson(path, options = {}) {
   const resp = await apiFetch(path, options)
   const data = await resp.json().catch(() => ({}))
@@ -75,26 +95,65 @@ export async function apiJson(path, options = {}) {
   return data
 }
 
+function isPlainJsonBody(body) {
+  if (body == null || typeof body !== 'object') return false
+  if (typeof FormData !== 'undefined' && body instanceof FormData) return false
+  if (typeof Blob !== 'undefined' && body instanceof Blob) return false
+  if (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams) return false
+  if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) return false
+  return true
+}
+
+function parseFilenameFromDisposition(disposition, fallbackFilename) {
+  if (!disposition) return fallbackFilename
+  const utf8Match = disposition.match(/filename\*\s*=\s*UTF-8''([^;]+)/i)
+  if (utf8Match?.[1]) {
+    try {
+      return decodeURIComponent(utf8Match[1].trim().replace(/^"|"$/g, ''))
+    } catch {}
+  }
+  const plainMatch = disposition.match(/filename\s*=\s*"?([^";]+)"?/i)
+  if (plainMatch?.[1]) {
+    return plainMatch[1].trim()
+  }
+  return fallbackFilename
+}
+
 /**
- * 通过带鉴权的 fetch 下载文件 Blob，避免 window.open 直接打开受保护链接触发 401
+ * 通过带鉴权的 fetch 下载文件 Blob（支持 GET 与 POST JSON body）
+ * 不向 document.body 追加节点，严格符合 DSH 客户端规范
  */
-export async function downloadWithAuth(path, fallbackFilename) {
-  const resp = await apiFetch(path)
+export async function downloadWithAuth(path, fallbackFilename, fetchOptions = {}) {
+  const options = { ...fetchOptions }
+  const headers = new Headers(options.headers || {})
+
+  if (isPlainJsonBody(options.body)) {
+    options.body = JSON.stringify(options.body)
+    if (!headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json')
+    }
+  } else if (typeof options.body === 'string' && !headers.has('Content-Type')) {
+    const trimmed = options.body.trim()
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      headers.set('Content-Type', 'application/json')
+    }
+  }
+
+  options.headers = headers
+
+  const resp = await apiFetch(path, options)
   if (!resp.ok) {
     const data = await resp.json().catch(() => ({}))
-    throw new Error(data?.detail || `导出失败 (${resp.status})`)
+    throw new Error(data?.detail || data?.message || `导出失败 (${resp.status})`)
   }
   const blob = await resp.blob()
   const disposition = resp.headers.get('Content-Disposition') || ''
-  const match = disposition.match(/filename="?([^"]+)"?/)
-  const filename = match ? match[1] : fallbackFilename
+  const filename = parseFilenameFromDisposition(disposition, fallbackFilename)
   const blobUrl = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = blobUrl
   a.download = filename
-  document.body.appendChild(a)
   a.click()
-  a.remove()
   setTimeout(() => URL.revokeObjectURL(blobUrl), 5000)
 }
 

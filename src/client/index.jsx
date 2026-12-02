@@ -1,6 +1,7 @@
-import React, { useState, useEffect, useCallback } from 'react'
+import React, { useState, useEffect, useCallback, useRef } from 'react'
 import { apiFetch } from './api.js'
 import { SCU_CSS_TEXT } from './styles.js'
+import { ErrorBoundary, ToastProvider } from './components/UiPrimitives.jsx'
 import {
   ScuIcon,
   CalendarIcon,
@@ -22,16 +23,16 @@ import { CourseGrabView } from './views/CourseGrabView.jsx'
 import { SettingsView } from './views/SettingsView.jsx'
 
 const ACADEMIC_TABS = [
-  { id: 'schedule', label: '课表', icon: CalendarIcon },
-  { id: 'grades', label: '成绩', icon: ChartIcon },
-  { id: 'studyPlan', label: '培养方案', icon: CompassIcon },
-  { id: 'exams', label: '考试', icon: FileTextIcon },
-  { id: 'classrooms', label: '自习', icon: LibraryIcon },
+  { id: 'schedule', label: '课表', icon: CalendarIcon, shortcut: '1' },
+  { id: 'grades', label: '成绩', icon: ChartIcon, shortcut: '2' },
+  { id: 'studyPlan', label: '培养方案', icon: CompassIcon, shortcut: '3' },
+  { id: 'exams', label: '考试', icon: FileTextIcon, shortcut: '4' },
+  { id: 'classrooms', label: '自习', icon: LibraryIcon, shortcut: '5' },
 ]
 
 const SERVICE_TABS = [
-  { id: 'services', label: '微服务', icon: GridIcon },
-  { id: 'grab', label: '选课', icon: CrosshairIcon },
+  { id: 'services', label: '微服务', icon: GridIcon, shortcut: '6' },
+  { id: 'grab', label: '选课', icon: CrosshairIcon, shortcut: '7' },
 ]
 
 const SHORTCUT_MAP = {
@@ -45,7 +46,7 @@ const SHORTCUT_MAP = {
   '8': 'settings',
 }
 
-function ScuMainView() {
+function ScuWorkspace() {
   const [activeTab, setActiveTab] = useState('schedule')
   const [statusChecked, setStatusChecked] = useState(false)
   const [serviceReachable, setServiceReachable] = useState(false)
@@ -54,34 +55,61 @@ function ScuMainView() {
   const [studentName, setStudentName] = useState('')
   const [isStartingService, setIsStartingService] = useState(false)
   const [serviceHealth, setServiceHealth] = useState(null)
+  const [statusDetail, setStatusDetail] = useState(null)
 
-  const checkStatus = useCallback(async (retry = 0) => {
+  const retryTimerRef = useRef(null)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      if (retryTimerRef.current) {
+        clearTimeout(retryTimerRef.current)
+        retryTimerRef.current = null
+      }
+    }
+  }, [])
+
+  const checkStatus = useCallback(async (retry = 0, { silent = false } = {}) => {
+    if (retryTimerRef.current) {
+      clearTimeout(retryTimerRef.current)
+      retryTimerRef.current = null
+    }
+
     try {
       const [statusResp, healthResp] = await Promise.all([
         apiFetch('/api/status', { signal: AbortSignal.timeout(1800) }),
         apiFetch('/api/health', { signal: AbortSignal.timeout(1200) }).catch(() => null),
       ])
+      if (!mountedRef.current) return
+
       if (healthResp?.ok) {
         setServiceHealth(await healthResp.json().catch(() => null))
       }
       if (statusResp.ok) {
         const d = await statusResp.json()
+        if (!mountedRef.current) return
         setServiceReachable(true)
+        setStatusDetail(d)
         setIsLoggedIn(Boolean(d.isLoggedIn))
         setHasCreds(Boolean(d.hasCredentials))
         setStudentName(d.studentName || d.username || '')
         setIsStartingService(false)
         setStatusChecked(true)
-        if (!d.hasCredentials && !d.isLoggedIn) {
+        if (!silent && !d.hasCredentials && !d.isLoggedIn) {
           setActiveTab('settings')
         }
         return
       }
     } catch {}
 
+    if (!mountedRef.current) return
     if (retry < 6) {
       setIsStartingService(true)
-      setTimeout(() => checkStatus(retry + 1), 700)
+      retryTimerRef.current = setTimeout(() => {
+        checkStatus(retry + 1, { silent })
+      }, 700)
     } else {
       setServiceReachable(false)
       setIsStartingService(false)
@@ -104,25 +132,53 @@ function ScuMainView() {
     return () => clearInterval(timer)
   }, [statusChecked, serviceReachable, checkStatus])
 
+  // 键盘数字快捷键 1-8：严格屏蔽修饰键、输入态与弹窗态
   useEffect(() => {
     const handleKey = (e) => {
+      if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return
       const tag = e.target?.tagName?.toLowerCase()
       if (tag === 'input' || tag === 'textarea' || tag === 'select' || e.target?.isContentEditable) return
-      if (SHORTCUT_MAP[e.key]) {
+      if (document.querySelector('.scu-modal-backdrop')) return
+      const targetTab = SHORTCUT_MAP[e.key]
+      if (targetTab) {
         e.preventDefault()
-        setActiveTab(SHORTCUT_MAP[e.key])
+        setActiveTab(targetTab)
       }
     }
     window.addEventListener('keydown', handleKey)
     return () => window.removeEventListener('keydown', handleKey)
   }, [])
 
-  const handleLogoutSuccess = () => {
+  const handleLogoutSuccess = useCallback(() => {
     setIsLoggedIn(false)
     setHasCreds(false)
     setStudentName('')
+    setStatusDetail((prev) =>
+      prev
+        ? {
+            ...prev,
+            isLoggedIn: false,
+            hasCredentials: false,
+            username: '',
+            studentName: '',
+            electricity: prev.electricity ? { ...prev.electricity, isLoggedIn: false } : undefined,
+          }
+        : null
+    )
     setActiveTab('settings')
-  }
+    checkStatus(6, { silent: true })
+  }, [checkStatus])
+
+  const handleLoginSuccess = useCallback(
+    (name) => {
+      setIsLoggedIn(true)
+      setHasCreds(true)
+      setStudentName(name || '')
+      setActiveTab('schedule')
+      checkStatus(6, { silent: true })
+    },
+    [checkStatus]
+  )
 
   const renderTabButton = (tab) => {
     const IconComp = tab.icon
@@ -133,6 +189,8 @@ function ScuMainView() {
         type="button"
         className={`scu-nav-btn ${active ? 'is-active' : ''}`}
         onClick={() => setActiveTab(tab.id)}
+        title={`${tab.label} (快捷键 ${tab.shortcut})`}
+        aria-current={active ? 'page' : undefined}
       >
         <IconComp size={14} />
         <span>{tab.label}</span>
@@ -140,81 +198,90 @@ function ScuMainView() {
     )
   }
 
+  const isSettingsActive = activeTab === 'settings' || (serviceReachable && !hasCreds && !isLoggedIn)
+
+  const dotClass = isStartingService
+    ? 'is-booting'
+    : !serviceReachable && statusChecked
+      ? ''
+      : isLoggedIn
+        ? 'is-online'
+        : ''
+
+  const statusLabel = isStartingService
+    ? '唤醒中...'
+    : !serviceReachable && statusChecked
+      ? '未连接 · 重连'
+      : isLoggedIn
+        ? studentName || '已连接'
+        : '未登录'
+
   return (
-    <div className="scu-root">
-      <style>{SCU_CSS_TEXT}</style>
-      <div className="scu-shell">
-        <header className="scu-header">
+    <div className="scu-shell">
+      <header className="scu-topbar">
+        <div className="scu-topbar-left">
           <div className="scu-brand">
             <div className="scu-brand-mark">
-              <ScuIcon size={19} />
+              <ScuIcon size={16} />
             </div>
-            <div>
-              <h1 className="scu-title">四川大学教务与校园助手</h1>
-              <div className="scu-subtitle">URP 综合教务 · 培养方案 · 校园微服务</div>
-            </div>
+            <h1 className="scu-title">川大教务</h1>
           </div>
 
-          <div className="scu-header-actions">
-            <button
-              type="button"
-              className="scu-status-pill"
-              onClick={() => (serviceReachable ? setActiveTab('settings') : checkStatus(0))}
-              title={serviceReachable ? '查看连接状态与账号设置 (快捷键 8)' : '点击重新连接本地服务 (127.0.0.1:48080)'}
-            >
-              <span className={`scu-dot ${isStartingService ? 'is-booting' : !serviceReachable && statusChecked ? '' : isLoggedIn ? 'is-online' : ''}`} />
-              <span>
-                {isStartingService
-                  ? '正在唤醒服务...'
-                  : !serviceReachable && statusChecked
-                    ? '服务未连接 · 点击重连'
-                    : isLoggedIn
-                      ? studentName || '已连接'
-                      : '未登录 · 点击认证'}
-              </span>
-              <SettingsIcon size={13} style={{ color: 'var(--scu-text-sub)' }} />
-            </button>
-          </div>
-        </header>
+          <nav className="scu-nav" aria-label="功能导航">
+            {ACADEMIC_TABS.map(renderTabButton)}
+            <div className="scu-nav-divider" aria-hidden="true" />
+            {SERVICE_TABS.map(renderTabButton)}
+          </nav>
+        </div>
 
-        <nav className="scu-nav" aria-label="功能导航">
-          {ACADEMIC_TABS.map(renderTabButton)}
-          <div className="scu-nav-divider" />
-          {SERVICE_TABS.map(renderTabButton)}
-          <div style={{ flex: 1 }} />
-          {renderTabButton({ id: 'settings', label: '账号', icon: SettingsIcon })}
-        </nav>
+        <div className="scu-header-actions">
+          <button
+            type="button"
+            className={`scu-status-pill ${isSettingsActive ? 'is-active' : ''}`}
+            onClick={() => (serviceReachable ? setActiveTab('settings') : checkStatus(0))}
+            title={
+              serviceReachable
+                ? '账号与连接状态设置 (快捷键 8)'
+                : '点击重新连接本地服务 (127.0.0.1:48080)'
+            }
+            aria-current={isSettingsActive ? 'page' : undefined}
+          >
+            <span className={`scu-dot ${dotClass}`} />
+            <span>{statusLabel}</span>
+            <SettingsIcon size={13} style={{ color: 'var(--scu-text-sub)' }} />
+          </button>
+        </div>
+      </header>
 
-        {!statusChecked ? (
-          <div className="scu-card" style={{ textAlign: 'center', padding: '56px 20px', color: 'var(--scu-text-sub)' }}>
-            正在连接本地服务...
+      {!statusChecked ? (
+        <div className="scu-card" style={{ textAlign: 'center', padding: '52px 20px', color: 'var(--scu-text-sub)' }}>
+          正在连接本地服务...
+        </div>
+      ) : !serviceReachable ? (
+        <div className="scu-card" style={{ maxWidth: 520, margin: '24px auto', textAlign: 'center', padding: '30px 24px' }}>
+          <div style={{ fontSize: 16, fontWeight: 600, marginBottom: 8 }}>无法连接到本地教务服务</div>
+          <div style={{ fontSize: 13, color: 'var(--scu-text-sub)', lineHeight: 1.7, marginBottom: 18 }}>
+            本地桥接服务 (<code>127.0.0.1:48080</code>) 当前未响应。若刚更新或重启插件，请点击下方重新检测；若仍无法连接，可重启 DSH 或手动运行插件目录下的 <code>start.bat</code>。
           </div>
-        ) : !serviceReachable ? (
-          <div className="scu-card" style={{ maxWidth: 520, margin: '24px auto', textAlign: 'center', padding: '32px 24px' }}>
-            <div style={{ fontSize: 16, fontWeight: 650, marginBottom: 8 }}>无法连接到本地教务服务</div>
-            <div style={{ fontSize: 13, color: 'var(--scu-text-sub)', lineHeight: 1.7, marginBottom: 18 }}>
-              本地桥接服务 (<code>127.0.0.1:48080</code>) 当前未响应。若刚更新或重启插件，请点击下方重新检测；若仍无法连接，可重启 DSH 或手动运行插件目录下的 <code>start.bat</code>。
-            </div>
-            <button type="button" className="scu-btn scu-btn--primary" onClick={() => checkStatus(0)}>
-              重新检测连接
-            </button>
-          </div>
-        ) : activeTab === 'settings' || (!hasCreds && !isLoggedIn) ? (
+          <button type="button" className="scu-btn scu-btn--primary" onClick={() => checkStatus(0)}>
+            重新检测连接
+          </button>
+        </div>
+      ) : isSettingsActive ? (
+        <ErrorBoundary resetKey="settings" title="账号设置视图加载异常">
           <SettingsView
             isLoggedIn={isLoggedIn}
             studentName={studentName}
             serviceHealth={serviceHealth}
-            onLoginSuccess={(name) => {
-              setIsLoggedIn(true)
-              setHasCreds(true)
-              setStudentName(name)
-              setActiveTab('schedule')
-            }}
+            statusDetail={statusDetail}
+            onLoginSuccess={handleLoginSuccess}
             onLogoutSuccess={handleLogoutSuccess}
-            onRefreshStatus={() => checkStatus(0)}
+            onRefreshStatus={() => checkStatus(0, { silent: true })}
           />
-        ) : (
-          <main key={activeTab}>
+        </ErrorBoundary>
+      ) : (
+        <main key={activeTab}>
+          <ErrorBoundary resetKey={activeTab} title="当前模块渲染异常">
             {activeTab === 'schedule' && <ScheduleView onRequireLogin={() => setActiveTab('settings')} />}
             {activeTab === 'grades' && <GradesView onRequireLogin={() => setActiveTab('settings')} />}
             {activeTab === 'studyPlan' && <StudyPlanView onRequireLogin={() => setActiveTab('settings')} />}
@@ -222,9 +289,22 @@ function ScuMainView() {
             {activeTab === 'classrooms' && <ClassroomsView onRequireLogin={() => setActiveTab('settings')} />}
             {activeTab === 'services' && <ServicesView onRequireLogin={() => setActiveTab('settings')} />}
             {activeTab === 'grab' && <CourseGrabView onRequireLogin={() => setActiveTab('settings')} />}
-          </main>
-        )}
-      </div>
+          </ErrorBoundary>
+        </main>
+      )}
+    </div>
+  )
+}
+
+function ScuMainView() {
+  return (
+    <div className="scu-root">
+      <style>{SCU_CSS_TEXT}</style>
+      <ErrorBoundary title="川大教务工作台发生异常">
+        <ToastProvider>
+          <ScuWorkspace />
+        </ToastProvider>
+      </ErrorBoundary>
     </div>
   )
 }
