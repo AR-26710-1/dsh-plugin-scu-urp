@@ -169,6 +169,8 @@ class SecurityAuthMiddleware(BaseHTTPMiddleware):
         # 3. 提取并校验认证令牌
         token = extract_token_from_request(request)
         if not verify_token(token):
+            origin = request.headers.get("origin", "")
+            print(f"[AuthSecurity] 401 拦截: {request.method} {request.url.path} (origin={origin!r})", flush=True)
             return JSONResponse(
                 status_code=401,
                 content={"detail": "Unauthorized: 缺少有效认证令牌 (Missing or invalid X-Auth-Token / Bearer token)"},

@@ -10,15 +10,11 @@
     "notes": "Created with Antigravity + Gemini 3.8 Flash"
   },
   "aiCoCreated": true,
-  "aiDeclaration": "本插件由人类开发者与 Google Antigravity + Gemini 3.8 Flash 协同生成与构建，包含全栈逆向、国密算法、SWR 前端与独立免安装架构。",
+  "aiDeclaration": "本插件由人类开发者与 Google Antigravity 协同构建。",
   "category": "Education & Utilities",
   "icon": "icon.svg",
   "repository": "https://github.com/AR-26710-1/dsh-plugin-scu-urp",
   "license": "MIT",
-  "releaseAssets": {
-    "standaloneWindows": "bin/scu-urp-service.exe",
-    "bundlePackage": "dsh-plugin-scu-urp-1.0.2.tgz"
-  },
   "tags": [
     "scu",
     "education",

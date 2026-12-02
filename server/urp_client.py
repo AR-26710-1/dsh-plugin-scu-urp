@@ -17,10 +17,7 @@ import datetime
 from typing import Dict, Any, List, Optional, Tuple
 import requests
 
-try:
-    import ddddocr
-except ImportError:
-    ddddocr = None
+from ocr_service import get_ocr
 
 
 class SCUUrpClient:
@@ -47,16 +44,8 @@ class SCUUrpClient:
 
     @property
     def ocr(self):
-        """懒加载 ddddocr 实例并抑制广告和标准输出"""
-        if self._ocr_instance is None and ddddocr is not None:
-            # 重定向 stdout 避免初始化提示污染通信
-            old_stdout = sys.stdout
-            try:
-                sys.stdout = io.StringIO()
-                self._ocr_instance = ddddocr.DdddOcr(show_ad=False)
-            finally:
-                sys.stdout = old_stdout
-        return self._ocr_instance
+        """共享全局懒加载 OCR 实例"""
+        return get_ocr()
 
     @staticmethod
     def _md5_hex(s: str) -> str:

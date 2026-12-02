@@ -11,45 +11,23 @@ DeepSeek Harness - 四川大学教务系统 (URP) 与宿舍电费本地适配器
 """
 import sys
 import os
-import subprocess
+import time
+import threading
 
-# 智能环境自愈：若当前 Python 解释器缺少依赖（如命中 MSYS2 等未配置环境），自动重定向至标准 Python 3.12 解释器
-def _ensure_correct_python():
-    try:
-        import uvicorn
-        import fastapi
-        return
-    except ImportError:
-        pass
-
-    candidates = [
-        os.path.expandvars(r"%LOCALAPPDATA%\Programs\Python\Python312\python.exe"),
-        r"C:\Users\30315\AppData\Local\Programs\Python\Python312\python.exe",
-        os.path.expandvars(r"%LOCALAPPDATA%\Programs\Python\Python311\python.exe"),
-    ]
-    for cand in candidates:
-        if os.path.exists(cand) and os.path.normcase(cand) != os.path.normcase(sys.executable):
-            res = subprocess.call([cand] + sys.argv)
-            sys.exit(res)
-
-    try:
-        res = subprocess.call(["py", "-3.12"] + sys.argv)
-        sys.exit(res)
-    except Exception:
-        pass
-
-_ensure_correct_python()
-
-import asyncio
-import json
-import html
-from contextlib import asynccontextmanager
-import uvicorn
-from fastapi import FastAPI, HTTPException, Body, Response, Query, Request
-from fastapi.responses import HTMLResponse, StreamingResponse
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-from typing import Optional, List, Dict, Any
+try:
+    import asyncio
+    import json
+    import html
+    from contextlib import asynccontextmanager
+    import uvicorn
+    from fastapi import FastAPI, HTTPException, Body, Response, Query, Request
+    from fastapi.responses import HTMLResponse, StreamingResponse
+    from fastapi.middleware.cors import CORSMiddleware
+    from pydantic import BaseModel
+    from typing import Optional, List, Dict, Any
+except ImportError as exc:
+    print(f"[SCU-URP] 缺少后端运行依赖: {exc}。请先运行: pip install -r server/requirements.txt", file=sys.stderr)
+    sys.exit(1)
 
 from crypto_store import CredentialStore
 from auth_security import (
@@ -75,6 +53,41 @@ from course_grabber import (
 
 cred_store = CredentialStore()
 client = SCUUrpClient()
+_SERVER_START_TIME = time.time()
+
+
+class _ApiCache:
+    """线程安全的轻量内存 TTL 缓存，降低重复爬网开销"""
+
+    def __init__(self):
+        self._lock = threading.RLock()
+        self._store: Dict[str, tuple[float, Any]] = {}
+
+    def get(self, key: str, ttl_seconds: float) -> Optional[Any]:
+        with self._lock:
+            entry = self._store.get(key)
+            if not entry:
+                return None
+            ts, data = entry
+            if time.time() - ts <= ttl_seconds:
+                return data
+            self._store.pop(key, None)
+            return None
+
+    def set(self, key: str, data: Any) -> Any:
+        with self._lock:
+            self._store[key] = (time.time(), data)
+        return data
+
+    def invalidate(self, key: Optional[str] = None) -> None:
+        with self._lock:
+            if key is None:
+                self._store.clear()
+            else:
+                self._store.pop(key, None)
+
+
+api_cache = _ApiCache()
 
 
 def init_credentials_on_startup():
@@ -114,41 +127,72 @@ def init_credentials_on_startup():
 init_credentials_on_startup()
 
 
+def _run_heartbeat_once():
+    """在工作线程中执行一次同步 Session 探针与静默保活"""
+    creds = cred_store.load_credentials()
+    if not creds:
+        return
+
+    auth_type = creds.get("authType", "unified_sso")
+    if auth_type == "unified_sso" and creds.get("username") and creds.get("password"):
+        if not client.verify_session_alive():
+            try:
+                token = auth_hub.login_by_password(creds["username"], creds["password"])
+                ok_urp, _, u_data = auth_hub.activate_urp_session(token)
+                if ok_urp:
+                    client.update_session(u_data["session"], u_data["username"], u_data["studentName"])
+                ok_ele, _, e_data = auth_hub.activate_electricity_session(token)
+                if ok_ele:
+                    ele_client.update_session(e_data["session"], e_data["cusNo"], e_data["cusName"])
+                    wfw_client.update_session(e_data["session"])
+            except Exception:
+                pass
+    else:
+        client.keep_alive()
+
+
 async def _heartbeat_loop():
-    """后台轻量心跳探针，每 10 分钟检测并保活教务处与电费系统 Session"""
+    """后台轻量心跳探针，每 10 分钟通过线程池非阻塞保活 Session"""
     while True:
         try:
             await asyncio.sleep(600)
-            creds = cred_store.load_credentials()
-            if creds:
-                auth_type = creds.get("authType", "unified_sso")
-                if auth_type == "unified_sso" and creds.get("username") and creds.get("password"):
-                    # 若会话失效，自动通过统一认证静默刷新
-                    if not client.verify_session_alive():
-                        try:
-                            token = auth_hub.login_by_password(creds["username"], creds["password"])
-                            ok_urp, _, u_data = auth_hub.activate_urp_session(token)
-                            if ok_urp:
-                                client.update_session(u_data["session"], u_data["username"], u_data["studentName"])
-                            ok_ele, _, e_data = auth_hub.activate_electricity_session(token)
-                            if ok_ele:
-                                ele_client.update_session(e_data["session"], e_data["cusNo"], e_data["cusName"])
-                                wfw_client.update_session(e_data["session"])
-                        except Exception:
-                            pass
-                else:
-                    client.keep_alive()
+            await asyncio.to_thread(_run_heartbeat_once)
         except asyncio.CancelledError:
             break
         except Exception:
             pass
 
 
+def _write_pid_file():
+    try:
+        from path_utils import get_data_dir
+        pid_path = os.path.join(get_data_dir(), "service.pid")
+        with open(pid_path, "w", encoding="utf-8") as f:
+            f.write(str(os.getpid()))
+        return pid_path
+    except Exception:
+        return None
+
+
+def _remove_pid_file(pid_path: Optional[str]):
+    if not pid_path:
+        return
+    try:
+        if os.path.exists(pid_path):
+            os.remove(pid_path)
+    except Exception:
+        pass
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    pid_path = _write_pid_file()
     task = asyncio.create_task(_heartbeat_loop())
-    yield
-    task.cancel()
+    try:
+        yield
+    finally:
+        task.cancel()
+        _remove_pid_file(pid_path)
 
 
 app = FastAPI(title="SCU URP & Electricity Harness Bridge", version="2.0.0", lifespan=lifespan)
@@ -176,13 +220,30 @@ class LoginRequest(BaseModel):
 
 
 @app.get("/api/health")
-async def get_health():
+def get_health():
     """轻量健康检查端点 (免鉴权)"""
-    return {"status": "ok", "service": "scu-urp-bridge", "version": "2.0.0"}
+    return {
+        "status": "ok",
+        "service": "scu-urp-bridge",
+        "version": "2.1.0",
+        "pid": os.getpid(),
+        "uptimeSeconds": round(time.time() - _SERVER_START_TIME, 1),
+    }
+
+
+@app.post("/api/system/shutdown")
+def shutdown_service():
+    """受鉴权保护的服务优雅关闭端点"""
+    def _delayed_exit():
+        time.sleep(0.2)
+        os._exit(0)
+
+    threading.Thread(target=_delayed_exit, daemon=True).start()
+    return {"success": True, "message": "本地桥接服务正在关闭..."}
 
 
 @app.get("/api/auth/token")
-async def get_auth_token_endpoint(request: Request):
+def get_auth_token_endpoint(request: Request):
     """
     本地客户端鉴权 Token 引导获取端点 (免鉴权，但严格实施来源安全隔离)
     仅允许同机本地请求 (127.0.0.1/localhost) 及受信任的本地 Webview 来源，阻断任何第三方网站跨域窃取
@@ -197,14 +258,36 @@ async def get_auth_token_endpoint(request: Request):
             "http://127.0.0.1",
             "https://localhost",
             "https://127.0.0.1",
+            "http://[::1]",
+            "https://[::1]",
+            "http://tauri.localhost",
+            "https://tauri.localhost",
+            "tauri://",
+            "file://",
             "null",
+            "dsh-app://",
+            "dsh://",
             "cordis://",
             "vscode-webview://",
             "devtools://",
             "app://",
+            "electron://",
+            "chrome-extension://",
         )
-        if not any(lower_origin.startswith(pref) for pref in trusted_prefixes):
-            raise HTTPException(status_code=403, detail="Forbidden: 仅允许本地可信源请求此接口")
+        # 严格校验前缀边界：如 http://localhost:port 或精确协议头，防止 http://localhost.evil.com 绕过
+        def _is_trusted_origin(orig: str) -> bool:
+            if orig == "null":
+                return True
+            for pref in trusted_prefixes:
+                if pref.endswith("://"):
+                    if orig.startswith(pref):
+                        return True
+                elif orig == pref or orig.startswith(pref + ":") or orig.startswith(pref + "/"):
+                    return True
+            return False
+
+        if not _is_trusted_origin(lower_origin):
+            raise HTTPException(status_code=403, detail=f"Forbidden: 仅允许本地可信源请求此接口 (origin={origin})")
 
     if client_host and client_host not in ("127.0.0.1", "::1", "localhost", "testclient"):
         raise HTTPException(status_code=403, detail="Forbidden: 仅允许本地回环地址请求此接口")
@@ -213,7 +296,7 @@ async def get_auth_token_endpoint(request: Request):
 
 
 @app.get("/api/status")
-async def get_status():
+def get_status():
     """获取当前服务与各子系统登录状态"""
     creds = cred_store.load_credentials()
     has_saved_creds = bool(creds and (creds.get("username") or creds.get("cookies")))
@@ -238,7 +321,7 @@ async def get_status():
 
 
 @app.get("/api/auth/saved-credentials")
-async def get_saved_credentials():
+def get_saved_credentials():
     """读取本地基于硬件特征加密安全保存的账号凭据状态（安全脱敏规范：严禁回传明文 password 字段）"""
     creds = cred_store.load_credentials()
     if not creds:
@@ -267,7 +350,7 @@ async def get_saved_credentials():
 # ================== 统一身份认证扫码登录通道 ==================
 
 @app.get("/api/auth/qrcode/new")
-async def create_sso_qrcode():
+def create_sso_qrcode():
     """获取四川大学统一身份认证 (竹云 IDaaS) 动态二维码 (微川大 / 智慧川大 APP 扫码)"""
     try:
         data = auth_hub.start_qrcode_session()
@@ -277,13 +360,14 @@ async def create_sso_qrcode():
 
 
 @app.get("/api/auth/qrcode/status")
-async def check_sso_qrcode_status(code: str = Query(..., description="临时二维码标识")):
+def check_sso_qrcode_status(code: str = Query(..., description="临时二维码标识")):
     """
     轮询检查统一认证扫码状态
     扫码确认后自动并行换取教务处与电费系统会话，实现零二次登录
     """
     status, msg, access_token = auth_hub.check_qrcode_status(code)
     if status == "SUCCESS" and access_token:
+        api_cache.invalidate()
         # 1. 激活教务处会话
         ok_urp, msg_urp, u_data = auth_hub.activate_urp_session(access_token)
         if ok_urp:
@@ -327,7 +411,7 @@ async def check_sso_qrcode_status(code: str = Query(..., description="临时二�
 
 @app.post("/api/login")
 @app.post("/api/auth/login")
-async def login_api(req: LoginRequest):
+def login_api(req: LoginRequest):
     """
     多模态统一登录接口：
     1. 支持后台凭据委托登录 (use_saved: true)：直接调取本地加密凭据完成认证，前端不接触明文密码
@@ -336,7 +420,7 @@ async def login_api(req: LoginRequest):
     """
     use_saved = bool(req.use_saved or req.useSaved)
     username = (req.username or "").strip()
-    password = (req.password or "").strip()
+    password = req.password or ""
     auth_type = req.authType or "unified_sso"
     remember = req.remember if req.remember is not None else True
 
@@ -350,7 +434,7 @@ async def login_api(req: LoginRequest):
             raise HTTPException(status_code=400, detail=f"请求学号 ({username}) 与已保存凭据学号 ({saved_user}) 不一致")
         username = username or saved_user
 
-        saved_pwd = (creds.get("password") or "").strip()
+        saved_pwd = creds.get("password") or ""
         if not saved_pwd:
             raise HTTPException(status_code=400, detail="本地保存的凭据中未包含密码，请手动输入密码登录")
         password = saved_pwd
@@ -382,6 +466,7 @@ async def login_api(req: LoginRequest):
             student_name = client.student_name or ele_client.cus_name or username
 
             # 4. 记住凭据 (硬件特征加密保存)
+            api_cache.invalidate()
             if remember:
                 cred_store.save_credentials(
                     username=username,
@@ -442,8 +527,9 @@ async def login_api(req: LoginRequest):
 
 
 @app.post("/api/logout")
-async def logout():
+def logout():
     """清除本地保存的凭据与各系统会话"""
+    api_cache.invalidate()
     cred_store.clear_credentials()
     client.update_credentials("", "")
     client.is_logged_in = False
@@ -541,7 +627,7 @@ def ensure_electricity_authenticated(force_refresh: bool = False):
 # ================== 宿舍电费查询业务 API ==================
 
 @app.get("/api/electricity/status")
-async def get_electricity_status_api():
+def get_electricity_status_api():
     """获取当前宿舍的空调电费与照明电费数据 (自动利用统一认证凭据免二次登录并打点持久化)"""
     ensure_electricity_authenticated()
     data = ele_client.query_electricity()
@@ -567,7 +653,7 @@ async def get_electricity_status_api():
 
 
 @app.get("/api/electricity/history")
-async def get_electricity_history_api(days: int = Query(default=14, description="查询近N天耗电历史")):
+def get_electricity_history_api(days: int = Query(default=14, description="查询近N天耗电历史")):
     """获取宿舍电费历史抄表快照、每日耗电量变化与趋势分析数据"""
     try:
         trend = get_electricity_trend(days=max(3, min(90, days)))
@@ -577,7 +663,7 @@ async def get_electricity_history_api(days: int = Query(default=14, description=
 
 
 @app.get("/api/electricity/campuses")
-async def get_electricity_campuses():
+def get_electricity_campuses():
     """获取电费系统的校区列表"""
     ensure_electricity_authenticated()
     datas = ele_client.get_campuses()
@@ -585,7 +671,7 @@ async def get_electricity_campuses():
 
 
 @app.get("/api/electricity/buildings")
-async def get_electricity_buildings(schoolCode: str = Query(..., description="校区代码")):
+def get_electricity_buildings(schoolCode: str = Query(..., description="校区代码")):
     """根据校区代码获取楼栋列表"""
     ensure_electricity_authenticated()
     datas = ele_client.get_buildings(schoolCode)
@@ -593,7 +679,7 @@ async def get_electricity_buildings(schoolCode: str = Query(..., description="�
 
 
 @app.get("/api/electricity/units")
-async def get_electricity_units(
+def get_electricity_units(
     schoolCode: str = Query(..., description="校区代码"),
     regCode: str = Query(..., description="楼栋代码")
 ):
@@ -604,7 +690,7 @@ async def get_electricity_units(
 
 
 @app.post("/api/electricity/verify-room")
-async def verify_room_api(payload: dict = Body(...)):
+def verify_room_api(payload: dict = Body(...)):
     """校验并切换绑定到新宿舍房间"""
     ensure_electricity_authenticated()
     school_code = payload.get("schoolCode", "")
@@ -638,7 +724,7 @@ RECHARGE_ORDERS: Dict[str, Dict[str, Any]] = {}
 
 
 @app.post("/api/electricity/recharge")
-async def recharge_electricity_api(req: ElectricityRechargeRequest):
+def recharge_electricity_api(req: ElectricityRechargeRequest):
     """
     创建宿舍电费在线充值订单并获取四川大学官方统一支付网关凭证与收银台表单
     支持宿舍照明电 (type=1) 与空调动力电 (type=2)，金额 1~500 元
@@ -652,12 +738,12 @@ async def recharge_electricity_api(req: ElectricityRechargeRequest):
     order_no = res.get("orderNo")
     if order_no:
         RECHARGE_ORDERS[order_no] = res
-    res["gatewayUrl"] = f"http://127.0.0.1:48080/api/electricity/pay_gateway?orderNo={order_no}"
+    res["gatewayUrl"] = f"http://127.0.0.1:48080/api/electricity/pay_gateway?orderNo={order_no}&token={get_secret_token()}"
     return res
 
 
 @app.get("/api/electricity/pay_gateway", response_class=HTMLResponse)
-async def electricity_pay_gateway_api(orderNo: str = Query(..., description="电费充值订单编号")):
+def electricity_pay_gateway_api(orderNo: str = Query(..., description="电费充值订单编号")):
     """
     提供川大官方收银台自提交中转页面，彻底解决浏览器 Mixed Content 降级、弹窗拦截与跨域参数丢失问题
     """
@@ -804,7 +890,7 @@ class DeviceOfflineRequest(BaseModel):
 
 
 @app.get("/api/wfw/card/status")
-async def get_wfw_card_status_api(refresh: bool = Query(default=False, description="是否强制刷新")):
+def get_wfw_card_status_api(refresh: bool = Query(default=False, description="是否强制刷新")):
     """获取校园一卡通实时卡内物理余额、今日支出、近30天明细流水与卡片状态"""
     try:
         res = wfw_client.get_card_status(force_refresh=refresh)
@@ -827,7 +913,7 @@ class CardNoteRequest(BaseModel):
 
 
 @app.get("/api/wfw/card/bookkeeping")
-async def get_card_bookkeeping_api(refresh: bool = Query(default=False, description="是否强制刷新一卡通流水")):
+def get_card_bookkeeping_api(refresh: bool = Query(default=False, description="是否强制刷新一卡通流水")):
     """获取校园一卡通消费记账统计、分类占比、近14天每日趋势与自定义备注"""
     try:
         card_res = wfw_client.get_card_status(force_refresh=refresh)
@@ -848,7 +934,7 @@ async def get_card_bookkeeping_api(refresh: bool = Query(default=False, descript
 
 
 @app.post("/api/wfw/card/note")
-async def update_card_note_api(payload: CardNoteRequest):
+def update_card_note_api(payload: CardNoteRequest):
     """保存或更新单笔交易流水自定义记账备注与标签"""
     if not payload.recordId:
         raise HTTPException(status_code=400, detail="交易流水 ID 不能为空")
@@ -860,7 +946,7 @@ async def update_card_note_api(payload: CardNoteRequest):
 
 
 @app.get("/api/wfw/network/status")
-async def get_wfw_network_status_api(refresh: bool = Query(default=False, description="是否强制刷新")):
+def get_wfw_network_status_api(refresh: bool = Query(default=False, description="是否强制刷新")):
     """获取校园网在线终端列表、连接数配额、分配 IP 与 MAC 地址"""
     try:
         res = wfw_client.get_network_status(force_refresh=refresh)
@@ -876,7 +962,7 @@ async def get_wfw_network_status_api(refresh: bool = Query(default=False, descri
 
 
 @app.post("/api/wfw/network/offline")
-async def offline_wfw_device_api(req: DeviceOfflineRequest):
+def offline_wfw_device_api(req: DeviceOfflineRequest):
     """远程下线指定校园网在线终端设备并释放连接数"""
     if not req.deviceId:
         raise HTTPException(status_code=400, detail="设备 MAC (deviceId) 不能为空")
@@ -894,7 +980,7 @@ async def offline_wfw_device_api(req: DeviceOfflineRequest):
 # ================== 扩展微服务 API：微应用广场、校车、失物招领、图书馆 ==================
 
 @app.get("/api/wfw/apps/all")
-async def get_wfw_apps_all_api(refresh: bool = Query(default=False, description="是否强制刷新微应用广场")):
+def get_wfw_apps_all_api(refresh: bool = Query(default=False, description="是否强制刷新微应用广场")):
     """获取四川大学 9 大分类全量 60+ 微应用广场清单与认证跳转"""
     try:
         return wfw_client.get_app_square(force_refresh=refresh)
@@ -903,7 +989,7 @@ async def get_wfw_apps_all_api(refresh: bool = Query(default=False, description=
 
 
 @app.get("/api/wfw/apps/search")
-async def search_wfw_apps_api(keyword: str = Query(default="", description="搜索关键词")):
+def search_wfw_apps_api(keyword: str = Query(default="", description="搜索关键词")):
     """按关键词在全校微应用中全局搜索"""
     try:
         results = wfw_client.search_apps(keyword)
@@ -913,18 +999,18 @@ async def search_wfw_apps_api(keyword: str = Query(default="", description="搜�
 
 
 @app.get("/api/wfw/card/lost_found")
-async def get_wfw_card_lost_found_api(student_id: str = Query(default="", description="自定义排查学号")):
+def get_wfw_card_lost_found_api(student_id: str = Query(default="", description="自定义排查学号")):
     """获取全校一卡通失物招领最新列表并进行学号安全自查"""
     try:
         # 若未指定学号，默认自动匹配当前已认证用户的学号
-        target_id = student_id.strip() or ele_client.cus_no or "2024141470117"
+        target_id = student_id.strip() or client.username or ele_client.cus_no or ""
         return wfw_client.get_card_lost_found(my_student_id=target_id)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"获取失物招领异常: {str(e)}")
 
 
 @app.get("/api/wfw/bus/schedule")
-async def get_wfw_shuttle_bus_api():
+def get_wfw_shuttle_bus_api():
     """获取望江、江安、华西校区间校园交通车时刻表与下一班车倒计时"""
     try:
         return wfw_client.get_shuttle_bus_schedule()
@@ -933,7 +1019,7 @@ async def get_wfw_shuttle_bus_api():
 
 
 @app.get("/api/wfw/library/status")
-async def get_wfw_library_status_api(refresh: bool = Query(default=False, description="是否强制刷新")):
+def get_wfw_library_status_api(refresh: bool = Query(default=False, description="是否强制刷新")):
     """获取图书馆读者证号、借阅额度、当前在借与欠费情况"""
     try:
         return wfw_client.get_library_status(force_refresh=refresh)
@@ -945,37 +1031,49 @@ async def get_wfw_library_status_api(refresh: bool = Query(default=False, descri
 # ================== 教务处核心业务 API ==================
 
 @app.get("/api/schedule")
-async def get_schedule():
-    """获取当前学期课表"""
+def get_schedule(refresh: bool = Query(default=False, description="是否跳过本地缓存强制刷新")):
+    """获取当前学期课表（带 3 分钟内存缓存，避免并发工具/视图重复爬网）"""
     ensure_authenticated()
+    if not refresh:
+        cached = api_cache.get("schedule", ttl_seconds=180)
+        if cached is not None:
+            return cached
     try:
-        return client.get_schedule()
+        return api_cache.set("schedule", client.get_schedule())
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"获取课表失败: {str(e)}")
 
 
 @app.get("/api/grades")
-async def get_grades():
-    """获取全量成绩与 GPA 统计"""
+def get_grades(refresh: bool = Query(default=False, description="是否跳过本地缓存强制刷新")):
+    """获取全量成绩与 GPA 统计（带 5 分钟内存缓存）"""
     ensure_authenticated()
+    if not refresh:
+        cached = api_cache.get("grades", ttl_seconds=300)
+        if cached is not None:
+            return cached
     try:
-        return client.get_grades()
+        return api_cache.set("grades", client.get_grades())
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"获取成绩失败: {str(e)}")
 
 
 @app.get("/api/exams")
-async def get_exams():
-    """获取考试日程"""
+def get_exams(refresh: bool = Query(default=False, description="是否跳过本地缓存强制刷新")):
+    """获取考试日程（带 5 分钟内存缓存）"""
     ensure_authenticated()
+    if not refresh:
+        cached = api_cache.get("exams", ttl_seconds=300)
+        if cached is not None:
+            return cached
     try:
-        return client.get_exams()
+        return api_cache.set("exams", client.get_exams())
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"获取考试日程失败: {str(e)}")
 
 
 @app.get("/api/schedule/export-ics")
-async def export_schedule_ics(
+def export_schedule_ics(
     startDate: str = Query(default="2026-08-31", description="第一周周一公历日期 (YYYY-MM-DD)"),
     alarmMinutes: int = Query(default=15, description="课前提醒分钟数"),
     download: bool = Query(default=False, description="是否直接以文件下载形式响应"),
@@ -1012,7 +1110,7 @@ async def export_schedule_ics(
 
 
 @app.get("/api/grades/export-csv")
-async def export_grades_csv(
+def export_grades_csv(
     onlyRequired: bool = Query(default=False, description="是否仅导出必修课程"),
     download: bool = Query(default=False, description="是否直接以文件下载形式响应"),
 ):
@@ -1063,7 +1161,7 @@ async def export_grades_csv(
 
 
 @app.get("/api/classrooms/buildings")
-async def get_classroom_buildings():
+def get_classroom_buildings():
     """获取支持查询自习室的校区与各校区常用教学楼字典"""
     return {
         "campuses": client.SCU_CAMPUS_DICT,
@@ -1072,7 +1170,7 @@ async def get_classroom_buildings():
 
 
 @app.get("/api/classrooms/free")
-async def get_free_classrooms_api(
+def get_free_classrooms_api(
     campus: str = Query(default="03", description="校区代码或名称，如 '03' 或 '江安'"),
     building: str = Query(default="301", description="教学楼代码或名称，如 '301' 或 '一教A座'"),
     date: Optional[str] = Query(default=None, description="查询日期，格式 YYYY-MM-DD，留空则为当天"),
@@ -1125,12 +1223,12 @@ def _save_todos(todos: List[Dict[str, Any]]) -> bool:
     return False
 
 @app.get("/api/todos")
-async def get_todos_api():
+def get_todos_api():
     """获取所有课程随堂备忘录与作业待办"""
     return {"todos": _load_todos()}
 
 @app.post("/api/todos")
-async def save_todos_api(payload: dict = Body(...)):
+def save_todos_api(payload: dict = Body(...)):
     """保存或更新课程随堂备忘录与作业待办"""
     todos = payload.get("todos", [])
     _save_todos(todos)
@@ -1139,11 +1237,15 @@ async def save_todos_api(payload: dict = Body(...)):
 
 # ================== 培养方案与均分测算模拟 API ==================
 @app.get("/api/program/scheme")
-async def get_program_scheme_api():
-    """获取培养方案全景大纲与未来加权均分/GPA预测模拟数据"""
+def get_program_scheme_api(refresh: bool = Query(default=False, description="是否跳过本地缓存强制刷新")):
+    """获取培养方案全景大纲与未来加权均分/GPA预测模拟数据（带 10 分钟内存缓存）"""
     ensure_authenticated()
+    if not refresh:
+        cached = api_cache.get("program_scheme", ttl_seconds=600)
+        if cached is not None:
+            return cached
     try:
-        return client.get_study_plan()
+        return api_cache.set("program_scheme", client.get_study_plan())
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"获取培养方案数据失败: {str(e)}")
 
@@ -1182,24 +1284,30 @@ class GrabConfigUpdateRequest(BaseModel):
     maxFailures: Optional[int] = None
     phase: Optional[str] = None
     majorId: Optional[str] = None
+    sleep_time: Optional[float] = None
+    sleep_jitter: Optional[float] = None
+    max_failures: Optional[int] = None
+    major_id: Optional[str] = None
 
 
 class GrabScheduledRequest(BaseModel):
-    scheduledTime: str
+    scheduledTime: Optional[str] = None
+    scheduled_time: Optional[str] = None
 
 
 @app.get("/api/grab/phases")
-async def get_grab_phases_api():
+def get_grab_phases_api():
     """获取四川大学支持的选课阶段元数据及当前选定阶段"""
     phases = list(PHASE_META.values())
     return {
         "currentPhase": grabber_manager.config.phase,
+        "current_phase": grabber_manager.config.phase,
         "phases": phases,
     }
 
 
 @app.get("/api/grab/major-id")
-async def get_major_id_api(refresh: bool = Query(default=False, description="是否重新从教务处探测")):
+def get_major_id_api(refresh: bool = Query(default=False, description="是否重新从教务处探测")):
     """获取当前学生的方案计划号 (fajhh)"""
     ensure_authenticated()
     major_id = grabber_manager.config.major_id
@@ -1218,7 +1326,7 @@ async def get_major_id_api(refresh: bool = Query(default=False, description="是
 
 
 @app.get("/api/grab/search")
-async def search_courses_api(
+def search_courses_api(
     keyword: str = Query(..., description="课程名称或课程号"),
     phase: str = Query(default="free", description="选课阶段 (free, plan, depart, school)"),
     majorId: Optional[str] = Query(default=None, description="自定义方案计划号"),
@@ -1267,7 +1375,7 @@ async def search_courses_api(
 
 
 @app.get("/api/grab/selected")
-async def get_selected_courses_api():
+def get_selected_courses_api():
     """获取当前已选中的课程列表（用于周课表排课与冲突比对）"""
     ensure_authenticated()
     try:
@@ -1282,7 +1390,7 @@ async def get_selected_courses_api():
 
 
 @app.get("/api/grab/tasks")
-async def get_grab_tasks_api():
+def get_grab_tasks_api():
     """获取当前抢课任务队列（含各任务状态、尝试次数、备选组 ID）"""
     tasks_data = []
     with grabber_manager._lock:
@@ -1322,7 +1430,7 @@ async def get_grab_tasks_api():
 
 
 @app.post("/api/grab/tasks")
-async def add_grab_task_api(req: GrabTaskAddRequest):
+def add_grab_task_api(req: GrabTaskAddRequest):
     """将目标课程添加到抢课任务队列中，支持指定互斥备选组 (groupId)"""
     course = CourseItem(
         course_id=req.courseId.strip(),
@@ -1353,7 +1461,7 @@ async def add_grab_task_api(req: GrabTaskAddRequest):
 
 
 @app.delete("/api/grab/tasks/{kc_id}")
-async def delete_grab_task_api(kc_id: str):
+def delete_grab_task_api(kc_id: str):
     """从抢课队列中移除指定课程任务"""
     ok = grabber_manager.remove_task(kc_id)
     if not ok:
@@ -1362,21 +1470,21 @@ async def delete_grab_task_api(kc_id: str):
 
 
 @app.post("/api/grab/tasks/clear")
-async def clear_grab_tasks_api(payload: GrabTasksClearRequest = Body(default=GrabTasksClearRequest())):
+def clear_grab_tasks_api(payload: GrabTasksClearRequest = Body(default=GrabTasksClearRequest())):
     """清空抢课队列（支持只清空已完成/终态任务）"""
     grabber_manager.clear_tasks(only_finished=payload.onlyFinished)
     return {"success": True, "message": "队列已清空"}
 
 
 @app.put("/api/grab/tasks/reorder")
-async def reorder_grab_tasks_api(req: GrabTasksReorderRequest):
+def reorder_grab_tasks_api(req: GrabTasksReorderRequest):
     """批量调整抢课队列任务优先级顺序"""
     grabber_manager.reorder_tasks(req.orderedKcIds)
     return {"success": True, "message": "任务优先级顺序已更新"}
 
 
 @app.post("/api/grab/start")
-async def start_grab_api():
+def start_grab_api():
     """启动后台抢课守护线程"""
     ensure_authenticated()
     ok, msg = grabber_manager.start_engine(client)
@@ -1390,7 +1498,7 @@ async def start_grab_api():
 
 
 @app.post("/api/grab/stop")
-async def stop_grab_api():
+def stop_grab_api():
     """停止后台抢课守护线程"""
     ok, msg = grabber_manager.stop_engine()
     if not ok:
@@ -1403,50 +1511,63 @@ async def stop_grab_api():
 
 
 @app.get("/api/grab/status")
-async def get_grab_status_api():
+def get_grab_status_api():
     """获取当前抢课运行状态（时长、尝试次数、成功率、各状态任务统计等）"""
     return grabber_manager.get_status_overview()
 
 
 @app.get("/api/grab/logs")
-async def get_grab_logs_api(since_id: int = Query(default=0, description="增量日志序列号游标")):
+def get_grab_logs_api(since_id: int = Query(default=0, description="增量日志序列号游标")):
     """增量拉取最新的抢课控制台日志"""
     logs = grabber_manager.get_logs(since_id=since_id)
+    latest_id = logs[-1]["id"] if logs else since_id
     return {
         "logs": logs,
         "count": len(logs),
-        "latestId": logs[-1]["id"] if logs else since_id,
+        "latestId": latest_id,
+        "last_id": latest_id,
         "isRunning": grabber_manager.is_running,
     }
 
 
 @app.get("/api/grab/config")
-async def get_grab_config_api():
+def get_grab_config_api():
     """获取抢课配置参数"""
+    cfg = grabber_manager.config
     return {
-        "sleepTime": grabber_manager.config.sleep_time,
-        "sleepJitter": grabber_manager.config.sleep_jitter,
-        "maxFailures": grabber_manager.config.max_failures,
-        "phase": grabber_manager.config.phase,
-        "majorId": grabber_manager.config.major_id,
+        "sleepTime": cfg.sleep_time,
+        "sleepJitter": cfg.sleep_jitter,
+        "maxFailures": cfg.max_failures,
+        "phase": cfg.phase,
+        "majorId": cfg.major_id,
+        "scheduledTime": cfg.scheduled_time,
+        "sleep_time": cfg.sleep_time,
+        "sleep_jitter": cfg.sleep_jitter,
+        "max_failures": cfg.max_failures,
+        "major_id": cfg.major_id,
+        "scheduled_time": cfg.scheduled_time,
     }
 
 
 @app.post("/api/grab/config")
-async def update_grab_config_api(req: GrabConfigUpdateRequest):
+def update_grab_config_api(req: GrabConfigUpdateRequest):
     """更新抢课配置参数（休眠秒数、抖动、选课阶段、专业号等）"""
     cfg = grabber_manager.config
-    if req.sleepTime is not None:
-        cfg.sleep_time = max(0.2, float(req.sleepTime))
-    if req.sleepJitter is not None:
-        cfg.sleep_jitter = max(0.0, float(req.sleepJitter))
-    if req.maxFailures is not None:
-        cfg.max_failures = max(1, int(req.maxFailures))
-    if req.phase is not None:
-        if req.phase in PHASE_META:
-            cfg.phase = req.phase
-    if req.majorId is not None:
-        cfg.major_id = req.majorId.strip()
+    sleep_time = req.sleepTime if req.sleepTime is not None else req.sleep_time
+    sleep_jitter = req.sleepJitter if req.sleepJitter is not None else req.sleep_jitter
+    max_failures = req.maxFailures if req.maxFailures is not None else req.max_failures
+    major_id = req.majorId if req.majorId is not None else req.major_id
+
+    if sleep_time is not None:
+        cfg.sleep_time = max(0.2, float(sleep_time))
+    if sleep_jitter is not None:
+        cfg.sleep_jitter = max(0.0, float(sleep_jitter))
+    if max_failures is not None:
+        cfg.max_failures = max(1, int(max_failures))
+    if req.phase is not None and req.phase in PHASE_META:
+        cfg.phase = req.phase
+    if major_id is not None:
+        cfg.major_id = major_id.strip()
 
     grabber_manager.save_config()
     return {
@@ -1474,18 +1595,16 @@ async def stream_grab_logs_api(request: Request):
         q = asyncio.Queue(maxsize=200)
         grabber_manager.subscribe_logs(q, loop)
         try:
-            # 1. 建立长连接时，优先下发最近 25 条历史日志，让前端控制台瞬间就绪
             recent = grabber_manager.get_logs(since_id=max(0, grabber_manager._log_counter - 25))
             for item in recent:
-                yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
+                yield f"data: {json.dumps({'type': 'log', 'log': item}, ensure_ascii=False)}\n\n"
 
-            # 2. 持续等待新日志，带 15 秒心跳包保持长连接活性
             while True:
                 if await request.is_disconnected():
                     break
                 try:
                     item = await asyncio.wait_for(q.get(), timeout=15.0)
-                    yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
+                    yield f"data: {json.dumps({'type': 'log', 'log': item}, ensure_ascii=False)}\n\n"
                 except asyncio.TimeoutError:
                     yield ": ping\n\n"
         finally:
@@ -1503,16 +1622,19 @@ async def stream_grab_logs_api(request: Request):
 
 
 @app.get("/api/grab/scheduled")
-async def get_grab_scheduled_api():
+def get_grab_scheduled_api():
     """获取当前毫秒级定时开抢任务状态、目标时间与剩余倒计时"""
     return grabber_manager.get_scheduled_status()
 
 
 @app.post("/api/grab/scheduled")
-async def set_grab_scheduled_api(req: GrabScheduledRequest):
+def set_grab_scheduled_api(req: GrabScheduledRequest):
     """设置毫秒级定时开抢时间并启动后台待命与开抢前 30s 自动预热机制"""
     ensure_authenticated()
-    ok, msg, data = grabber_manager.set_scheduled_time(req.scheduledTime, client)
+    target_time = (req.scheduledTime or req.scheduled_time or "").strip()
+    if not target_time:
+        raise HTTPException(status_code=400, detail="请指定定时开抢时间")
+    ok, msg, data = grabber_manager.set_scheduled_time(target_time, client)
     if not ok:
         raise HTTPException(status_code=400, detail=msg)
     return {
@@ -1523,7 +1645,8 @@ async def set_grab_scheduled_api(req: GrabScheduledRequest):
 
 
 @app.delete("/api/grab/scheduled")
-async def cancel_grab_scheduled_api():
+@app.post("/api/grab/scheduled/cancel")
+def cancel_grab_scheduled_api():
     """取消定时开抢计划"""
     ok, msg = grabber_manager.cancel_scheduled()
     return {
@@ -1534,4 +1657,4 @@ async def cancel_grab_scheduled_api():
 
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="127.0.0.1", port=48080)
+    uvicorn.run(app, host="127.0.0.1", port=48080, log_level="warning")

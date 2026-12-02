@@ -23,10 +23,7 @@ from typing import Dict, Any, Optional, Tuple, List
 import requests
 from gmssl import sm2
 
-try:
-    import ddddocr
-except ImportError:
-    ddddocr = None
+from ocr_service import get_ocr
 
 
 class SCUUnifiedAuthHub:
@@ -51,15 +48,8 @@ class SCUUnifiedAuthHub:
 
     @property
     def ocr(self):
-        """懒加载本地轻量 OCR 引擎并抑制标准输出污染"""
-        if self._ocr_instance is None and ddddocr is not None:
-            old_stdout = sys.stdout
-            try:
-                sys.stdout = io.StringIO()
-                self._ocr_instance = ddddocr.DdddOcr(show_ad=False)
-            finally:
-                sys.stdout = old_stdout
-        return self._ocr_instance
+        """共享全局懒加载 OCR 引擎"""
+        return get_ocr()
 
     def _create_session(self) -> requests.Session:
         s = requests.Session()
@@ -164,6 +154,14 @@ class SCUUnifiedAuthHub:
                 continue
             elif "invalid_password" in err_desc or "Bad credentials" in msg:
                 raise RuntimeError("学号或统一身份认证密码错误，请核对！")
+            elif "login_failed_will_lock_" in err_desc:
+                lock_parts = err_desc.replace("login_failed_will_lock_", "").split("_")
+                progress = f"{lock_parts[0]}/{lock_parts[1]}" if len(lock_parts) == 2 else ""
+                raise RuntimeError(
+                    f"学号或统一身份认证密码错误（错误计数 {progress}，连续错满 5 次将临时锁定；若修改过密码请重新输入，或切换「手机扫码」免密登录）"
+                )
+            elif "locked" in err_desc.lower() or "lock" in msg.lower():
+                raise RuntimeError("统一身份认证账号当前已被临时锁定，请稍后再试或使用「手机扫码」登录")
             else:
                 err_detail = err_desc or msg or "未知认证错误"
                 raise RuntimeError(f"统一身份认证失败: {err_detail} (错误码: {code})")

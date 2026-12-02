@@ -26,10 +26,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
-try:
-    import ddddocr
-except ImportError:
-    ddddocr = None
+from ocr_service import get_ocr
 
 logger = logging.getLogger("CourseGrabber")
 
@@ -250,16 +247,8 @@ class CourseGrabberManager:
 
     @property
     def ocr(self):
-        """懒加载本地 ddddocr 引擎并抑制控制台标准输出"""
-        if self._ocr is None and ddddocr is not None:
-            import io
-            old_stdout = sys.stdout
-            try:
-                sys.stdout = io.StringIO()
-                self._ocr = ddddocr.DdddOcr(show_ad=False)
-            finally:
-                sys.stdout = old_stdout
-        return self._ocr
+        """共享全局懒加载 OCR 引擎"""
+        return get_ocr()
 
     def subscribe_logs(self, queue, loop):
         """注册 SSE 实时日志推送队列"""
