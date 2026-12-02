@@ -10,6 +10,7 @@ import os
 import json
 import datetime
 from typing import Dict, Any, List, Optional
+from storage_utils import get_file_lock, read_json_file, write_json_atomic
 try:
     from path_utils import get_data_dir
     DATA_DIR = get_data_dir()
@@ -19,81 +20,68 @@ HISTORY_FILE = os.path.join(DATA_DIR, "electricity_history.json")
 
 
 def _ensure_data_dir():
-    if not os.path.exists(DATA_DIR):
-        os.makedirs(DATA_DIR, exist_ok=True)
+    parent = os.path.dirname(HISTORY_FILE) or DATA_DIR
+    if parent and not os.path.exists(parent):
+        os.makedirs(parent, exist_ok=True)
 
 
 def load_history_records() -> List[Dict[str, Any]]:
-    """加载所有历史抄表记录 (100% 真实数据)"""
+    """线程安全加载所有历史抄表记录 (100% 真实数据)"""
     _ensure_data_dir()
-    if not os.path.exists(HISTORY_FILE):
-        return []
-    try:
-        with open(HISTORY_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            # 过滤掉任何可能存在的历史虚构基线数据
-            if isinstance(data, list):
-                return [r for r in data if not r.get("isBaseline")]
-            return []
-    except Exception as e:
-        print(f"[EleHistory] 读取历史记录失败: {e}")
-        return []
+    data = read_json_file(HISTORY_FILE, default=[])
+    if isinstance(data, list):
+        return [r for r in data if isinstance(r, dict) and not r.get("isBaseline")]
+    return []
 
 
 def save_history_records(records: List[Dict[str, Any]]) -> bool:
-    """持久化历史抄表记录 (保留最新 500 条真实记录)"""
+    """线程安全原子持久化历史抄表记录 (保留最新 500 条真实记录)"""
     _ensure_data_dir()
-    try:
-        # 确保不写入 baseline 数据
-        clean_records = [r for r in records if not r.get("isBaseline")][-500:]
-        with open(HISTORY_FILE, "w", encoding="utf-8") as f:
-            json.dump(clean_records, f, ensure_ascii=False, indent=2)
-        return True
-    except Exception as e:
-        print(f"[EleHistory] 写入历史记录失败: {e}")
-        return False
+    clean_records = [r for r in records if isinstance(r, dict) and not r.get("isBaseline")][-500:]
+    return write_json_atomic(HISTORY_FILE, clean_records)
 
 
 def record_snapshot(room_display: str, air_balance: Optional[float], light_balance: Optional[float], price: float = 0.5464) -> Dict[str, Any]:
     """
-    记录一次真实抄表快照
+    线程安全记录一次真实抄表快照
     防抖：若 15 分钟内且度数未发生变化，则不重复插入
     """
-    records = load_history_records()
-    now = datetime.datetime.now()
-    now_ts = int(now.timestamp())
-    now_date = now.strftime("%Y-%m-%d")
-    now_time = now.strftime("%H:%M:%S")
+    with get_file_lock(HISTORY_FILE):
+        records = load_history_records()
+        now = datetime.datetime.now()
+        now_ts = int(now.timestamp())
+        now_date = now.strftime("%Y-%m-%d")
+        now_time = now.strftime("%H:%M:%S")
 
-    air_val = round(float(air_balance), 2) if air_balance is not None else None
-    light_val = round(float(light_balance), 2) if light_balance is not None else None
-    total_val = round((air_val or 0.0) + (light_val or 0.0), 2)
+        air_val = round(float(air_balance), 2) if air_balance is not None else None
+        light_val = round(float(light_balance), 2) if light_balance is not None else None
+        total_val = round((air_val or 0.0) + (light_val or 0.0), 2)
 
-    # 防抖检查
-    if records:
-        last = records[-1]
-        last_ts = last.get("timestamp", 0)
-        # 15 分钟 (900秒) 内，且度数完全一致
-        if (now_ts - last_ts < 900) and last.get("air") == air_val and last.get("light") == light_val:
-            return {"recorded": False, "reason": "15分钟内度数未变，防抖忽略", "current": last}
+        # 防抖检查
+        if records:
+            last = records[-1]
+            last_ts = last.get("timestamp", 0)
+            # 15 分钟 (900秒) 内，且度数完全一致
+            if (now_ts - last_ts < 900) and last.get("air") == air_val and last.get("light") == light_val:
+                return {"recorded": False, "reason": "15分钟内度数未变，防抖忽略", "current": last}
 
-    new_entry = {
-        "id": f"ele_{now_ts}",
-        "timestamp": now_ts,
-        "date": now_date,
-        "time": now_time,
-        "datetime": f"{now_date} {now_time}",
-        "room": room_display or "当前宿舍",
-        "air": air_val,
-        "light": light_val,
-        "total": total_val,
-        "price": price,
-        "estimatedCost": round(total_val * price, 2)
-    }
+        new_entry = {
+            "id": f"ele_{now_ts}",
+            "timestamp": now_ts,
+            "date": now_date,
+            "time": now_time,
+            "datetime": f"{now_date} {now_time}",
+            "room": room_display or "当前宿舍",
+            "air": air_val,
+            "light": light_val,
+            "total": total_val,
+            "price": price,
+            "estimatedCost": round(total_val * price, 2)
+        }
 
-    records.append(new_entry)
-    save_history_records(records)
-    return {"recorded": True, "entry": new_entry}
+        records.append(new_entry)
+        save_history_records(records)
+        return {"recorded": True, "entry": new_entry}
 
 
 def _get_record_ts(rec: Dict[str, Any]) -> Optional[float]:

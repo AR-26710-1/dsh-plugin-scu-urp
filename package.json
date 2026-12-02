@@ -37,6 +37,7 @@
     "icon.png",
     "marketplace.json",
     "server/*.py",
+    "server/routers/*.py",
     "server/requirements.txt",
     "LICENSE",
     "THIRD_PARTY_NOTICES.md",

@@ -10,6 +10,7 @@ import os
 import json
 import datetime
 from typing import Dict, Any, List, Optional
+from storage_utils import read_json_file, update_json_atomic
 try:
     from path_utils import get_data_dir
     DATA_DIR = get_data_dir()
@@ -19,48 +20,39 @@ NOTES_FILE = os.path.join(DATA_DIR, "card_notes.json")
 
 
 def _ensure_data_dir():
-    if not os.path.exists(DATA_DIR):
-        os.makedirs(DATA_DIR, exist_ok=True)
+    parent = os.path.dirname(NOTES_FILE) or DATA_DIR
+    if parent and not os.path.exists(parent):
+        os.makedirs(parent, exist_ok=True)
 
 
 def load_card_notes() -> Dict[str, Any]:
-    """加载所有自定义交易备注与记账标签"""
+    """线程安全加载所有自定义交易备注与记账标签"""
     _ensure_data_dir()
-    if not os.path.exists(NOTES_FILE):
-        return {}
-    try:
-        with open(NOTES_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            return data if isinstance(data, dict) else {}
-    except Exception as e:
-        print(f"[CardBookkeeping] 读取记账备注失败: {e}")
-        return {}
+    data = read_json_file(NOTES_FILE, default={})
+    return data if isinstance(data, dict) else {}
 
 
 def save_card_note(record_id: str, note: str, tag: str = "") -> bool:
-    """保存或更新单笔交易自定义备注"""
+    """线程安全原子保存或更新单笔交易自定义备注"""
     _ensure_data_dir()
-    notes = load_card_notes()
     clean_note = note.strip()
     clean_tag = tag.strip()
 
-    if not clean_note and not clean_tag:
-        # 清除备注
-        notes.pop(record_id, None)
-    else:
-        notes[record_id] = {
-            "note": clean_note,
-            "tag": clean_tag,
-            "updatedAt": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        }
+    def _updater(notes: Any) -> Dict[str, Any]:
+        if not isinstance(notes, dict):
+            notes = {}
+        if not clean_note and not clean_tag:
+            notes.pop(record_id, None)
+        else:
+            notes[record_id] = {
+                "note": clean_note,
+                "tag": clean_tag,
+                "updatedAt": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            }
+        return notes
 
-    try:
-        with open(NOTES_FILE, "w", encoding="utf-8") as f:
-            json.dump(notes, f, ensure_ascii=False, indent=2)
-        return True
-    except Exception as e:
-        print(f"[CardBookkeeping] 保存记账备注失败: {e}")
-        return False
+    ok, _ = update_json_atomic(NOTES_FILE, dict, _updater)
+    return ok
 
 
 def analyze_card_records(records: List[Dict[str, Any]]) -> Dict[str, Any]:

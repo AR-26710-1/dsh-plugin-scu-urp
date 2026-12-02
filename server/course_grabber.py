@@ -371,6 +371,7 @@ class CourseGrabberManager:
 
             return {
                 "hasScheduled": has_scheduled,
+                "isScheduled": has_scheduled,
                 "scheduledTime": self.config.scheduled_time,
                 "targetDateTime": target_str,
                 "remainingSeconds": round(remaining_sec, 2),
@@ -1106,10 +1107,12 @@ class CourseGrabberManager:
             has_scheduled = bool(self.scheduled_epoch and self.scheduled_epoch > 0)
             remaining_sec = max(0.0, self.scheduled_epoch - time.time()) if has_scheduled else 0.0
 
+            elapsed_formatted = str(datetime.timedelta(seconds=elapsed_sec))
             return {
                 "isRunning": self.is_running,
                 "elapsedSeconds": elapsed_sec,
-                "elapsedFormatted": str(datetime.timedelta(seconds=elapsed_sec)),
+                "elapsedFormatted": elapsed_formatted,
+                "duration": elapsed_formatted,
                 "totalAttempts": self.total_attempts,
                 "successCount": success,
                 "failedCount": failed,
@@ -1121,6 +1124,7 @@ class CourseGrabberManager:
                 "phaseName": PHASE_META.get(self.config.phase, {}).get("name", "自由选课"),
                 "majorId": self.config.major_id,
                 "hasScheduled": has_scheduled,
+                "isScheduled": has_scheduled,
                 "scheduledTime": self.config.scheduled_time,
                 "isScheduledWaiting": self.is_scheduled_waiting,
                 "scheduledRemainingSeconds": round(remaining_sec, 2),

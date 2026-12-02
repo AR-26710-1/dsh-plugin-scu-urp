@@ -464,11 +464,11 @@ export function apply(ctx, config) {
 
     registerJsonTool({
       name: 'scu_create_electricity_recharge',
-      description: '为四川大学宿舍电费创建在线购电充值订单，支持为空调动力用电 (type=1) 或宿舍照明用电 (type=2) 充值 1~500 元，并返回川大官方统一支付中心收银台支付信息与订单号。',
+      description: '为四川大学宿舍电费创建在线购电充值订单，支持为宿舍照明用电 (type=1) 或空调动力用电 (type=2) 充值 1~500 元，并返回川大官方统一支付中心收银台支付信息与订单号。',
       parameters: {
         type: 'object',
         properties: {
-          type: { type: 'integer', description: '用电回路类型：1 为空调动力电，2 为宿舍照明电。', enum: [1, 2] },
+          type: { type: 'integer', description: '用电回路类型：1 为宿舍照明电，2 为空调动力电。', enum: [1, 2] },
           amount: { type: 'number', description: '充值金额 (人民币元)，取值范围 1 ~ 500 元。' },
         },
         required: ['type', 'amount'],
@@ -494,7 +494,7 @@ export function apply(ctx, config) {
         const estKwh = (value.amount / 0.5464).toFixed(2)
         return [{
           type: 'text',
-          text: `⚡ **四川大学宿舍电费购电订单已生成**:\n• **订单编号**: \`${value.orderNo}\`\n• **充值项目**: ${value.feeType} (${value.type === 1 ? '空调动力回路' : '照明回路'})\n• **充值金额**: **¥ ${value.amount} 元** (折合预估约 **${estKwh} 度**)\n• **充值房间**: ${value.roomName}\n• **支付网关**: 四川大学统一支付中心官方收银台\n\n💡 **支付方式**: 请在插件左侧的微服务大厅【宿舍用电】看板中点击【在线购电】，系统将自动拉起官方聚合支付收银台完成微信扫码支付；资金直达川大财务处，支付后系统将自动刷新电表度数。`,
+          text: `⚡ **四川大学宿舍电费购电订单已生成**:\n• **订单编号**: \`${value.orderNo}\`\n• **充值项目**: ${value.feeType} (${value.type === 1 ? '照明回路' : '空调动力回路'})\n• **充值金额**: **¥ ${value.amount} 元** (折合预估约 **${estKwh} 度**)\n• **充值房间**: ${value.roomName}\n• **支付网关**: 四川大学统一支付中心官方收银台\n\n💡 **支付方式**: 请在插件左侧的微服务大厅【宿舍用电】看板中点击【在线购电】，系统将自动拉起官方聚合支付收银台完成微信扫码支付；资金直达川大财务处，支付后系统将自动刷新电表度数。`,
         }]
       },
       async execute(args) {
@@ -687,26 +687,91 @@ export function apply(ctx, config) {
         },
         additionalProperties: false,
       },
-      render(_args, value) {
+      render(args, value) {
         if (!value.success) return [{ type: 'text', text: `查询校车时刻表失败: ${value.error}` }]
         const d = value.data
-        const nextTip = d.nextBus
-          ? `• **下一班待发校车**: **${d.nextBus}** (距发车还有 **${d.countdownMinutes} 分钟**)\n`
-          : '• **今日班次**: **今日计划班车已全部发车完毕**\n'
+        const routes = Array.isArray(d.routes) ? d.routes : []
+        const isFiltered = Boolean(d.selectedRoute || args?.route)
+        const targetRoute = isFiltered && routes.length === 1 ? routes[0] : null
+        const nextBus = targetRoute ? (targetRoute.nextBus ?? d.nextBus) : d.nextBus
+        const countdown = targetRoute ? (targetRoute.countdownMinutes ?? d.countdownMinutes) : d.countdownMinutes
+        const titleSuffix = targetRoute ? ` (${targetRoute.name})` : ''
+        const nextTip = nextBus
+          ? `• **${targetRoute ? '该路线下一班待发校车' : '下一班待发校车'}**: **${nextBus}** (距发车还有 **${countdown ?? 0} 分钟**)\n`
+          : `• **${targetRoute ? '该路线今日班次' : '今日班次'}**: **今日计划班车已全部发车完毕**\n`
         let routeDetails = ''
-        if (d.routes && d.routes.length > 0) {
-          const rows = d.routes.map(r => {
-            const timetableStr = Array.isArray(r.timetable) ? r.timetable.slice(0, 8).join(', ') + ' ...' : r.timetable
-            return `• **${r.name}**: ${r.station}\n  班次: ${timetableStr}`
+        if (routes.length > 0) {
+          const rows = routes.map(r => {
+            const tt = Array.isArray(r.timetable) ? r.timetable : []
+            const timetableStr = targetRoute
+              ? tt.join(', ')
+              : (tt.length > 8 ? `${tt.slice(0, 8).join(', ')} ...` : tt.join(', '))
+            const routeNextLabel = r.nextBus
+              ? ` · 下一班 **${r.nextBus}** (${r.countdownMinutes ?? 0}分钟后)`
+              : ' · 今日已发完'
+            return `• **${r.name}**: ${r.station} (${r.price || '4 元'})${routeNextLabel}\n  班次: ${timetableStr}`
           })
-          routeDetails = '\n\n**各校区乘车点与主要班次**:\n' + rows.join('\n')
+          routeDetails = `\n\n**${targetRoute ? '路线乘车点与完整班次' : '各校区乘车点与主要班次'}**:\n` + rows.join('\n')
         }
         return [{
           type: 'text',
-          text: `**川大校园交通车 (校车) 时刻看板**:\n• **当前运行模式**: **${d.dayTypeText || '工作日班次'}** (当前时间: ${d.currentTime})\n${nextTip}• **乘车费用**: 4 元 / 5 元 (学生可直接刷校园一卡通)${routeDetails}\n\n提示: 高峰期学校会根据排队人数增派加班车，请提前 5-10 分钟到达乘车点候车。`,
+          text: `**川大校园交通车 (校车) 时刻看板${titleSuffix}**:\n• **当前运行模式**: **${d.dayTypeText || '工作日班次'}** (当前时间: ${d.currentTime})\n${nextTip}• **乘车费用**: ${targetRoute?.price || '4 元 / 5 元 (学生可直接刷校园一卡通)'}${routeDetails}\n\n提示: 高峰期学校会根据排队人数增派加班车，请提前 5-10 分钟到达乘车点候车。`,
         }]
       },
-      execute: () => callBackend('/api/wfw/bus/schedule', {}, '无法连接到本地微服务后端'),
+      async execute(args = {}) {
+        const reqRoute = typeof args.route === 'string' ? args.route.trim() : ''
+        const query = reqRoute ? `?route=${encodeURIComponent(reqRoute)}` : ''
+        const res = await callBackend(`/api/wfw/bus/schedule${query}`, {}, '无法连接到本地微服务后端')
+        if (!res.success) return res
+        const data = res.data || {}
+        if (!reqRoute) return res
+
+        const allRoutes = Array.isArray(data.routes) ? data.routes : []
+        const lowerReq = reqRoute.toLowerCase()
+        const matched = allRoutes.find(
+          (r) => String(r.id || '').toLowerCase() === lowerReq || String(r.name || '').toLowerCase().includes(lowerReq)
+        )
+        if (!matched) {
+          return {
+            success: false,
+            error: `未找到匹配的校车路线 "${reqRoute}"，可选值: wj_ja, ja_wj, wj_hx, ja_hx`,
+          }
+        }
+
+        // 若后端未附带该路线自身的 nextBus/countdownMinutes，则在本地计算兜底
+        let nextBus = matched.nextBus ?? null
+        let countdownMinutes = matched.countdownMinutes ?? null
+        if (nextBus === null && Array.isArray(matched.timetable) && data.currentTime) {
+          const [ch, cm] = String(data.currentTime).split(':').map(Number)
+          if (!Number.isNaN(ch) && !Number.isNaN(cm)) {
+            const nowMin = ch * 60 + cm
+            let bestDiff = Infinity
+            for (const tStr of matched.timetable) {
+              const [th, tm] = String(tStr).split(':').map(Number)
+              if (Number.isNaN(th) || Number.isNaN(tm)) continue
+              const diff = th * 60 + tm - nowMin
+              if (diff >= 0 && diff < bestDiff) {
+                bestDiff = diff
+                nextBus = tStr
+                countdownMinutes = diff
+              }
+            }
+          }
+        }
+
+        return {
+          success: true,
+          data: {
+            ...data,
+            selectedRoute: matched.id,
+            selectedRouteName: matched.name,
+            nextBus,
+            countdownMinutes: nextBus ? countdownMinutes : null,
+            isFinishedToday: !nextBus,
+            routes: [{ ...matched, nextBus, countdownMinutes: nextBus ? countdownMinutes : null }],
+          },
+        }
+      },
     })
 
     registerJsonTool({
@@ -757,7 +822,14 @@ export function apply(ctx, config) {
           text: `**川大图书馆读者证状态**:\n• **读者证号**: \`${d.readerNo || '--'}\` (${d.readerType || '本科生'})\n• **证件状态**: **${d.status || '正常'}**\n• **当前借阅**: **${d.currentBorrowed || 0} / ${d.maxBorrowable || 30} 册** (已用额度: ${d.borrowPercentage || 0}%)\n• **欠费金额**: **¥ ${d.arrears !== undefined ? d.arrears.toFixed(2) : '0.00'}**\n• **累计借阅**: **${d.totalBorrowed || 0} 册** (注册日期: ${d.registerDate || '--'})\n\n快速入口: [馆藏图书检索 ↗](${d.searchUrl || 'https://wfw.scu.edu.cn/site/library/collection'}) · [我的借阅历史 ↗](${d.historyUrl || 'https://wfw.scu.edu.cn/site/library/history'})`,
         }]
       },
-      execute: (args = {}) => callBackend(`/api/wfw/library/status${args.refresh ? '?refresh=true' : ''}`, {}, '无法连接到本地微服务后端'),
+      execute: async (args = {}) => {
+        const res = await callBackend(`/api/wfw/library/status${args.refresh ? '?refresh=true' : ''}`, {}, '无法连接到本地微服务后端')
+        if (!res.success) return res
+        if (res.data && res.data.success === false) {
+          return { success: false, error: res.data.message || '获取图书馆读者信息失败', data: res.data }
+        }
+        return res
+      },
     })
   })
 }

@@ -14,6 +14,7 @@ import sys
 import time
 import hashlib
 import datetime
+import threading
 from typing import Dict, Any, List, Optional, Tuple
 import requests
 
@@ -24,6 +25,7 @@ class SCUUrpClient:
     BASE_URL = "http://zhjw.scu.edu.cn"
 
     def __init__(self, username: str = "", password: str = ""):
+        self._session_lock = threading.RLock()
         self.username = username
         self.password = password
         self.session = requests.Session()
@@ -93,31 +95,47 @@ class SCUUrpClient:
         return f"{p1}*{p2}"
 
     def update_credentials(self, username: str, password: str):
-        self.username = username
-        self.password = password
-        self.is_logged_in = False
+        with self._session_lock:
+            self.username = username
+            self.password = password
+            self.is_logged_in = False
 
     def update_session(self, session: requests.Session, username: str = "", student_name: str = ""):
         """从统一认证中枢注入已登录的 requests.Session 与用户信息"""
-        self.session.cookies.clear()
-        self.session.cookies.update(session.cookies)
-        self.is_logged_in = True
-        if username:
-            self.username = username
-        if student_name:
-            self.student_name = student_name
+        with self._session_lock:
+            self.session.cookies.clear()
+            self.session.cookies.update(session.cookies)
+            self.is_logged_in = True
+            if username:
+                self.username = username
+            if student_name:
+                self.student_name = student_name
+
+    def clear_state(self):
+        """线程安全清空教务系统会话与用户状态"""
+        with self._session_lock:
+            self.username = ""
+            self.password = ""
+            self.student_name = ""
+            self.is_logged_in = False
+            self.session.cookies.clear()
 
     def _get_cookie_safe(self, name: str) -> str:
         """安全读取 Cookie，避免 requests 抛出 CookieConflictError"""
-        for cookie in self.session.cookies:
-            if cookie.name == name:
-                return cookie.value
-        return ""
+        with self._session_lock:
+            for cookie in self.session.cookies:
+                if cookie.name == name:
+                    return cookie.value
+            return ""
 
     def login(self, max_retries: int = 5) -> Tuple[bool, str]:
         """
-        执行教务系统登录流程，带会话修复、字符清洗与自动重试
+        执行教务系统登录流程，带会话修复、字符清洗与自动重试（线程安全会话锁保护）
         """
+        with self._session_lock:
+            return self._login_unlocked(max_retries=max_retries)
+
+    def _login_unlocked(self, max_retries: int = 5) -> Tuple[bool, str]:
         if not self.username or not self.password:
             return False, "学号或密码为空"
 
@@ -263,66 +281,70 @@ class SCUUrpClient:
         return False, "教务系统登录未能成功，请检查网络或账号密码"
 
     def request(self, method: str, path: str, **kwargs) -> requests.Response:
-        """带自动重连与会话保活的统一请求封装"""
+        """带自动重连与会话保活的统一请求封装（线程安全会话锁保护）"""
         url = path if path.startswith("http") else f"{self.BASE_URL}{path}"
-        resp = self.session.request(method, url, headers=self.headers, timeout=15, **kwargs)
+        with self._session_lock:
+            resp = self.session.request(method, url, headers=self.headers, timeout=15, **kwargs)
 
-        # 检查是否重定向到登录页或返回未登录状态
-        if "/login" in resp.url or resp.status_code in (302, 401) or "登录" in resp.text[:400]:
-            self.is_logged_in = False
-            ok, msg = self.login()
-            if ok:
-                resp = self.session.request(method, url, headers=self.headers, timeout=15, **kwargs)
-            else:
-                raise RuntimeError(f"教务系统会话失效且自动重登失败: {msg}")
+            # 检查是否重定向到登录页或返回未登录状态
+            if "/login" in resp.url or resp.status_code in (302, 401) or "登录" in resp.text[:400]:
+                self.is_logged_in = False
+                ok, msg = self.login()
+                if ok:
+                    resp = self.session.request(method, url, headers=self.headers, timeout=15, **kwargs)
+                else:
+                    raise RuntimeError(f"教务系统会话失效且自动重登失败: {msg}")
 
-        resp.raise_for_status()
-        return resp
+            resp.raise_for_status()
+            return resp
 
     def load_session_cookies(self, cookies: Dict[str, str]) -> bool:
         """载入持久化的 Session Cookies 并验证恢复会话"""
-        self.session.cookies.clear()
-        self.session.cookies.update(cookies)
-        return self.verify_session_alive()
+        with self._session_lock:
+            self.session.cookies.clear()
+            self.session.cookies.update(cookies)
+            return self.verify_session_alive()
 
     def verify_session_alive(self) -> bool:
         """轻量级探针检测当前 Session 是否存活且已登录"""
-        try:
-            test_url = f"{self.BASE_URL}/student/personalSenate/giveLessonInfo/thisSemesterSchedule/weekLySchedule"
-            resp = self.session.get(test_url, headers=self.headers, timeout=8, allow_redirects=True)
-            if "/login" in resp.url or resp.status_code in (302, 401) or "登录" in resp.text[:400]:
+        with self._session_lock:
+            try:
+                test_url = f"{self.BASE_URL}/student/personalSenate/giveLessonInfo/thisSemesterSchedule/weekLySchedule"
+                resp = self.session.get(test_url, headers=self.headers, timeout=8, allow_redirects=True)
+                if "/login" in resp.url or resp.status_code in (302, 401) or "登录" in resp.text[:400]:
+                    self.is_logged_in = False
+                    return False
+                self.is_logged_in = True
+                if not self.student_name:
+                    # 尝试从主页抓取姓名
+                    r_home = self.session.get(f"{self.BASE_URL}/student/index", headers=self.headers, timeout=8)
+                    m = re.search(r'class="userName"[^>]*>([^<]+)<', r_home.text)
+                    if m:
+                        self.student_name = m.group(1).strip()
+                return True
+            except Exception:
                 self.is_logged_in = False
                 return False
-            self.is_logged_in = True
-            if not self.student_name:
-                # 尝试从主页抓取姓名
-                r_home = self.session.get(f"{self.BASE_URL}/student/index", headers=self.headers, timeout=8)
-                m = re.search(r'class="userName"[^>]*>([^<]+)<', r_home.text)
-                if m:
-                    self.student_name = m.group(1).strip()
-            return True
-        except Exception:
-            self.is_logged_in = False
-            return False
 
     def keep_alive(self) -> bool:
         """
         轻量级教务系统会话保活探针
         定时向教务系统发送心跳探针，无论密码凭据还是扫码会话均能实现长效保活
         """
-        if not self.username and not self.session.cookies:
-            return False
-        try:
-            alive = self.verify_session_alive()
-            if alive:
-                return True
-            # 若失效且存在账密，则尝试透明静默重连
-            if self.username and self.password:
-                ok, _ = self.login()
-                return ok
-            return False
-        except Exception:
-            return False
+        with self._session_lock:
+            if not self.username and not self.session.cookies:
+                return False
+            try:
+                alive = self.verify_session_alive()
+                if alive:
+                    return True
+                # 若失效且存在账密，则尝试透明静默重连
+                if self.username and self.password:
+                    ok, _ = self.login()
+                    return ok
+                return False
+            except Exception:
+                return False
 
     def start_sso_qrcode(self) -> Dict[str, Any]:
         """
@@ -1269,6 +1291,7 @@ class SCUUrpClient:
                 "remark": info["remark"],
                 "hasAirConditioner": info["hasAirConditioner"],
                 "sessions": sess,
+                "occupiedSessions": [idx + 1 for idx, is_free in enumerate(sess) if not is_free],
                 "isTargetFree": is_target_free,
                 "isCurrentFree": is_realtime_free if is_today else is_target_free,
                 "isFreeAllDay": is_all_free,
@@ -1333,22 +1356,24 @@ class SCUUrpClient:
 
     @staticmethod
     def score_to_gpa(score: float) -> float:
-        """四川大学官方本科标准分数折算 GPA 模型"""
-        if score >= 95:
+        """四川大学官方本科标准 4.0 制分数折算 GPA 模型（与 calculate_gpa / get_grades 完全对齐）"""
+        if score >= 90:
             return 4.0
-        elif score >= 90:
-            return 3.8
-        elif score >= 85:
-            return 3.6
-        elif score >= 80:
-            return 3.2
-        elif score >= 75:
+        if score >= 85:
+            return 3.7
+        if score >= 82:
+            return 3.3
+        if score >= 78:
+            return 3.0
+        if score >= 75:
             return 2.7
-        elif score >= 70:
-            return 2.2
-        elif score >= 65:
-            return 1.7
-        elif score >= 60:
+        if score >= 72:
+            return 2.3
+        if score >= 68:
+            return 2.0
+        if score >= 64:
+            return 1.5
+        if score >= 60:
             return 1.0
         return 0.0
 
@@ -1387,7 +1412,7 @@ class SCUUrpClient:
                 req_weighted_score += score_val * credit
                 req_credit += credit
 
-            gpa_val = float(g.get("gpa") or self.score_to_gpa(score_val))
+            gpa_val = float(g["gpa"]) if g.get("gpa") is not None else self.score_to_gpa(score_val)
 
             completed_courses.append({
                 "id": f"comp-{len(completed_courses)}",
@@ -1433,11 +1458,11 @@ class SCUUrpClient:
         except Exception:
             pass
 
-        # 3. 提取方案大纲与待修读课程
-        college = "物理学院"
-        major = "物理学（强基计划）"
-        grade_year = self.username[:4] if len(self.username) >= 4 else "2024"
-        program_name = f"{major}培养方案"
+        # 3. 提取方案大纲与待修读课程（严禁硬编码真实学院/专业隐私信息）
+        college = ""
+        major = ""
+        grade_year = self.username[:4] if len(self.username) >= 4 and self.username[:4].isdigit() else ""
+        program_name = "本科培养方案"
         required_total_credit = 165.0
 
         pending_courses = []
@@ -1450,63 +1475,67 @@ class SCUUrpClient:
                 college = col_m.group(1).strip()
             if maj_m:
                 major = maj_m.group(1).strip()
+                program_name = f"{major}培养方案"
 
-            # 查询方案库
-            resp_load = self.session.post(
-                f"{self.BASE_URL}/student/comprehensiveQuery/search/trainProgram/load",
-                data={"pageNum": 1, "pageSize": 500, "nj": grade_year},
-                headers=self.headers,
-                timeout=8
-            ).json()
+            # 查询方案库（仅当识别出专业名称时匹配对应培养方案）
+            if major:
+                with self._session_lock:
+                    resp_load = self.session.post(
+                        f"{self.BASE_URL}/student/comprehensiveQuery/search/trainProgram/load",
+                        data={"pageNum": 1, "pageSize": 500, "nj": grade_year},
+                        headers=self.headers,
+                        timeout=8
+                    ).json()
 
-            records = resp_load.get("data", {}).get("records", [])
-            matched_fajhh = ""
-            for rec in records:
-                famc = rec.get("FAMC", "")
-                zym = rec.get("ZYM", "")
-                if major in famc or major in zym:
-                    matched_fajhh = rec.get("FAJHH")
-                    program_name = famc
-                    break
+                records = resp_load.get("data", {}).get("records", [])
+                matched_fajhh = ""
+                for rec in records:
+                    famc = rec.get("FAMC", "")
+                    zym = rec.get("ZYM", "")
+                    if major in famc or major in zym:
+                        matched_fajhh = rec.get("FAJHH")
+                        program_name = famc
+                        break
 
-            if matched_fajhh:
-                resp_detail = self.session.post(
-                    f"{self.BASE_URL}/student/comprehensiveQuery/search/trainProgram/detail",
-                    data={"fajhh": matched_fajhh, "lx": "1"},
-                    headers=self.headers,
-                    timeout=8
-                ).json()
+                if matched_fajhh:
+                    with self._session_lock:
+                        resp_detail = self.session.post(
+                            f"{self.BASE_URL}/student/comprehensiveQuery/search/trainProgram/detail",
+                            data={"fajhh": matched_fajhh, "lx": "1"},
+                            headers=self.headers,
+                            timeout=8
+                        ).json()
 
-                jh = resp_detail.get("jhFajhb", {})
-                required_total_credit = float(jh.get("yqzxf", 165.0))
-                tree = resp_detail.get("treeList", [])
+                    jh = resp_detail.get("jhFajhb", {})
+                    required_total_credit = float(jh.get("yqzxf", 165.0))
+                    tree = resp_detail.get("treeList", [])
 
-                category_map = {}
-                for node in tree:
-                    p_id = node.get("pId")
-                    n_id = node.get("id")
-                    raw_name = re.sub(r'<[^>]+>', '', node.get("name", "")).strip()
-                    if p_id == -1 or p_id == "-1":
-                        category_map[n_id] = raw_name
-                    elif node.get("urlPath") and "@" in node.get("urlPath"):
-                        c_name = re.sub(r'\s*(必修|选修|限选|任选).*$', '', raw_name).strip()
-                        # 若既没有修过，也不在当前课表，则视为待修读课程
-                        if c_name not in completed_names and not any(p["name"] == c_name for p in in_progress_courses):
-                            is_req = "必修" in raw_name
-                            cat = category_map.get(p_id, "专业课程")
-                            pending_courses.append({
-                                "id": f"pend-{len(pending_courses)}",
-                                "name": c_name,
-                                "credit": 3.0,  # 默认3学分
-                                "score": 85.0,  # 默认预测模拟分
-                                "gradeLevel": "待修",
-                                "property": "必修" if is_req else "选修",
-                                "isRequired": is_req,
-                                "category": cat,
-                                "status": "PENDING",
-                                "term": "后续学期",
-                                "gpa": self.score_to_gpa(85.0),
-                            })
+                    category_map = {}
+                    for node in tree:
+                        p_id = node.get("pId")
+                        n_id = node.get("id")
+                        raw_name = re.sub(r'<[^>]+>', '', node.get("name", "")).strip()
+                        if p_id == -1 or p_id == "-1":
+                            category_map[n_id] = raw_name
+                        elif node.get("urlPath") and "@" in node.get("urlPath"):
+                            c_name = re.sub(r'\s*(必修|选修|限选|任选).*$', '', raw_name).strip()
+                            # 若既没有修过，也不在当前课表，则视为待修读课程
+                            if c_name not in completed_names and not any(p["name"] == c_name for p in in_progress_courses):
+                                is_req = "必修" in raw_name
+                                cat = category_map.get(p_id, "专业课程")
+                                pending_courses.append({
+                                    "id": f"pend-{len(pending_courses)}",
+                                    "name": c_name,
+                                    "credit": 3.0,  # 默认3学分
+                                    "score": 85.0,  # 默认预测模拟分
+                                    "gradeLevel": "待修",
+                                    "property": "必修" if is_req else "选修",
+                                    "isRequired": is_req,
+                                    "category": cat,
+                                    "status": "PENDING",
+                                    "term": "后续学期",
+                                    "gpa": self.score_to_gpa(85.0),
+                                })
         except Exception:
             pass
 
@@ -1516,7 +1545,7 @@ class SCUUrpClient:
             "programName": program_name,
             "college": college,
             "major": major,
-            "grade": f"{grade_year}级",
+            "grade": f"{grade_year}级" if grade_year else "",
             "requiredTotalCredits": required_total_credit,
             "completedCredits": total_credit,
             "inProgressCredits": in_progress_credits,
