@@ -1,9 +1,10 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react'
-import { apiFetch, getAuthToken, SERVICE_URL } from '../../api.js'
+import { apiFetch, getAuthTicket, getAuthToken, SERVICE_URL } from '../../api.js'
 import { ArrowLeftIcon, RefreshIcon, ZapIcon, MapPinIcon, SnowflakeIcon } from '../../icons.jsx'
-import { Modal, ErrorBanner } from '../../components/UiPrimitives.jsx'
+import { Modal, ErrorBanner, useToast } from '../../components/UiPrimitives.jsx'
 
 export function ElectricityPanel({ onBack, eleData, loading, refreshing, lastUpdated, errorMsg, onRefresh }) {
+  const { toast } = useToast()
   const [trendDays, setTrendDays] = useState(14)
   const [trendData, setTrendData] = useState(null)
   const [trendLoading, setTrendLoading] = useState(false)
@@ -28,19 +29,20 @@ export function ElectricityPanel({ onBack, eleData, loading, refreshing, lastUpd
   const [rechargeAmt, setRechargeAmt] = useState(50)
   const [customAmt, setCustomAmt] = useState('')
   const [rechargeLoading, setRechargeLoading] = useState(false)
+  const [reopeningPay, setReopeningPay] = useState(false)
   const [rechargeErr, setRechargeErr] = useState('')
   const [orderInfo, setOrderInfo] = useState(null)
   const [pollStatusText, setPollStatusText] = useState('')
   const pollRef = useRef(null)
 
-  const stopPolling = () => {
+  const stopPolling = useCallback(() => {
     if (pollRef.current) {
       clearInterval(pollRef.current)
       pollRef.current = null
     }
-  }
+  }, [])
 
-  useEffect(() => stopPolling, [])
+  useEffect(() => stopPolling, [stopPolling])
 
   const fetchTrend = useCallback(async (days) => {
     setTrendLoading(true)
@@ -87,8 +89,10 @@ export function ElectricityPanel({ onBack, eleData, loading, refreshing, lastUpd
     setBuildings([])
     setUnits([])
     if (!code) return
-    const resp = await apiFetch(`/api/electricity/buildings?schoolCode=${encodeURIComponent(code)}`)
-    if (resp.ok) setBuildings((await resp.json()).buildings || [])
+    try {
+      const resp = await apiFetch(`/api/electricity/buildings?schoolCode=${encodeURIComponent(code)}`)
+      if (resp.ok) setBuildings((await resp.json()).buildings || [])
+    } catch {}
   }
 
   const handleBuildingChange = async (code) => {
@@ -96,8 +100,10 @@ export function ElectricityPanel({ onBack, eleData, loading, refreshing, lastUpd
     setSelUnit('')
     setUnits([])
     if (!code || !selCampus) return
-    const resp = await apiFetch(`/api/electricity/units?schoolCode=${encodeURIComponent(selCampus)}&regCode=${encodeURIComponent(code)}`)
-    if (resp.ok) setUnits((await resp.json()).units || [])
+    try {
+      const resp = await apiFetch(`/api/electricity/units?schoolCode=${encodeURIComponent(selCampus)}&regCode=${encodeURIComponent(code)}`)
+      if (resp.ok) setUnits((await resp.json()).units || [])
+    } catch {}
   }
 
   const handleVerifyRoom = async () => {
@@ -112,9 +118,10 @@ export function ElectricityPanel({ onBack, eleData, loading, refreshing, lastUpd
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ schoolCode: selCampus, regCode: selBuilding, unitCode: selUnit, roomNo: inputRoom.trim() }),
       })
-      const d = await resp.json()
-      if (!resp.ok) throw new Error(d.detail || '绑定宿舍失败')
+      const d = await resp.json().catch(() => ({}))
+      if (!resp.ok) throw new Error(d.detail || d.message || '绑定宿舍失败')
       setShowSwitchModal(false)
+      toast.success(d.message || '宿舍房间绑定成功')
       onRefresh?.()
     } catch (e) {
       setSwitchMsg(e.message)
@@ -125,7 +132,7 @@ export function ElectricityPanel({ onBack, eleData, loading, refreshing, lastUpd
 
   const handleCreateOrder = async () => {
     const amt = customAmt ? parseFloat(customAmt) : rechargeAmt
-    if (isNaN(amt) || amt < 1 || amt > 500) {
+    if (Number.isNaN(amt) || amt < 1 || amt > 500) {
       return setRechargeErr('单次充值金额须在 1 ~ 500 元之间')
     }
     const payWin = window.open('about:blank', '_blank')
@@ -137,17 +144,23 @@ export function ElectricityPanel({ onBack, eleData, loading, refreshing, lastUpd
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ type: rechargeType, amount: amt }),
       })
-      const d = await resp.json()
+      const d = await resp.json().catch(() => ({}))
       if (!resp.ok || !d.success) {
         if (payWin && !payWin.closed) payWin.close()
         throw new Error(d.message || d.detail || '创建订单失败')
       }
-      setOrderInfo(d)
+
+      // 优先使用后端返回的 gatewayUrl；否则使用短时效 pay Ticket 拼接
+      let resolvedGatewayUrl = d.gatewayUrl
+      if (!resolvedGatewayUrl) {
+        const tk = (await getAuthTicket('pay')) || (await getAuthToken())
+        resolvedGatewayUrl = `${SERVICE_URL}/api/electricity/pay_gateway?orderNo=${encodeURIComponent(d.orderNo || '')}${tk ? `&token=${encodeURIComponent(tk)}` : ''}`
+      }
+
+      setOrderInfo({ ...d, gatewayUrl: resolvedGatewayUrl })
       setRechargeStep('paying')
-      const tk = await getAuthToken()
-      const gatewayUrl = d.gatewayUrl || `${SERVICE_URL}/api/electricity/pay_gateway?orderNo=${encodeURIComponent(d.orderNo || '')}${tk ? `&token=${encodeURIComponent(tk)}` : ''}`
-      if (payWin) payWin.location.href = gatewayUrl
-      else window.open(gatewayUrl, '_blank')
+      if (payWin) payWin.location.href = resolvedGatewayUrl
+      else window.open(resolvedGatewayUrl, '_blank', 'noopener,noreferrer')
 
       const initialBal = (rechargeType === 1 ? eleData?.light?.balance : eleData?.air?.balance) ?? null
       let count = 0
@@ -168,6 +181,7 @@ export function ElectricityPanel({ onBack, eleData, loading, refreshing, lastUpd
             if (curBal !== null && initialBal !== null && curBal > initialBal) {
               stopPolling()
               setRechargeStep('success')
+              toast.success('购电成功并已到账！')
               onRefresh?.()
             } else {
               setPollStatusText(`正在检测入账状态 (${count * 5}s)...`)
@@ -176,22 +190,78 @@ export function ElectricityPanel({ onBack, eleData, loading, refreshing, lastUpd
         } catch {}
       }, 5000)
     } catch (e) {
+      if (payWin && !payWin.closed) payWin.close()
       setRechargeErr(e.message)
     } finally {
       setRechargeLoading(false)
     }
   }
 
-  const renderFeeCard = (title, icon, data, feeType) => {
+  // 重新打开支付页面时实时签发新的一次性 pay Ticket，避免首次打开已消费旧 Ticket 触发 401
+  const handleReopenPayment = async () => {
+    const orderNo = orderInfo?.orderNo
+    if (!orderNo && !orderInfo?.gatewayUrl) {
+      toast.error('未找到有效订单信息，请重新发起购电')
+      return
+    }
+    const payWin = window.open('about:blank', '_blank')
+    setReopeningPay(true)
+    try {
+      let freshUrl = ''
+      if (orderNo) {
+        const tk = (await getAuthTicket('pay')) || (await getAuthToken())
+        if (!tk) {
+          throw new Error('获取支付票据失败，请稍后重试')
+        }
+        freshUrl = `${SERVICE_URL}/api/electricity/pay_gateway?orderNo=${encodeURIComponent(orderNo)}&token=${encodeURIComponent(tk)}`
+      } else {
+        freshUrl = orderInfo.gatewayUrl
+      }
+
+      if (payWin) payWin.location.href = freshUrl
+      else window.open(freshUrl, '_blank', 'noopener,noreferrer')
+    } catch (e) {
+      if (payWin && !payWin.closed) payWin.close()
+      toast.error(e?.message || '重新打开支付页面失败，请稍后重试')
+    } finally {
+      setReopeningPay(false)
+    }
+  }
+
+  const renderFeeCard = (title, icon, tone, data, feeType) => {
     const bal = data?.balance ?? null
     const price = data?.price || 0.5464
     const isLow = bal !== null && bal < 10
+    const iconBoxStyle =
+      tone === 'warn'
+        ? {
+            background: 'var(--dsw-alias-state-warn-tertiary, rgba(245, 158, 11, 0.11))',
+            color: 'var(--dsw-alias-state-warn-primary, var(--scu-amber))',
+          }
+        : {
+            background: 'var(--dsw-alias-state-business-tertiary, rgba(37, 99, 235, 0.11))',
+            color: 'var(--dsw-alias-state-business-primary, var(--scu-accent))',
+          }
+
     return (
-      <div className="scu-card" style={{ display: 'flex', flexDirection: 'column', justifyContent: 'space-between', minHeight: 170 }}>
+      <div className="scu-card" style={{ display: 'flex', flexDirection: 'column', justifyContent: 'space-between', minHeight: 174 }}>
         <div>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, fontSize: 15, fontWeight: 600 }}>
-              {icon} {title}
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 9, fontSize: 14, fontWeight: 600 }}>
+              <span
+                style={{
+                  width: 30,
+                  height: 30,
+                  borderRadius: 8,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  ...iconBoxStyle,
+                }}
+              >
+                {icon}
+              </span>
+              {title}
             </span>
             {bal !== null && (
               <span className={`scu-badge ${isLow ? 'scu-badge--red' : 'scu-badge--green'}`}>
@@ -200,19 +270,27 @@ export function ElectricityPanel({ onBack, eleData, loading, refreshing, lastUpd
             )}
           </div>
           <div style={{ display: 'flex', alignItems: 'baseline', gap: 6 }}>
-            <span className="scu-num" style={{ fontSize: 34, fontWeight: 700, letterSpacing: '-0.02em' }}>
+            <span className="scu-num" style={{ fontSize: 32, fontWeight: 700, letterSpacing: '-0.02em' }}>
               {bal !== null ? bal.toFixed(2) : loading ? '...' : '--'}
             </span>
-            <span style={{ fontSize: 13, color: 'var(--scu-text-sub)' }}>度</span>
+            <span style={{ fontSize: 13, color: 'var(--dsw-alias-label-secondary, var(--scu-text-sub))' }}>度</span>
           </div>
-          <div style={{ fontSize: 12, color: 'var(--scu-text-sub)', marginTop: 4 }} className="scu-num">
+          <div style={{ fontSize: 12, color: 'var(--dsw-alias-label-secondary, var(--scu-text-sub))', marginTop: 4 }} className="scu-num">
             预估余额 ¥ {bal !== null ? (bal * price).toFixed(2) : '--'} · 单价 {price.toFixed(4)} 元/度
           </div>
         </div>
-        <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--scu-border)', display: 'flex', justifyContent: 'flex-end' }}>
+        <div
+          style={{
+            marginTop: 14,
+            paddingTop: 12,
+            borderTop: '1px solid var(--dsw-alias-border-l1, var(--scu-border))',
+            display: 'flex',
+            justifyContent: 'flex-end',
+          }}
+        >
           <button
             type="button"
-            className="scu-btn scu-btn--accent"
+            className="scu-btn scu-btn--accent scu-btn--sm"
             onClick={() => {
               setRechargeType(feeType)
               setRechargeStep('select')
@@ -234,15 +312,20 @@ export function ElectricityPanel({ onBack, eleData, loading, refreshing, lastUpd
   })
 
   const renderTrendChart = () => {
-    if (trendLoading && !trendData) return <div className="scu-skeleton" style={{ height: 150 }} />
+    if (trendLoading && !trendData) return <div className="scu-skeleton" style={{ height: 164 }} />
     if (timeline.length < 2) {
       return (
-        <div style={{ textAlign: 'center', padding: '28px 12px', fontSize: 12, color: 'var(--scu-text-sub)' }}>
+        <div style={{ textAlign: 'center', padding: '28px 12px', fontSize: 12, color: 'var(--dsw-alias-label-secondary, var(--scu-text-sub))' }}>
           本地已记录 {timeline.length} 条真实抄表快照，积累 2 条以上后自动绘制耗电走势折线图。
         </div>
       )
     }
-    const w = 620, h = 160, padL = 40, padR = 20, padT = 18, padB = 26
+    const w = 640
+    const h = 168
+    const padL = 44
+    const padR = 18
+    const padT = 18
+    const padB = 28
     const maxV = Math.max(...timeline.map((p) => p.total || 0), 10)
     const getX = (i) => padL + (i / (timeline.length - 1)) * (w - padL - padR)
     const getY = (v) => padT + (h - padT - padB) * (1 - (v || 0) / maxV)
@@ -258,6 +341,11 @@ export function ElectricityPanel({ onBack, eleData, loading, refreshing, lastUpd
     const yTicks = [0, maxV / 2, maxV]
     const flipLeft = hoveredX / w > 0.55
 
+    const colorTotal = 'var(--dsw-alias-state-business-primary, var(--scu-accent))'
+    const colorAir = 'var(--dsw-alias-state-success-primary, var(--scu-green))'
+    const colorLight = 'var(--dsw-alias-state-warn-primary, var(--scu-amber))'
+    const pointStroke = 'var(--dsw-alias-bg-layer-1, var(--scu-surface))'
+
     return (
       <div style={{ position: 'relative' }} onMouseLeave={() => setHoveredIdx(null)}>
         <svg viewBox={`0 0 ${w} ${h}`} style={{ width: '100%', height: 'auto', display: 'block', overflow: 'visible' }}>
@@ -265,16 +353,30 @@ export function ElectricityPanel({ onBack, eleData, loading, refreshing, lastUpd
             const y = getY(v)
             return (
               <g key={idx}>
-                <line x1={padL} y1={y} x2={w - padR} y2={y} stroke="var(--scu-border)" strokeDasharray="3 3" />
-                <text x={padL - 6} y={y + 3} textAnchor="end" fontSize="9" fill="var(--scu-text-sub)">
+                <line
+                  x1={padL}
+                  y1={y}
+                  x2={w - padR}
+                  y2={y}
+                  stroke="var(--dsw-alias-border-l2, var(--scu-border))"
+                  strokeDasharray={idx === 0 ? undefined : '3 3'}
+                />
+                <text
+                  x={padL - 8}
+                  y={y + 4}
+                  textAnchor="end"
+                  fontSize="11"
+                  fill="var(--dsw-alias-label-secondary, var(--scu-text-sub))"
+                >
                   {v.toFixed(0)}
                 </text>
               </g>
             )
           })}
-          <path d={totalPath} fill="none" stroke="var(--scu-accent)" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
-          <path d={airPath} fill="none" stroke="#10b981" strokeWidth="1.6" strokeDasharray="4 3" strokeLinecap="round" />
-          <path d={lightPath} fill="none" stroke="#f59e0b" strokeWidth="1.6" strokeDasharray="2 2" strokeLinecap="round" />
+
+          <path d={totalPath} fill="none" stroke={colorTotal} strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+          <path d={airPath} fill="none" stroke={colorAir} strokeWidth="1.6" strokeDasharray="4 3" strokeLinecap="round" />
+          <path d={lightPath} fill="none" stroke={colorLight} strokeWidth="1.6" strokeDasharray="2 2" strokeLinecap="round" />
 
           {hovered && (
             <line
@@ -282,7 +384,7 @@ export function ElectricityPanel({ onBack, eleData, loading, refreshing, lastUpd
               y1={padT}
               x2={hoveredX}
               y2={h - padB}
-              stroke="var(--scu-border-strong)"
+              stroke="var(--dsw-alias-border-l3, var(--scu-border-strong))"
               strokeWidth="1"
               strokeDasharray="3 3"
             />
@@ -291,15 +393,15 @@ export function ElectricityPanel({ onBack, eleData, loading, refreshing, lastUpd
           {timeline.map((p, i) => {
             const cx = getX(i)
             const isActive = i === activeIdx
-            const showLabel = i === 0 || i === timeline.length - 1 || i % tickStep === 0
+            const showLabel = i === 0 || i === timeline.length - 1 || i % tickStep === 0 || isActive
             return (
               <g key={i}>
                 <circle
                   cx={cx}
                   cy={getY(p.total)}
                   r={isActive ? 4.8 : 2.8}
-                  fill="var(--scu-accent)"
-                  stroke={isActive ? 'var(--dsw-alias-bg, #ffffff)' : 'none'}
+                  fill={colorTotal}
+                  stroke={isActive ? pointStroke : 'none'}
                   strokeWidth={isActive ? 1.8 : 0}
                 />
                 {isActive && (
@@ -308,16 +410,16 @@ export function ElectricityPanel({ onBack, eleData, loading, refreshing, lastUpd
                       cx={cx}
                       cy={getY(p.air)}
                       r="4"
-                      fill="#10b981"
-                      stroke="var(--dsw-alias-bg, #ffffff)"
+                      fill={colorAir}
+                      stroke={pointStroke}
                       strokeWidth="1.6"
                     />
                     <circle
                       cx={cx}
                       cy={getY(p.light)}
                       r="4"
-                      fill="#f59e0b"
-                      stroke="var(--dsw-alias-bg, #ffffff)"
+                      fill={colorLight}
+                      stroke={pointStroke}
                       strokeWidth="1.6"
                     />
                   </>
@@ -325,10 +427,10 @@ export function ElectricityPanel({ onBack, eleData, loading, refreshing, lastUpd
                 {showLabel && (
                   <text
                     x={cx}
-                    y={h - 6}
+                    y={h - 8}
                     textAnchor="middle"
-                    fontSize="9"
-                    fill={isActive ? 'var(--scu-accent)' : 'var(--scu-text-sub)'}
+                    fontSize="11"
+                    fill={isActive ? colorTotal : 'var(--dsw-alias-label-secondary, var(--scu-text-sub))'}
                     fontWeight={isActive ? 600 : 400}
                   >
                     {p.shortDate}
@@ -361,7 +463,7 @@ export function ElectricityPanel({ onBack, eleData, loading, refreshing, lastUpd
 
         {hovered && (
           <div
-            className="scu-num"
+            className="scu-tooltip scu-num"
             style={{
               position: 'absolute',
               top: 6,
@@ -370,38 +472,40 @@ export function ElectricityPanel({ onBack, eleData, loading, refreshing, lastUpd
                 : { left: `${(hoveredX / w) * 100}%`, marginLeft: 10 }),
               pointerEvents: 'none',
               zIndex: 10,
-              minWidth: 176,
-              padding: '8px 10px',
-              borderRadius: 'var(--scu-radius-md)',
-              background: 'var(--dsw-alias-bg-panel, var(--scu-surface-elevated))',
-              border: '1px solid var(--scu-border-strong)',
-              boxShadow: '0 8px 24px rgba(0, 0, 0, 0.18)',
-              backdropFilter: 'blur(8px)',
-              color: 'var(--scu-text)',
-              fontSize: 11,
-              lineHeight: 1.55,
+              minWidth: 192,
             }}
           >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, fontWeight: 600, marginBottom: 4, paddingBottom: 4, borderBottom: '1px solid var(--scu-border)' }}>
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: 10,
+                fontWeight: 600,
+                marginBottom: 5,
+                paddingBottom: 5,
+                borderBottom: '1px solid var(--dsw-alias-border-l2, var(--scu-border))',
+              }}
+            >
               <span>{hovered.date || hovered.shortDate}</span>
               {hovered.time && (
-                <span style={{ fontSize: 10, fontWeight: 400, color: 'var(--scu-text-sub)' }}>
+                <span style={{ fontSize: 11, fontWeight: 400, color: 'var(--dsw-alias-label-secondary, var(--scu-text-sub))' }}>
                   {hovered.time.slice(0, 5)}
                 </span>
               )}
             </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12 }}>
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, color: 'var(--scu-text-sub)' }}>
-                <span style={{ width: 6, height: 6, borderRadius: '50%', background: 'var(--scu-accent)' }} />
+            <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, marginBottom: 2 }}>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, color: 'var(--dsw-alias-label-secondary, var(--scu-text-sub))' }}>
+                <span style={{ width: 6, height: 6, borderRadius: '50%', cornerShape: 'round', background: colorTotal }} />
                 总余电
               </span>
               <span style={{ fontWeight: 600 }}>
                 {Number(hovered.total ?? 0).toFixed(2)} 度 · ¥{Number(hovered.cost ?? 0).toFixed(2)}
               </span>
             </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12 }}>
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, color: 'var(--scu-text-sub)' }}>
-                <span style={{ width: 6, height: 6, borderRadius: '50%', background: '#10b981' }} />
+            <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, marginBottom: 2 }}>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, color: 'var(--dsw-alias-label-secondary, var(--scu-text-sub))' }}>
+                <span style={{ width: 6, height: 6, borderRadius: '50%', cornerShape: 'round', background: colorAir }} />
                 空调
               </span>
               <span>
@@ -409,8 +513,8 @@ export function ElectricityPanel({ onBack, eleData, loading, refreshing, lastUpd
               </span>
             </div>
             <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12 }}>
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, color: 'var(--scu-text-sub)' }}>
-                <span style={{ width: 6, height: 6, borderRadius: '50%', background: '#f59e0b' }} />
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, color: 'var(--dsw-alias-label-secondary, var(--scu-text-sub))' }}>
+                <span style={{ width: 6, height: 6, borderRadius: '50%', cornerShape: 'round', background: colorLight }} />
                 照明
               </span>
               <span>
@@ -418,19 +522,28 @@ export function ElectricityPanel({ onBack, eleData, loading, refreshing, lastUpd
               </span>
             </div>
             {hoveredUsage && (
-              <div style={{ marginTop: 4, paddingTop: 4, borderTop: '1px solid var(--scu-border)' }}>
+              <div style={{ marginTop: 5, paddingTop: 5, borderTop: '1px solid var(--dsw-alias-border-l2, var(--scu-border))' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12 }}>
-                  <span style={{ color: 'var(--scu-text-sub)' }}>
-                    {hoveredUsage.elapsedHours ? `折合日均(${hoveredUsage.elapsedHours}h)` : '折合日均'}
+                  <span style={{ color: 'var(--dsw-alias-label-secondary, var(--scu-text-sub))' }}>
+                    {hoveredUsage.elapsedHours ? `折合日均 (${hoveredUsage.elapsedHours}h)` : '折合日均'}
                   </span>
-                  <span style={{ fontWeight: 600, color: 'var(--scu-accent)' }}>
+                  <span style={{ fontWeight: 600, color: colorTotal }}>
                     {hoveredUsage.isRecharged && Number(hoveredUsage.periodUsedDegrees ?? 0) === 0
                       ? '期间含充值'
                       : `${Number(hoveredUsage.usedDegrees ?? 0).toFixed(2)} 度/天 · ¥${Number(hoveredUsage.cost ?? 0).toFixed(2)}`}
                   </span>
                 </div>
                 {Number(hoveredUsage.periodUsedDegrees ?? 0) > 0 && (
-                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, fontSize: 10, color: 'var(--scu-text-sub)' }}>
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      gap: 12,
+                      fontSize: 11,
+                      marginTop: 2,
+                      color: 'var(--dsw-alias-label-secondary, var(--scu-text-sub))',
+                    }}
+                  >
                     <span>{hoveredUsage.prevDate?.slice(5)} 至今实测</span>
                     <span>{Number(hoveredUsage.periodUsedDegrees).toFixed(2)} 度 · ¥{Number(hoveredUsage.periodCost ?? 0).toFixed(2)}</span>
                   </div>
@@ -443,10 +556,13 @@ export function ElectricityPanel({ onBack, eleData, loading, refreshing, lastUpd
     )
   }
 
+  const trendSummary = trendData?.summary
+  const hasUsageSummary = Boolean(trendSummary && Number(trendSummary.avgDailyUsage) > 0)
+
   return (
     <div className="scu-fade-in">
       <div className="scu-toolbar">
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+        <div className="scu-toolbar-group" style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
           <button type="button" className="scu-btn" onClick={onBack}>
             <ArrowLeftIcon size={13} /> 返回大厅
           </button>
@@ -456,7 +572,7 @@ export function ElectricityPanel({ onBack, eleData, loading, refreshing, lastUpd
           </span>
           {lastUpdated && <span className="scu-badge scu-num">抄表 {lastUpdated}</span>}
         </div>
-        <div style={{ display: 'flex', gap: 8 }}>
+        <div className="scu-toolbar-group" style={{ display: 'flex', gap: 8 }}>
           <button type="button" className="scu-btn" onClick={openSwitchModal}>更换宿舍</button>
           <button type="button" className="scu-btn" onClick={onRefresh} disabled={refreshing || loading}>
             <RefreshIcon size={13} className={refreshing ? 'scu-spin' : ''} /> 刷新电量
@@ -467,26 +583,55 @@ export function ElectricityPanel({ onBack, eleData, loading, refreshing, lastUpd
       <ErrorBanner message={errorMsg} onRetry={onRefresh} />
 
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: 14, marginBottom: 16 }}>
-        {renderFeeCard('宿舍照明电费', <ZapIcon size={16} />, eleData?.light, 1)}
-        {renderFeeCard('空调动力电费', <SnowflakeIcon size={16} />, eleData?.air, 2)}
+        {renderFeeCard('宿舍照明电费', <ZapIcon size={15} />, 'warn', eleData?.light, 1)}
+        {renderFeeCard('空调动力电费', <SnowflakeIcon size={15} />, 'business', eleData?.air, 2)}
       </div>
 
       <div className="scu-card">
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: 12 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-            <span style={{ fontSize: 14, fontWeight: 600 }}>历史耗电趋势</span>
-            <span className="scu-badge scu-badge--blue">总电量</span>
-            <span className="scu-badge scu-badge--green">空调</span>
-            <span className="scu-badge scu-badge--amber">照明</span>
-            {trendData?.summary?.avgDailyUsage > 0 && (
-              <span
-                className="scu-badge scu-num"
-                title={trendData.summary.periodSpanDays ? `基于近 ${trendData.summary.periodSpanDays} 天实际跨度计算（日均约 ¥${trendData.summary.avgDailyCost ?? '--'}）` : undefined}
-              >
-                日均约 {trendData.summary.avgDailyUsage} 度 · 预计可用 {trendData.summary.estimatedDaysLeft} 天
+        {/* 图表头部：左侧标题 + 轻巧圆点图例，右侧时间分段 */}
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12, marginBottom: hasUsageSummary ? 12 : 14 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap' }}>
+            <span className="scu-section-title" style={{ margin: 0 }}>历史耗电趋势</span>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 12, fontSize: 12, color: 'var(--dsw-alias-label-secondary, var(--scu-text-sub))' }}>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                <span
+                  style={{
+                    width: 6,
+                    height: 6,
+                    borderRadius: '50%',
+                    cornerShape: 'round',
+                    background: 'var(--dsw-alias-state-business-primary, var(--scu-accent))',
+                  }}
+                />
+                总电量
               </span>
-            )}
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                <span
+                  style={{
+                    width: 6,
+                    height: 6,
+                    borderRadius: '50%',
+                    cornerShape: 'round',
+                    background: 'var(--dsw-alias-state-success-primary, var(--scu-green))',
+                  }}
+                />
+                空调
+              </span>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                <span
+                  style={{
+                    width: 6,
+                    height: 6,
+                    borderRadius: '50%',
+                    cornerShape: 'round',
+                    background: 'var(--dsw-alias-state-warn-primary, var(--scu-amber))',
+                  }}
+                />
+                照明
+              </span>
+            </div>
           </div>
+
           <div className="scu-seg">
             {[7, 14, 30].map((d) => (
               <button key={d} type="button" className={`scu-seg-btn ${trendDays === d ? 'is-active' : ''}`} onClick={() => setTrendDays(d)}>
@@ -495,6 +640,57 @@ export function ElectricityPanel({ onBack, eleData, loading, refreshing, lastUpd
             ))}
           </div>
         </div>
+
+        {/* 独立的日均耗电与预计可用摘要条，不与图例拥挤 */}
+        {hasUsageSummary && (
+          <div
+            className="scu-card--flat scu-num"
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              flexWrap: 'wrap',
+              gap: '8px 18px',
+              padding: '9px 14px',
+              borderRadius: 'var(--scu-radius-md)',
+              marginBottom: 14,
+              fontSize: 12,
+              color: 'var(--dsw-alias-label-secondary, var(--scu-text-sub))',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '6px 18px' }}>
+              <span>
+                日均消耗{' '}
+                <strong style={{ color: 'var(--dsw-alias-label-primary, var(--scu-text))', fontWeight: 600 }}>
+                  {trendSummary.avgDailyUsage} 度/天
+                </strong>
+                {trendSummary.avgDailyCost !== undefined && ` (约 ¥${trendSummary.avgDailyCost})`}
+              </span>
+              {trendSummary.estimatedDaysLeft !== null && trendSummary.estimatedDaysLeft !== undefined && (
+                <span>
+                  预计可用{' '}
+                  <strong
+                    style={{
+                      color:
+                        Number(trendSummary.estimatedDaysLeft) <= 5
+                          ? 'var(--dsw-alias-state-error-primary, var(--scu-red))'
+                          : 'var(--dsw-alias-state-success-primary, var(--scu-green))',
+                      fontWeight: 600,
+                    }}
+                  >
+                    {trendSummary.estimatedDaysLeft} 天
+                  </strong>
+                </span>
+              )}
+            </div>
+            {trendSummary.periodSpanDays > 0 && (
+              <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-tertiary, var(--scu-text-sub))' }}>
+                基于近 {trendSummary.periodSpanDays} 天实测跨度
+              </span>
+            )}
+          </div>
+        )}
+
         {renderTrendChart()}
       </div>
 
@@ -516,7 +712,15 @@ export function ElectricityPanel({ onBack, eleData, loading, refreshing, lastUpd
               {units.map((u) => <option key={u.code} value={u.code}>{u.name}</option>)}
             </select>
           )}
-          <input className="scu-input" placeholder="输入寝室房间号（如 101）" value={inputRoom} onChange={(e) => setInputRoom(e.target.value)} />
+          <input
+            className="scu-input"
+            placeholder="输入寝室房间号（如 101）"
+            value={inputRoom}
+            onChange={(e) => setInputRoom(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !switchLoading) handleVerifyRoom()
+            }}
+          />
           <button type="button" className="scu-btn scu-btn--primary" onClick={handleVerifyRoom} disabled={switchLoading}>
             {switchLoading ? '校验绑定中...' : '校验并绑定宿舍'}
           </button>
@@ -537,7 +741,7 @@ export function ElectricityPanel({ onBack, eleData, loading, refreshing, lastUpd
                 <button
                   key={amt}
                   type="button"
-                  className={`scu-btn ${!customAmt && rechargeAmt === amt ? 'scu-btn--accent' : ''}`}
+                  className={`scu-chip ${!customAmt && rechargeAmt === amt ? 'is-active' : ''}`}
                   onClick={() => { setCustomAmt(''); setRechargeAmt(amt) }}
                 >
                   ¥ {amt}
@@ -559,18 +763,27 @@ export function ElectricityPanel({ onBack, eleData, loading, refreshing, lastUpd
         {rechargeStep === 'paying' && (
           <div style={{ textAlign: 'center', padding: '16px 0' }}>
             <div style={{ fontSize: 15, fontWeight: 600, marginBottom: 8 }}>等待支付完成</div>
-            <div style={{ fontSize: 12, color: 'var(--scu-text-sub)', marginBottom: 14 }}>{pollStatusText}</div>
-            {orderInfo?.gatewayUrl && (
-              <button type="button" className="scu-btn scu-btn--accent" onClick={() => window.open(orderInfo.gatewayUrl, '_blank')}>
-                重新打开支付页面
+            <div style={{ fontSize: 12, color: 'var(--dsw-alias-label-secondary, var(--scu-text-sub))', marginBottom: 14 }}>{pollStatusText}</div>
+            {(orderInfo?.orderNo || orderInfo?.gatewayUrl) && (
+              <button
+                type="button"
+                className="scu-btn scu-btn--accent"
+                disabled={reopeningPay}
+                onClick={handleReopenPayment}
+              >
+                {reopeningPay ? '正在重新拉起收银台...' : '重新打开支付页面'}
               </button>
             )}
           </div>
         )}
         {rechargeStep === 'success' && (
           <div style={{ textAlign: 'center', padding: '16px 0' }}>
-            <div style={{ fontSize: 16, fontWeight: 650, color: 'var(--scu-green)', marginBottom: 8 }}>购电成功并已到账！</div>
-            <button type="button" className="scu-btn scu-btn--primary" onClick={() => setShowRechargeModal(false)}>完成</button>
+            <div style={{ fontSize: 16, fontWeight: 650, color: 'var(--dsw-alias-state-success-primary, var(--scu-green))', marginBottom: 12 }}>
+              购电成功并已到账！
+            </div>
+            <button type="button" className="scu-btn scu-btn--primary" onClick={() => setShowRechargeModal(false)}>
+              完成
+            </button>
           </div>
         )}
       </Modal>
