@@ -1,8 +1,19 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react'
 import { apiFetch } from '../api.js'
-import { ShieldIcon, KeyIcon, QrCodeIcon, UserIcon, EyeIcon, EyeOffIcon, RefreshIcon } from '../icons.jsx'
+import { ShieldIcon, KeyIcon, QrCodeIcon, EyeIcon, EyeOffIcon, RefreshIcon } from '../icons.jsx'
+import { useToast } from '../components/UiPrimitives.jsx'
 
-export function SettingsView({ isLoggedIn, studentName, serviceHealth, onLoginSuccess, onLogoutSuccess, onRefreshStatus }) {
+export function SettingsView({
+  isLoggedIn,
+  studentName,
+  serviceHealth,
+  statusDetail,
+  onLoginSuccess,
+  onLogoutSuccess,
+  onRefreshStatus,
+}) {
+  const { toast } = useToast()
+
   const [authTab, setAuthTab] = useState('unified')
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
@@ -11,11 +22,25 @@ export function SettingsView({ isLoggedIn, studentName, serviceHealth, onLoginSu
   const [msg, setMsg] = useState({ text: '', isError: false })
   const [showPassword, setShowPassword] = useState(false)
   const [savedCreds, setSavedCreds] = useState(null)
+  const [fallbackStatus, setFallbackStatus] = useState(null)
+  const [probing, setProbing] = useState(false)
 
   const [qrCodeData, setQrCodeData] = useState(null)
   const [qrLoading, setQrLoading] = useState(false)
   const [qrStatusText, setQrStatusText] = useState('')
   const pollTimerRef = useRef(null)
+
+  const effectiveStatus = statusDetail || fallbackStatus
+
+  const refreshLocalStatus = useCallback(async () => {
+    try {
+      const r = await apiFetch('/api/status')
+      if (r.ok) {
+        const d = await r.json()
+        setFallbackStatus(d)
+      }
+    } catch {}
+  }, [])
 
   useEffect(() => {
     let cancelled = false
@@ -28,10 +53,14 @@ export function SettingsView({ isLoggedIn, studentName, serviceHealth, onLoginSu
         setAuthTab(d.authType === 'legacy_urp' ? 'legacy' : 'unified')
       })
       .catch(() => {})
+
+    if (!statusDetail) {
+      refreshLocalStatus()
+    }
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [statusDetail, isLoggedIn, refreshLocalStatus])
 
   const stopQrPoll = () => {
     if (pollTimerRef.current) {
@@ -57,12 +86,16 @@ export function SettingsView({ isLoggedIn, studentName, serviceHealth, onLoginSu
           const res = await r.json()
           if (res.status === 'SUCCESS') {
             stopQrPoll()
-            setQrStatusText('统一认证扫码成功！')
+            setQrStatusText('统一认证扫码成功')
             setMsg({ text: '扫码成功，教务处与校园微服务已连通', isError: false })
+            toast.success('统一认证扫码成功，已连通教务与校园服务')
+            refreshLocalStatus()
+            onRefreshStatus?.()
             onLoginSuccess(res.studentName || res.username)
           } else if (res.status === 'EXPIRED') {
             stopQrPoll()
             setQrStatusText('二维码已失效，请点击刷新')
+            toast.warning('动态二维码已过期，请刷新重试')
           } else if (res.message) {
             setQrStatusText(res.message)
           }
@@ -70,10 +103,11 @@ export function SettingsView({ isLoggedIn, studentName, serviceHealth, onLoginSu
       }, 2000)
     } catch (err) {
       setQrStatusText(`获取失败: ${err.message}`)
+      toast.error(`获取二维码失败：${err.message}`)
     } finally {
       setQrLoading(false)
     }
-  }, [onLoginSuccess])
+  }, [onLoginSuccess, onRefreshStatus, refreshLocalStatus, toast])
 
   useEffect(() => {
     if (authTab === 'qrcode') fetchNewQrCode()
@@ -94,13 +128,21 @@ export function SettingsView({ isLoggedIn, studentName, serviceHealth, onLoginSu
       })
       const d = await resp.json()
       if (!resp.ok) {
-        setMsg({ text: d.detail || '快捷登录失败，请重新输入密码', isError: true })
+        const errText = d.detail || '快捷登录失败，请重新输入密码'
+        setMsg({ text: errText, isError: true })
+        toast.error(errText)
       } else {
-        setMsg({ text: d.message || '快捷登录成功', isError: false })
+        const okText = d.message || '快捷登录成功'
+        setMsg({ text: okText, isError: false })
+        toast.success(okText)
+        refreshLocalStatus()
+        onRefreshStatus?.()
         onLoginSuccess(d.studentName || savedCreds.username)
       }
     } catch (err) {
-      setMsg({ text: `连接本地服务失败 (${err.message})，请检查 127.0.0.1:48080 是否已启动`, isError: true })
+      const errText = `连接本地服务失败 (${err.message})，请检查 127.0.0.1:48080 是否已启动`
+      setMsg({ text: errText, isError: true })
+      toast.error(errText)
       onRefreshStatus?.()
     } finally {
       setSubmitting(false)
@@ -111,7 +153,10 @@ export function SettingsView({ isLoggedIn, studentName, serviceHealth, onLoginSu
     e.preventDefault()
     const canUseSaved = Boolean(savedCreds?.hasSaved && !password.trim() && (!username || username === savedCreds.username))
     if (!canUseSaved && (!username.trim() || !password.trim())) {
-      return setMsg({ text: '请填写学号与密码', isError: true })
+      const errText = '请填写学号与密码'
+      setMsg({ text: errText, isError: true })
+      toast.warning(errText)
+      return
     }
     setSubmitting(true)
     setMsg({ text: '', isError: false })
@@ -127,9 +172,13 @@ export function SettingsView({ isLoggedIn, studentName, serviceHealth, onLoginSu
       })
       const d = await resp.json()
       if (!resp.ok) {
-        setMsg({ text: d.detail || '认证失败，请检查账号密码', isError: true })
+        const errText = d.detail || '认证失败，请检查账号密码'
+        setMsg({ text: errText, isError: true })
+        toast.error(errText)
       } else {
-        setMsg({ text: d.message || '登录成功！', isError: false })
+        const okText = d.message || '登录成功'
+        setMsg({ text: okText, isError: false })
+        toast.success(okText)
         if (remember) {
           setSavedCreds({
             hasSaved: true,
@@ -137,11 +186,17 @@ export function SettingsView({ isLoggedIn, studentName, serviceHealth, onLoginSu
             authType,
             studentName: d.studentName || username,
           })
+        } else {
+          setSavedCreds(null)
         }
+        refreshLocalStatus()
+        onRefreshStatus?.()
         onLoginSuccess(d.studentName || username || savedCreds?.username || '')
       }
     } catch (err) {
-      setMsg({ text: `连接本地服务失败 (${err.message})，请检查 127.0.0.1:48080 是否已启动`, isError: true })
+      const errText = `连接本地服务失败 (${err.message})，请检查 127.0.0.1:48080 是否已启动`
+      setMsg({ text: errText, isError: true })
+      toast.error(errText)
       onRefreshStatus?.()
     } finally {
       setSubmitting(false)
@@ -155,71 +210,124 @@ export function SettingsView({ isLoggedIn, studentName, serviceHealth, onLoginSu
       setUsername('')
       setPassword('')
       setSavedCreds(null)
+      setFallbackStatus(null)
       setMsg({ text: '已清除本地加密凭据并退出会话', isError: false })
+      toast.info('已清除本地凭据并退出所有系统会话')
       onLogoutSuccess()
     }
   }
 
+  const handleProbeStatus = async () => {
+    setProbing(true)
+    try {
+      await Promise.all([refreshLocalStatus(), Promise.resolve(onRefreshStatus?.())])
+      toast.success('已完成本地服务与子系统状态探测')
+    } catch {
+      toast.error('状态探测失败，请检查本地桥接服务')
+    } finally {
+      setProbing(false)
+    }
+  }
+
+  // 动态解析教务 URP、宿舍电费与统一微服务的真实连接态
+  const authType = effectiveStatus?.authType || savedCreds?.authType || ''
+  const isLegacyAuth = authType === 'legacy_urp'
+  const urpConnected = Boolean(effectiveStatus ? effectiveStatus.isLoggedIn : isLoggedIn)
+  const eleConnected = Boolean(effectiveStatus?.electricity?.isLoggedIn)
+  const wfwReady = Boolean(effectiveStatus?.microservices?.isReady)
+
+  const getEleStatusBadge = () => {
+    if (eleConnected) return { text: '已连通', cls: 'scu-badge scu-badge--green' }
+    if (isLegacyAuth) return { text: '需统一认证', cls: 'scu-badge scu-badge--amber' }
+    if (urpConnected) return { text: '待按需激活', cls: 'scu-badge scu-badge--blue' }
+    return { text: '未连接', cls: 'scu-badge' }
+  }
+
+  const getWfwStatusBadge = () => {
+    if (isLegacyAuth && !eleConnected) return { text: '需统一认证', cls: 'scu-badge scu-badge--amber' }
+    if (eleConnected) return { text: '已连通', cls: 'scu-badge scu-badge--green' }
+    if (urpConnected && wfwReady) return { text: '就绪 (按需激活)', cls: 'scu-badge scu-badge--blue' }
+    if (!urpConnected) return { text: '未登录', cls: 'scu-badge' }
+    return { text: '待检测', cls: 'scu-badge' }
+  }
+
+  const eleBadge = getEleStatusBadge()
+  const wfwBadge = getWfwStatusBadge()
+
   return (
-    <div className="scu-fade-in" style={{ maxWidth: 540, margin: '0 auto' }}>
-      {isLoggedIn && (
-        <div
-          className="scu-card"
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            flexWrap: 'wrap',
-            gap: 12,
-            marginBottom: 16,
-          }}
-        >
-          <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <span className="scu-dot is-online" />
-              <span style={{ fontSize: 14, fontWeight: 600 }}>已连接: {studentName || '川大学生'}</span>
+    <div className="scu-fade-in" style={{ maxWidth: 560, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 14 }}>
+      {/* 当前账号与子系统动态连接态 */}
+      {(isLoggedIn || urpConnected || eleConnected) && (
+        <div className="scu-card" style={{ padding: '16px 18px' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12, marginBottom: 12 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
+              <span className={`scu-dot ${urpConnected ? 'is-online' : ''}`} />
+              <div>
+                <div style={{ fontSize: 14, fontWeight: 650 }}>
+                  {studentName || effectiveStatus?.studentName || effectiveStatus?.username || '川大学生'}
+                </div>
+                <div style={{ fontSize: 11.5, color: 'var(--scu-text-sub)' }} className="scu-num">
+                  {effectiveStatus?.username ? `学号 ${effectiveStatus.username} · ` : ''}
+                  {isLegacyAuth ? '教务独立密码通道' : '统一身份认证通道'}
+                </div>
+              </div>
             </div>
-            <div style={{ display: 'flex', gap: 6, marginTop: 8 }}>
-              <span className="scu-badge scu-badge--green">教务系统 URP 已就绪</span>
-              <span className="scu-badge scu-badge--green">统一微服务已连通</span>
+            <button type="button" className="scu-btn scu-btn--danger scu-btn--sm" onClick={handleLogout}>
+              退出登录
+            </button>
+          </div>
+
+          <div
+            className="scu-card--flat"
+            style={{
+              borderRadius: 'var(--scu-radius-md)',
+              padding: '10px 12px',
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
+              gap: 10,
+            }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, fontSize: 12 }}>
+              <span style={{ color: 'var(--scu-text-sub)' }}>教务 URP</span>
+              <span className={`scu-badge ${urpConnected ? 'scu-badge--green' : ''}`}>
+                {urpConnected ? '已就绪' : '未连接'}
+              </span>
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, fontSize: 12 }}>
+              <span style={{ color: 'var(--scu-text-sub)' }}>宿舍电费</span>
+              <span className={eleBadge.cls}>{eleBadge.text}</span>
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, fontSize: 12 }}>
+              <span style={{ color: 'var(--scu-text-sub)' }}>统一微服务</span>
+              <span className={wfwBadge.cls}>{wfwBadge.text}</span>
             </div>
           </div>
-          <button type="button" className="scu-btn scu-btn--danger" onClick={handleLogout}>
-            退出登录
-          </button>
         </div>
       )}
 
-      <div className="scu-card" style={{ padding: 24 }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 16 }}>
-          <ShieldIcon size={18} />
-          <h3 style={{ margin: 0, fontSize: 16, fontWeight: 600 }}>四川大学统一身份认证</h3>
+      {/* 统一身份认证主卡片 */}
+      <div className="scu-card" style={{ padding: '20px 22px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 9, marginBottom: 16 }}>
+          <ShieldIcon size={17} style={{ color: 'var(--dsw-alias-state-business-primary, var(--scu-accent))' }} />
+          <h3 style={{ margin: 0, fontSize: 15.5, fontWeight: 650 }}>四川大学统一身份认证</h3>
         </div>
 
         {savedCreds?.hasSaved && (
-          <div
-            className="scu-alert scu-alert--success"
-            style={{ marginBottom: 16 }}
-          >
+          <div className="scu-alert scu-alert--info" style={{ marginBottom: 14 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 }}>
               <KeyIcon size={14} />
               <span>
-                已保存账号: <strong>{savedCreds.username}</strong> (硬件特征加密)
+                已保存账号 <strong className="scu-num">{savedCreds.username}</strong>（本机加密存储）
               </span>
             </div>
-            <button
-              type="button"
-              className="scu-btn"
-              disabled={submitting}
-              onClick={handleQuickLogin}
-            >
+            <button type="button" className="scu-btn scu-btn--sm" disabled={submitting} onClick={handleQuickLogin}>
               {submitting ? '登录中...' : '一键免密登录'}
             </button>
           </div>
         )}
 
         {msg.text && (
-          <div className={`scu-alert ${msg.isError ? 'scu-alert--error' : 'scu-alert--success'}`}>
+          <div className={`scu-alert ${msg.isError ? 'scu-alert--error' : 'scu-alert--success'}`} style={{ marginBottom: 14 }}>
             <span>{msg.text}</span>
           </div>
         )}
@@ -229,7 +337,10 @@ export function SettingsView({ isLoggedIn, studentName, serviceHealth, onLoginSu
             type="button"
             className={`scu-seg-btn ${authTab === 'unified' ? 'is-active' : ''}`}
             style={{ flex: 1 }}
-            onClick={() => { setAuthTab('unified'); setMsg({ text: '', isError: false }) }}
+            onClick={() => {
+              setAuthTab('unified')
+              setMsg({ text: '', isError: false })
+            }}
           >
             统一认证 (推荐)
           </button>
@@ -237,7 +348,10 @@ export function SettingsView({ isLoggedIn, studentName, serviceHealth, onLoginSu
             type="button"
             className={`scu-seg-btn ${authTab === 'qrcode' ? 'is-active' : ''}`}
             style={{ flex: 1 }}
-            onClick={() => { setAuthTab('qrcode'); setMsg({ text: '', isError: false }) }}
+            onClick={() => {
+              setAuthTab('qrcode')
+              setMsg({ text: '', isError: false })
+            }}
           >
             手机扫码
           </button>
@@ -245,7 +359,10 @@ export function SettingsView({ isLoggedIn, studentName, serviceHealth, onLoginSu
             type="button"
             className={`scu-seg-btn ${authTab === 'legacy' ? 'is-active' : ''}`}
             style={{ flex: 1 }}
-            onClick={() => { setAuthTab('legacy'); setMsg({ text: '', isError: false }) }}
+            onClick={() => {
+              setAuthTab('legacy')
+              setMsg({ text: '', isError: false })
+            }}
           >
             教务旧密码
           </button>
@@ -254,10 +371,13 @@ export function SettingsView({ isLoggedIn, studentName, serviceHealth, onLoginSu
         {authTab !== 'qrcode' ? (
           <form onSubmit={handleLogin}>
             <div style={{ marginBottom: 14 }}>
-              <label style={{ display: 'block', fontSize: 12, fontWeight: 500, marginBottom: 6 }}>学号</label>
+              <label style={{ display: 'block', fontSize: 12, fontWeight: 500, color: 'var(--scu-text-sub)', marginBottom: 6 }}>
+                学号
+              </label>
               <input
-                className="scu-input"
+                className="scu-input scu-num"
                 type="text"
+                autoComplete="username"
                 placeholder="例如 2024xxxxxxx"
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
@@ -265,14 +385,15 @@ export function SettingsView({ isLoggedIn, studentName, serviceHealth, onLoginSu
             </div>
 
             <div style={{ marginBottom: 14 }}>
-              <label style={{ display: 'block', fontSize: 12, fontWeight: 500, marginBottom: 6 }}>
+              <label style={{ display: 'block', fontSize: 12, fontWeight: 500, color: 'var(--scu-text-sub)', marginBottom: 6 }}>
                 {authTab === 'unified' ? '统一身份认证密码' : '教务处独立密码'}
               </label>
               <div style={{ position: 'relative' }}>
                 <input
                   className="scu-input"
-                  style={{ paddingRight: 40 }}
+                  style={{ paddingRight: 38 }}
                   type={showPassword ? 'text' : 'password'}
+                  autoComplete="current-password"
                   placeholder={savedCreds?.hasSaved && savedCreds.username === username ? '留空将使用本地已加密保存的凭据' : '请输入密码'}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
@@ -280,37 +401,48 @@ export function SettingsView({ isLoggedIn, studentName, serviceHealth, onLoginSu
                 <button
                   type="button"
                   onClick={() => setShowPassword(!showPassword)}
+                  className="scu-btn scu-btn--ghost scu-btn--sm"
                   style={{
                     position: 'absolute',
-                    right: 10,
+                    right: 5,
                     top: '50%',
                     transform: 'translateY(-50%)',
-                    background: 'transparent',
-                    border: 'none',
-                    color: 'var(--scu-text-sub)',
-                    cursor: 'pointer',
-                    padding: 4,
+                    padding: '4px 6px',
                   }}
                   title={showPassword ? '隐藏密码' : '显示密码'}
+                  aria-label={showPassword ? '隐藏密码' : '显示密码'}
                 >
                   {showPassword ? <EyeOffIcon size={15} /> : <EyeIcon size={15} />}
                 </button>
               </div>
+              {authTab === 'legacy' && (
+                <div style={{ fontSize: 11.5, color: 'var(--scu-text-sub)', marginTop: 6 }}>
+                  教务旧密码仅支持课表/成绩/选课，宿舍电费与校园微服务需使用统一身份认证。
+                </div>
+              )}
             </div>
 
-            <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, marginBottom: 18, cursor: 'pointer', color: 'var(--scu-text-sub)' }}>
+            <label
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8,
+                fontSize: 12,
+                marginBottom: 18,
+                cursor: 'pointer',
+                color: 'var(--scu-text-sub)',
+              }}
+            >
               <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} />
-              在本机加密保存账号与密码（支持自动保活与免密重连）
+              <span>在本机加密保存账号与密码（支持自动保活与免密重连）</span>
             </label>
 
-            <div style={{ display: 'flex', gap: 10 }}>
-              <button type="submit" className="scu-btn scu-btn--primary" style={{ flex: 1 }} disabled={submitting}>
-                {submitting ? '正在认证...' : isLoggedIn ? '更新凭据并重连' : '立即登录'}
-              </button>
-            </div>
+            <button type="submit" className="scu-btn scu-btn--primary" style={{ width: '100%' }} disabled={submitting}>
+              {submitting ? '正在认证...' : isLoggedIn ? '更新凭据并重连' : '立即登录'}
+            </button>
           </form>
         ) : (
-          <div style={{ textAlign: 'center', padding: '12px 0' }}>
+          <div style={{ textAlign: 'center', padding: '10px 0 4px' }}>
             {qrLoading ? (
               <div style={{ padding: '44px 0', color: 'var(--scu-text-sub)', fontSize: 13 }}>正在获取动态二维码...</div>
             ) : qrCodeData?.qrcode ? (
@@ -320,7 +452,7 @@ export function SettingsView({ isLoggedIn, studentName, serviceHealth, onLoginSu
                     display: 'inline-block',
                     padding: 12,
                     background: '#ffffff',
-                    borderRadius: 10,
+                    borderRadius: 'var(--scu-radius-md)',
                     border: '1px solid var(--scu-border)',
                     marginBottom: 14,
                   }}
@@ -328,14 +460,16 @@ export function SettingsView({ isLoggedIn, studentName, serviceHealth, onLoginSu
                   <img src={qrCodeData.qrcode} alt="统一认证动态二维码" style={{ width: 164, height: 164, display: 'block' }} />
                 </div>
                 <div style={{ fontSize: 13, fontWeight: 500, marginBottom: 12 }}>{qrStatusText}</div>
-                <button type="button" className="scu-btn" onClick={fetchNewQrCode}>
+                <button type="button" className="scu-btn scu-btn--sm" onClick={fetchNewQrCode}>
                   <RefreshIcon size={13} /> 刷新二维码
                 </button>
               </>
             ) : (
               <div style={{ padding: '24px 0' }}>
-                <div style={{ fontSize: 13, color: 'var(--scu-text-sub)', marginBottom: 12 }}>{qrStatusText || '暂未加载二维码'}</div>
-                <button type="button" className="scu-btn" onClick={fetchNewQrCode}>
+                <div style={{ fontSize: 13, color: 'var(--scu-text-sub)', marginBottom: 12 }}>
+                  {qrStatusText || '暂未加载二维码'}
+                </div>
+                <button type="button" className="scu-btn scu-btn--sm" onClick={fetchNewQrCode}>
                   <QrCodeIcon size={13} /> 重新获取
                 </button>
               </div>
@@ -344,16 +478,29 @@ export function SettingsView({ isLoggedIn, studentName, serviceHealth, onLoginSu
         )}
       </div>
 
-      {/* 本地服务运行监控卡片 */}
-      <div className="scu-card" style={{ marginTop: 14, display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
-        <div style={{ fontSize: 12, color: 'var(--scu-text-sub)' }}>
+      {/* 本地服务运行监控栏 */}
+      <div
+        className="scu-card"
+        style={{
+          padding: '12px 16px',
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          flexWrap: 'wrap',
+          gap: 10,
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, color: 'var(--scu-text-sub)' }}>
+          <span className={`scu-dot ${serviceHealth ? 'is-online' : ''}`} />
           <span style={{ fontWeight: 600, color: 'var(--scu-text)' }}>本地服务引擎</span>
-          <span className="scu-num" style={{ marginLeft: 8 }}>
-            {serviceHealth ? `在线 · PID ${serviceHealth.pid || '--'} · 运行 ${Math.round(serviceHealth.uptimeSeconds || 0)}s` : '未连接'}
+          <span className="scu-num">
+            {serviceHealth
+              ? `在线 · PID ${serviceHealth.pid || '--'} · 运行 ${Math.round(serviceHealth.uptimeSeconds || 0)}s`
+              : '未连接'}
           </span>
         </div>
-        <button type="button" className="scu-btn" onClick={onRefreshStatus}>
-          <RefreshIcon size={12} /> 探测连接
+        <button type="button" className="scu-btn scu-btn--sm" onClick={handleProbeStatus} disabled={probing}>
+          <RefreshIcon size={12} className={probing ? 'scu-spin' : ''} /> 探测连接
         </button>
       </div>
     </div>
