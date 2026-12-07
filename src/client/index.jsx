@@ -57,6 +57,7 @@ function ScuWorkspace() {
   const [hasCreds, setHasCreds] = useState(false)
   const [studentName, setStudentName] = useState('')
   const [isStartingService, setIsStartingService] = useState(false)
+  const [authHandshakeMissing, setAuthHandshakeMissing] = useState(false)
   const [serviceHealth, setServiceHealth] = useState(null)
   const [statusDetail, setStatusDetail] = useState(null)
 
@@ -81,10 +82,9 @@ function ScuWorkspace() {
     }
 
     try {
-      const [statusResp, healthResp] = await Promise.all([
-        apiFetch('/api/status', { signal: AbortSignal.timeout(1800) }),
-        apiFetch('/api/health', { signal: AbortSignal.timeout(1200) }).catch(() => null),
-      ])
+      // apiFetch('/api/status') 会先通过 DSH Host 代理申请绑定令牌并自动唤醒后端，timeoutMs 仅在唤醒完成后的实际请求阶段计时
+      const statusResp = await apiFetch('/api/status', { timeoutMs: 4000 })
+      const healthResp = await apiFetch('/api/health', { timeoutMs: 1500 }).catch(() => null)
       if (!mountedRef.current) return
 
       if (healthResp?.ok) {
@@ -94,13 +94,14 @@ function ScuWorkspace() {
         const d = await statusResp.json()
         if (!mountedRef.current) return
         setServiceReachable(true)
+        setAuthHandshakeMissing(d.authenticated === false)
         setStatusDetail(d)
         setIsLoggedIn(Boolean(d.isLoggedIn))
         setHasCreds(Boolean(d.hasCredentials))
         setStudentName(d.studentName || d.username || '')
         setIsStartingService(false)
         setStatusChecked(true)
-        if (!silent && !d.hasCredentials && !d.isLoggedIn) {
+        if (!silent && d.authenticated !== false && !d.hasCredentials && !d.isLoggedIn) {
           setActiveTab('settings')
         }
         return
@@ -283,6 +284,16 @@ function ScuWorkspace() {
             重新检测连接
           </button>
         </div>
+      ) : authHandshakeMissing ? (
+        <div className="scu-card" style={{ maxWidth: 520, margin: '24px auto', textAlign: 'center', padding: '30px 24px' }}>
+          <div style={{ fontSize: 16, fontWeight: 600, marginBottom: 8 }}>需要重启 DeepSeek Harness 完成安全握手</div>
+          <div style={{ fontSize: 13, color: 'var(--scu-text-sub)', lineHeight: 1.7, marginBottom: 18 }}>
+            本地教务服务 (<code>127.0.0.1:48080</code>) 已在线，但当前窗口尚未加载新版客户端绑定令牌握手配置（通常发生在插件热更新后）。请彻底重启 DeepSeek Harness 后即可正常使用。
+          </div>
+          <button type="button" className="scu-btn scu-btn--primary" onClick={() => checkStatus(0)}>
+            重新检测握手状态
+          </button>
+        </div>
       ) : isSettingsActive ? (
         <ErrorBoundary resetKey="settings" title="账号设置视图加载异常">
           <SettingsView
@@ -300,7 +311,7 @@ function ScuWorkspace() {
           {visitedTabs.schedule && (
             <div style={{ display: activeTab === 'schedule' ? 'block' : 'none' }}>
               <ErrorBoundary resetKey={`${sessionEpoch}-schedule`} title="课表模块渲染异常">
-                <ScheduleView onRequireLogin={() => setActiveTab('settings')} />
+                <ScheduleView isActive={activeTab === 'schedule'} onRequireLogin={() => setActiveTab('settings')} />
               </ErrorBoundary>
             </div>
           )}
@@ -350,7 +361,7 @@ function ScuWorkspace() {
   )
 }
 
-function ScuMainView() {
+export function ScuMainView() {
   return (
     <div className="scu-root">
       <style>{SCU_CSS_TEXT}</style>

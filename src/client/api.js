@@ -2,6 +2,7 @@ export const SERVICE_URL = 'http://127.0.0.1:48080'
 
 const CLIENT_ID_STORAGE_KEY = 'scu_urp_trusted_client_id'
 let dshClientCtx = null
+let cachedHostAuth = null
 let cachedClientId = ''
 let cachedToken = ''
 let cachedTokenExpiresAt = 0
@@ -9,10 +10,37 @@ let tokenPromise = null
 const inflightGetMap = new Map()
 
 /**
- * 绑定 DSH 客户端上下文（供受信宿主信道签发绑定客户端令牌使用）
+ * 消费并隐藏 DSH Host 经 webserver/index-inject 注入的一次性握手配置
+ * 读取后立即从全局对象移除，转存模块私有闭包，防其他页面脚本窥探
+ */
+function consumeHostAuthConfig() {
+  if (cachedHostAuth) return cachedHostAuth
+  try {
+    const raw = typeof globalThis !== 'undefined' ? globalThis.__SCU_URP_HOST_AUTH__ : null
+    if (raw && typeof raw.endpoint === 'string' && typeof raw.secret === 'string' && raw.endpoint && raw.secret) {
+      cachedHostAuth = {
+        endpoint: raw.endpoint.trim(),
+        secret: raw.secret.trim(),
+      }
+      try {
+        delete globalThis.__SCU_URP_HOST_AUTH__
+      } catch {}
+      return cachedHostAuth
+    }
+  } catch {}
+  return null
+}
+
+/**
+ * 绑定 DSH 客户端上下文（同时尽早回收宿主注入的握手配置）
  */
 export function bindDshClientContext(ctx) {
   dshClientCtx = ctx || null
+  consumeHostAuthConfig()
+}
+
+export function hasHostAuthChannel() {
+  return Boolean(consumeHostAuthConfig())
 }
 
 /**
@@ -71,34 +99,17 @@ function storeClientToken(token, expiresInSec = 1800, expiresAtSec = 0) {
   return cachedToken
 }
 
-async function requestTokenViaDshRemote(clientId, origin) {
-  const remote = dshClientCtx?.get?.('remote') || dshClientCtx?.remote
-  const exec = remote?.commands?.execute
-  if (typeof exec !== 'function') return ''
+async function requestTokenViaHostAuth(clientId, origin) {
+  const hostAuth = consumeHostAuthConfig()
+  if (!hostAuth) return ''
   try {
-    const res = await exec.call(remote.commands, 'scu-urp.issueClientToken', {
-      clientId,
-      origin,
-    })
-    if (res?.success && res?.token) {
-      return storeClientToken(res.token, res.expiresIn, res.expiresAt)
-    }
-  } catch (e) {
-    console.warn('[SCU-URP] 经 DSH Remote Command 申请客户端绑定令牌失败:', e?.message || e)
-  }
-  return ''
-}
-
-async function requestTokenViaSameOriginHost(clientId, origin) {
-  if (!origin || !/^https?:\/\//i.test(origin)) return ''
-  try {
-    const res = await window.fetch(`${origin}/api/scu-urp/client-token`, {
+    const res = await window.fetch(hostAuth.endpoint, {
       method: 'POST',
-      credentials: 'same-origin',
       headers: {
         'Content-Type': 'application/json',
         'X-DSH-Plugin': 'dsh-plugin-scu-urp',
         'X-Client-Id': clientId,
+        'X-SCU-Host-Secret': hostAuth.secret,
       },
       body: JSON.stringify({ clientId, origin }),
     })
@@ -108,7 +119,9 @@ async function requestTokenViaSameOriginHost(clientId, origin) {
         return storeClientToken(d.token, d.expiresIn, d.expiresAt)
       }
     }
-  } catch (_) {}
+  } catch (e) {
+    console.warn('[SCU-URP] 经 DSH Host 受信代理申请客户端绑定令牌失败:', e?.message || e)
+  }
   return ''
 }
 
@@ -161,19 +174,15 @@ export async function getAuthToken(forceRefresh = false) {
     }
 
     for (let attempt = 0; attempt < 2; attempt++) {
-      // 信道 1：DSH Cordis Remote Command（宿主认证 RPC 信道）
-      const viaRemote = await requestTokenViaDshRemote(clientId, origin)
-      if (viaRemote) return viaRemote
+      // 信道 1：DSH Host WebServer 受信代理端点（同时兼容桌面版 dsh-app:// 与 Web 版，且自动唤醒后端）
+      const viaHostAuth = await requestTokenViaHostAuth(clientId, origin)
+      if (viaHostAuth) return viaHostAuth
 
-      // 信道 2：DSH 宿主同源 WebServer 代理端点
-      const viaHostHttp = await requestTokenViaSameOriginHost(clientId, origin)
-      if (viaHostHttp) return viaHostHttp
-
-      // 信道 3：宿主预注入的一次性引导码兑换（用后即焚）
+      // 信道 2：宿主预注入的一次性引导码兑换（用后即焚）
       const viaGrant = await requestTokenViaBootstrapGrant(clientId)
       if (viaGrant) return viaGrant
 
-      if (attempt === 0) await new Promise((r) => setTimeout(r, 250))
+      if (attempt === 0) await new Promise((r) => setTimeout(r, 350))
     }
     return ''
   })().finally(() => {
@@ -196,7 +205,8 @@ export async function apiFetch(path, options = {}) {
   }
 
   const doRequest = async () => {
-    const headers = new Headers(options.headers || {})
+    const { timeoutMs, _noDedupe, _retried, ...fetchOpts } = options
+    const headers = new Headers(fetchOpts.headers || {})
     if (!isPublicEndpoint) {
       const clientId = getClientId()
       headers.set('X-Client-Id', clientId)
@@ -207,10 +217,19 @@ export async function apiFetch(path, options = {}) {
       }
     }
 
-    let resp = await window.fetch(url, { ...options, headers })
+    // timeoutMs 仅在实际向后端发起网络请求时开始计时，避免在 getAuthToken() 唤醒冷启动后端期间提前超时
+    const makeSignal = () => {
+      if (fetchOpts.signal) return fetchOpts.signal
+      if (timeoutMs && typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+        return AbortSignal.timeout(timeoutMs)
+      }
+      return undefined
+    }
+
+    let resp = await window.fetch(url, { ...fetchOpts, headers, signal: makeSignal() })
 
     // 如果客户端绑定令牌过期或本地服务重启，自动通过受信宿主重新签发并重试一次
-    if (resp.status === 401 && !isPublicEndpoint && !options._retried) {
+    if (resp.status === 401 && !isPublicEndpoint && !_retried) {
       const bodyClone = await resp.clone().json().catch(() => null)
       if (bodyClone?.detail?.includes('Token') || bodyClone?.detail?.includes('Unauthorized')) {
         clearAuthTokenCache()
@@ -219,7 +238,7 @@ export async function apiFetch(path, options = {}) {
           headers.set('X-Client-Id', getClientId())
           headers.set('X-Auth-Token', freshToken)
           headers.set('Authorization', `Bearer ${freshToken}`)
-          resp = await window.fetch(url, { ...options, headers, _retried: true })
+          resp = await window.fetch(url, { ...fetchOpts, headers, signal: makeSignal() })
         }
       }
     }

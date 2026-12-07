@@ -169,7 +169,7 @@ flowchart TD
   - 快速过滤空调研讨配置、全天空闲；提供 1~12 节全天占用矩阵色条。
 
 ### 4.7 账号凭据加盐加密与全天保活 (`SettingsView`)
-- **技术探查结论**：四川大学统一身份认证中心（`id.scu.edu.cn`）采用竹云 IDaaS 私有协议，移动端二维码仅供官方【智慧川大 APP】内部扫码，未开放公共微信扫码协议。
+- **认证通道说明**：同时支持**统一身份认证学号密码**（国密 SM2 + 本地 OCR）、**微信扫码登录**（对接川大竹云 IDaaS `scdxwechat` + 微信开放平台 OAuth2 `qrconnect` 真实微信二维码，后台守护线程长轮询监听扫码/确认状态并自动兑换 `access_token`）与**教务独立旧密码**三种方式。
 - **最佳接入设计**：
   - 学号与密码输入一次后，通过 [server/crypto_store.py](file:///d:/antigravaty/scu教务处/server/crypto_store.py) 基于本设备硬件特征加盐对称加密存储；
   - 后端常驻 `_heartbeat_loop` 协程每 10 分钟发送探针保活，断线自动静默重连，首屏 **0 毫秒静默开箱即用**。
@@ -202,8 +202,8 @@ flowchart TD
 | :--- | :---: | :--- | :--- |
 | `/api/status` | GET | 查询本地服务健康状态、统一认证态与各子系统登录态 | 返回 `{ status, hasCredentials, authType, username, isLoggedIn, studentName, electricity }` |
 | `/api/auth/login` | POST | 统一身份认证登录 (默认 unified_sso，可选 legacy_urp) | Body: `{ username, password, authType, remember }` |
-| `/api/auth/qrcode/new` | GET | 获取竹云 IDaaS 动态二维码 (微川大/智慧川大扫码) | 返回 `{ code, qrcode, expiresIn }` |
-| `/api/auth/qrcode/status` | GET | 轮询统一认证扫码状态，扫码通过后自动打通教务与电费 | Query: `code` |
+| `/api/auth/qrcode/new` | GET | 获取川大统一认证微信开放平台 (`scdxwechat`) 动态扫码登录二维码 | 返回 `{ code, qrcode, expiresIn, provider }` |
+| `/api/auth/qrcode/status` | GET | 非阻塞查询微信扫码状态 (`WAITING`/`SCANNED`/`SUCCESS`/`CANCELLED`/`EXPIRED`/`ERROR`)，确认后自动打通教务与电费 | Query: `code` |
 | `/api/electricity/status` | GET | 自动复用统一凭据免密查询当前宿舍空调与照明电费 | 返回 `{ success, air, light, roomDisplay, cusNo, cusName }` |
 | `/api/electricity/campuses` | GET | 获取宿舍电费校区列表 (望江、华西、江安) | 返回 `{ campuses: [...] }` |
 | `/api/electricity/buildings` | GET | 根据校区代码获取楼栋字典列表 | Query: `schoolCode` |

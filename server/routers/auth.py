@@ -276,28 +276,33 @@ async def get_saved_credentials():
     }
 
 
-# ================== 统一身份认证扫码登录通道 ==================
+# ================== 统一身份认证微信扫码登录通道 ==================
 
 @router.get("/api/auth/qrcode/new")
 def create_sso_qrcode():
-    """获取四川大学统一身份认证 (竹云 IDaaS) 动态二维码 (微川大 / 智慧川大 APP 扫码)"""
+    """获取四川大学统一身份认证 (竹云 IDaaS `scdxwechat` + 微信开放平台) 动态扫码登录二维码"""
     try:
         return state.auth_hub.start_qrcode_session()
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"获取统一认证动态二维码失败: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"获取微信扫码登录二维码失败: {str(e)}")
 
 
 @router.get("/api/auth/qrcode/status")
-def check_sso_qrcode_status(code: str = Query(..., description="临时二维码标识")):
+def check_sso_qrcode_status(code: str = Query(..., description="微信开放平台二维码唯一标识")):
     """
-    轮询检查统一认证扫码状态
-    扫码确认后自动并行换取教务处与电费系统会话，实现零二次登录
+    非阻塞查询统一认证微信扫码状态 (WAITING / SCANNED / SUCCESS / CANCELLED / EXPIRED / ERROR)
+    扫码确认后自动并行换取教务处与电费/微服务系统会话，实现零二次登录
     """
     status_code, msg, access_token = state.auth_hub.check_qrcode_status(code)
     if status_code == "SUCCESS" and access_token:
         with state.auth_lock:
             state.api_cache.invalidate()
-            (ok_urp, _, u_data), (ok_ele, _, e_data) = state.activate_dual_sessions_parallel(access_token)
+            (ok_urp, msg_urp, u_data), (ok_ele, msg_ele, e_data) = state.activate_dual_sessions_parallel(access_token)
+            if not ok_urp and not ok_ele:
+                return {
+                    "status": "ERROR",
+                    "message": f"微信扫码认证已通过，但激活教务/电费会话失败（教务: {msg_urp}；电费: {msg_ele}）",
+                }
             if ok_urp:
                 state.client.update_session(u_data["session"], u_data["username"], u_data["studentName"])
 
@@ -318,7 +323,7 @@ def check_sso_qrcode_status(code: str = Query(..., description="临时二维码�
 
             return {
                 "status": "SUCCESS",
-                "message": "统一身份认证扫码成功，已自动关联教务处与宿舍电费！",
+                "message": "微信扫码认证成功，已自动关联教务处与宿舍电费！",
                 "studentName": state.client.student_name or state.ele_client.cus_name,
                 "username": state.client.username or state.ele_client.cus_no,
                 "electricity": {

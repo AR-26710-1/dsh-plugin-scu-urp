@@ -441,4 +441,5 @@ def logout_all_sessions() -> None:
         clear_recharge_orders()
         clear_all_tickets()
         clear_all_client_tokens()
+        auth_hub.stop_all_qrcode_sessions()
         _last_ele_auth_at = 0.0

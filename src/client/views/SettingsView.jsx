@@ -28,6 +28,7 @@ export function SettingsView({
   const [qrCodeData, setQrCodeData] = useState(null)
   const [qrLoading, setQrLoading] = useState(false)
   const [qrStatusText, setQrStatusText] = useState('')
+  const [qrState, setQrState] = useState('idle') // idle | waiting | scanned | success | cancelled | expired | error
   const pollTimerRef = useRef(null)
 
   const effectiveStatus = statusDetail || fallbackStatus
@@ -72,38 +73,58 @@ export function SettingsView({
   const fetchNewQrCode = useCallback(async () => {
     stopQrPoll()
     setQrLoading(true)
-    setQrStatusText('正在获取统一认证动态二维码...')
+    setQrState('waiting')
+    setQrStatusText('正在获取川大统一认证微信登录二维码...')
     setMsg({ text: '', isError: false })
     try {
       const resp = await apiFetch('/api/auth/qrcode/new')
       const data = await resp.json()
-      if (!resp.ok) throw new Error(data.detail || '获取二维码失败')
+      if (!resp.ok) throw new Error(data.detail || '获取微信二维码失败')
       setQrCodeData(data)
-      setQrStatusText('请使用微川大或智慧川大 APP 扫码确认')
+      setQrState('waiting')
+      setQrStatusText('请使用手机微信「扫一扫」登录')
       pollTimerRef.current = setInterval(async () => {
         try {
           const r = await apiFetch(`/api/auth/qrcode/status?code=${encodeURIComponent(data.code)}`)
           const res = await r.json()
           if (res.status === 'SUCCESS') {
             stopQrPoll()
-            setQrStatusText('统一认证扫码成功')
-            setMsg({ text: '扫码成功，教务处与校园微服务已连通', isError: false })
-            toast.success('统一认证扫码成功，已连通教务与校园服务')
+            setQrState('success')
+            setQrStatusText('微信扫码认证成功')
+            setMsg({ text: res.message || '微信扫码成功，教务处与校园微服务已连通', isError: false })
+            toast.success('微信扫码认证成功，已连通教务与校园服务')
             refreshLocalStatus()
             onRefreshStatus?.()
             onLoginSuccess(res.studentName || res.username)
+          } else if (res.status === 'SCANNED') {
+            setQrState('scanned')
+            setQrStatusText(res.message || '已扫码，请在手机微信中点击「确认登录」...')
+          } else if (res.status === 'CANCELLED') {
+            stopQrPoll()
+            setQrState('cancelled')
+            setQrStatusText(res.message || '您已在微信端取消登录，请点击刷新二维码重试')
+            toast.warning('已取消微信授权，请刷新二维码重试')
           } else if (res.status === 'EXPIRED') {
             stopQrPoll()
-            setQrStatusText('二维码已失效，请点击刷新')
-            toast.warning('动态二维码已过期，请刷新重试')
+            setQrState('expired')
+            setQrStatusText(res.message || '二维码已失效，请点击刷新')
+            toast.warning('微信登录二维码已过期，请刷新重试')
+          } else if (res.status === 'ERROR') {
+            stopQrPoll()
+            setQrState('error')
+            const errMsg = res.message || '微信扫码认证失败，请重试或改用学号密码登录'
+            setQrStatusText(errMsg)
+            setMsg({ text: errMsg, isError: true })
+            toast.error(errMsg)
           } else if (res.message) {
             setQrStatusText(res.message)
           }
         } catch {}
-      }, 2000)
+      }, 1500)
     } catch (err) {
+      setQrState('error')
       setQrStatusText(`获取失败: ${err.message}`)
-      toast.error(`获取二维码失败：${err.message}`)
+      toast.error(`获取微信二维码失败：${err.message}`)
     } finally {
       setQrLoading(false)
     }
@@ -353,7 +374,7 @@ export function SettingsView({
               setMsg({ text: '', isError: false })
             }}
           >
-            手机扫码
+            微信扫码
           </button>
           <button
             type="button"
@@ -444,30 +465,87 @@ export function SettingsView({
         ) : (
           <div style={{ textAlign: 'center', padding: '10px 0 4px' }}>
             {qrLoading ? (
-              <div style={{ padding: '44px 0', color: 'var(--scu-text-sub)', fontSize: 13 }}>正在获取动态二维码...</div>
+              <div style={{ padding: '44px 0', color: 'var(--scu-text-sub)', fontSize: 13 }}>正在获取微信登录二维码...</div>
             ) : qrCodeData?.qrcode ? (
               <>
                 <div
                   style={{
+                    position: 'relative',
                     display: 'inline-block',
                     padding: 12,
                     background: '#ffffff',
                     borderRadius: 'var(--scu-radius-md)',
-                    border: '1px solid var(--scu-border)',
-                    marginBottom: 14,
+                    border: `1px solid ${qrState === 'scanned' ? 'var(--scu-green, #16a34a)' : 'var(--scu-border)'}`,
+                    marginBottom: 12,
                   }}
                 >
-                  <img src={qrCodeData.qrcode} alt="统一认证动态二维码" style={{ width: 164, height: 164, display: 'block' }} />
+                  <img
+                    src={qrCodeData.qrcode}
+                    alt="四川大学统一认证微信登录二维码"
+                    style={{
+                      width: 176,
+                      height: 176,
+                      display: 'block',
+                      opacity: qrState === 'expired' || qrState === 'cancelled' || qrState === 'error' ? 0.25 : 1,
+                      transition: 'opacity 0.2s ease',
+                    }}
+                  />
+                  {(qrState === 'expired' || qrState === 'cancelled') && (
+                    <div
+                      style={{
+                        position: 'absolute',
+                        inset: 0,
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
+                    >
+                      <button type="button" className="scu-btn scu-btn--primary scu-btn--sm" onClick={fetchNewQrCode}>
+                        <RefreshIcon size={13} /> 点击刷新
+                      </button>
+                    </div>
+                  )}
                 </div>
-                <div style={{ fontSize: 13, fontWeight: 500, marginBottom: 12 }}>{qrStatusText}</div>
-                <button type="button" className="scu-btn scu-btn--sm" onClick={fetchNewQrCode}>
-                  <RefreshIcon size={13} /> 刷新二维码
-                </button>
+                <div
+                  style={{
+                    fontSize: 13,
+                    fontWeight: 550,
+                    marginBottom: 10,
+                    color:
+                      qrState === 'scanned'
+                        ? 'var(--scu-green, #16a34a)'
+                        : qrState === 'error'
+                        ? 'var(--scu-red, #dc2626)'
+                        : 'var(--scu-text)',
+                  }}
+                >
+                  {qrStatusText}
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 10 }}>
+                  <button type="button" className="scu-btn scu-btn--sm" onClick={fetchNewQrCode}>
+                    <RefreshIcon size={13} /> 刷新二维码
+                  </button>
+                  {qrState === 'error' && (
+                    <button
+                      type="button"
+                      className="scu-btn scu-btn--primary scu-btn--sm"
+                      onClick={() => {
+                        setAuthTab('unified')
+                        setMsg({ text: '', isError: false })
+                      }}
+                    >
+                      改用学号密码登录
+                    </button>
+                  )}
+                </div>
+                <div style={{ fontSize: 11.5, color: 'var(--scu-text-sub)', lineHeight: 1.55 }}>
+                  请使用已绑定四川大学统一身份认证的微信「扫一扫」登录；若微信号尚未绑定，请先切换「统一认证」使用学号密码登录。
+                </div>
               </>
             ) : (
               <div style={{ padding: '24px 0' }}>
                 <div style={{ fontSize: 13, color: 'var(--scu-text-sub)', marginBottom: 12 }}>
-                  {qrStatusText || '暂未加载二维码'}
+                  {qrStatusText || '暂未加载微信二维码'}
                 </div>
                 <button type="button" className="scu-btn scu-btn--sm" onClick={fetchNewQrCode}>
                   <QrCodeIcon size={13} /> 重新获取

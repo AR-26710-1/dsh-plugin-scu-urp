@@ -42,8 +42,7 @@ export function apply(ctx, config) {
   let cachedAuthCheckedAt = 0
   const TOKEN_STAT_COALESCE_MS = 250
 
-  function getAuthToken(forceRefresh = false) {
-    if (runtimeMasterToken) return runtimeMasterToken
+  function readFileAuthToken(forceRefresh = false) {
     const now = Date.now()
     if (!forceRefresh && cachedAuthToken && (now - cachedAuthCheckedAt) <= TOKEN_STAT_COALESCE_MS) {
       return cachedAuthToken
@@ -74,6 +73,11 @@ export function apply(ctx, config) {
     return cachedAuthToken || ''
   }
 
+  function getAuthToken(forceRefresh = false) {
+    if (runtimeMasterToken) return runtimeMasterToken
+    return readFileAuthToken(forceRefresh)
+  }
+
   async function authFetch(url, options = {}) {
     const token = getAuthToken()
     const headers = { ...(options.headers || {}) }
@@ -83,14 +87,39 @@ export function apply(ctx, config) {
     }
     let resp = await fetch(url, { ...options, headers })
     if (resp.status === 401) {
-      const freshToken = getAuthToken(true)
-      if (freshToken && freshToken !== token) {
-        headers['X-Auth-Token'] = freshToken
-        headers['Authorization'] = `Bearer ${freshToken}`
-        resp = await fetch(url, { ...options, headers })
+      // 若托管内存密钥与当前在线后端不匹配（例如用户手动用 start.bat 启动了后端），回退尝试读取磁盘 .auth_secret
+      const fileToken = readFileAuthToken(true)
+      if (fileToken && fileToken !== token) {
+        headers['X-Auth-Token'] = fileToken
+        headers['Authorization'] = `Bearer ${fileToken}`
+        const retryResp = await fetch(url, { ...options, headers })
+        if (retryResp.status !== 401) {
+          runtimeMasterToken = ''
+        }
+        return retryResp
       }
     }
     return resp
+  }
+
+  /**
+   * 尝试优雅停止不兼容的旧版后端进程并等待端口释放
+   */
+  async function tryRestartLegacyBackend() {
+    try {
+      await authFetch(`${serviceUrl}/api/system/shutdown`, {
+        method: 'POST',
+        signal: AbortSignal.timeout(1500),
+      }).catch(() => null)
+    } catch (_) {}
+    for (let i = 0; i < 12; i++) {
+      await new Promise((r) => setTimeout(r, 200))
+      if (!(await isServiceAlive())) {
+        runtimeMasterToken = ''
+        return true
+      }
+    }
+    return false
   }
 
   /**
@@ -109,11 +138,24 @@ export function apply(ctx, config) {
     if (!(await isServiceAlive()) && autoStart) {
       await ensureBackendRunning(true)
     }
-    const res = await callBackend('/api/auth/client-token', {
+    let res = await callBackend('/api/auth/client-token', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ clientId: cid, origin: orig, ttlSeconds }),
     }, '无法从本地教务后端签发客户端绑定令牌')
+
+    // 若端口上运行着旧版后端（缺少 /api/auth/client-token 返回 404），尝试平滑重启为新版后端后再签发一次
+    if (!res.success && autoStart && String(res.error || '').includes('404')) {
+      const stopped = await tryRestartLegacyBackend()
+      if (stopped && await ensureBackendRunning(true)) {
+        res = await callBackend('/api/auth/client-token', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ clientId: cid, origin: orig, ttlSeconds }),
+        }, '无法从本地教务后端签发客户端绑定令牌')
+      }
+    }
+
     if (!res.success) return res
     return {
       success: true,
@@ -229,21 +271,29 @@ export function apply(ctx, config) {
             PYTHONUNBUFFERED: '1',
           },
         })
-        child.unref()
-        child.on('error', (err) => {
+        child.once('error', (err) => {
+          if (runtimeMasterToken === spawnedMasterToken) runtimeMasterToken = ''
           console.warn('[SCU-URP] 自动启动 Python 后端服务失败:', err.message)
         })
+        child.once('exit', (code) => {
+          // 若子进程异常退出（如端口冲突），立即清空内存密钥，防止污染后续鉴权
+          if (code !== 0 && runtimeMasterToken === spawnedMasterToken) {
+            runtimeMasterToken = ''
+          }
+        })
+        child.unref()
 
         if (!waitForReady) return false
 
-        for (let i = 0; i < 20; i++) {
-          await new Promise((r) => setTimeout(r, i < 6 ? 250 : 450))
+        for (let i = 0; i < 25; i++) {
+          await new Promise((r) => setTimeout(r, i < 6 ? 250 : 400))
           if (await isServiceAlive()) {
             console.log(`[SCU-URP] 后端服务已就绪 (PID: ${child.pid}, ${serviceUrl})`)
             return true
           }
         }
       } catch (e) {
+        runtimeMasterToken = ''
         console.warn('[SCU-URP] 启动子进程异常:', e.message)
       } finally {
         if (outFd !== null) {
@@ -296,38 +346,37 @@ export function apply(ctx, config) {
     }
   }
 
-  // 0a. 注册 DSH 宿主受信命令信道：供本插件 Web Client 经 Cordis Remote RPC 申请绑定 (clientId, origin) 的短期客户端令牌
-  // 注意：仅注册为内部命令，绝不注册到 ctx.tools，AI 模型与本机其他进程均无法调用
-  ctx.inject(['commands'], (ctx) => {
-    try {
-      const registerCmd = ctx.commands?.register
-      if (typeof registerCmd === 'function') {
-        ctx.effect(() => registerCmd.call(ctx.commands, {
-          name: 'scu-urp.issueClientToken',
-          description: '为受信 DSH 前端面板签发绑定客户端实例与来源的短期会话令牌',
-          hidden: true,
-          async execute(args = {}) {
-            return issueBoundClientToken({
-              clientId: args?.clientId,
-              origin: args?.origin,
-              ttlSeconds: args?.ttlSeconds,
-            })
-          },
-        }))
-      }
-    } catch (e) {
-      console.warn('[SCU-URP] 注册内部受信命令信道失败（将自动使用同源 WebServer 信道）:', e?.message || e)
-    }
-  })
-
-  // 0b. 注册 DSH 同源 WebServer 受控令牌代理端点：仅接受同源浏览器 + 插件声明头，签发绑定 (clientId, origin) 的 cli_* 令牌
+  // 0. 注册 DSH Host WebServer 受控客户端令牌代理端点与结构化 Boot 注入
+  // 机制：
+  //   1) 运行期生成 256-bit 内存握手密钥 hostProxySecret（不落盘）
+  //   2) 经 DSH 原生 `webserver/index-inject` 仅向受信 DSH 渲染页面注入 { endpoint, secret }（同时兼容桌面版 dsh-app:// 与 Web 版）
+  //   3) 以 DSH 官方 `ctx.webServer.register({ kind: 'exact', path, handler })` 注册代理签发端点，
+  //      强制校验 X-SCU-Host-Secret (恒定时间比对) + X-DSH-Plugin + 受信 Origin + 合法 clientId，
+  //      校验通过后按需自动唤醒后端并签发绑定 (clientId, origin) 的短期 cli_* 会话令牌
   ctx.inject(['webServer'], (ctx) => {
+    const hostProxySecret = crypto.randomBytes(32).toString('hex')
+    const hostProxySecretBuf = Buffer.from(hostProxySecret, 'utf-8')
+
+    const verifyHostProxySecret = (provided) => {
+      if (typeof provided !== 'string' || !provided) return false
+      const providedBuf = Buffer.from(provided, 'utf-8')
+      if (providedBuf.length !== hostProxySecretBuf.length) return false
+      try {
+        return crypto.timingSafeEqual(providedBuf, hostProxySecretBuf)
+      } catch (_) {
+        return false
+      }
+    }
+
     const readJsonBody = async (req) => {
       if (req?.body && typeof req.body === 'object') return req.body
       if (typeof req?.json === 'function') return req.json().catch(() => ({}))
       if (req && typeof req[Symbol.asyncIterator] === 'function') {
         let raw = ''
-        for await (const chunk of req) raw += chunk.toString('utf-8')
+        for await (const chunk of req) {
+          raw += chunk.toString('utf-8')
+          if (raw.length > 16384) break
+        }
         try { return raw ? JSON.parse(raw) : {} } catch { return {} }
       }
       return {}
@@ -339,52 +388,83 @@ export function apply(ctx, config) {
         return req.headers.get(name) || req.headers.get(lower) || ''
       }
       if (req?.headers && typeof req.headers === 'object') {
-        return req.headers[lower] || req.headers[name] || ''
+        const val = req.headers[lower] ?? req.headers[name] ?? ''
+        return Array.isArray(val) ? val[0] : val
       }
       return ''
     }
 
+    const buildCorsHeaders = (originHeader) => {
+      const cors = {
+        'Cache-Control': 'no-store',
+        'Vary': 'Origin',
+      }
+      if (originHeader && originHeader.toLowerCase() !== 'null' && TRUSTED_CLIENT_ORIGIN_RE.test(originHeader)) {
+        cors['Access-Control-Allow-Origin'] = originHeader
+        cors['Access-Control-Allow-Methods'] = 'POST, OPTIONS'
+        cors['Access-Control-Allow-Headers'] = 'Content-Type, X-DSH-Plugin, X-Client-Id, X-SCU-Host-Secret'
+        cors['Access-Control-Max-Age'] = '600'
+      }
+      return cors
+    }
+
     const handleClientTokenRequest = async (req, res) => {
+      const originHeader = String(getHeader(req, 'origin') || '').trim()
+      const corsHeaders = buildCorsHeaders(originHeader)
+
+      const sendEmpty = (status) => {
+        if (res && typeof res.writeHead === 'function') {
+          res.writeHead(status, corsHeaders)
+          res.end()
+          return
+        }
+        if (typeof Response !== 'undefined') {
+          return new Response(null, { status, headers: corsHeaders })
+        }
+        return undefined
+      }
+
       const sendJson = (status, body) => {
+        const headers = {
+          'Content-Type': 'application/json; charset=utf-8',
+          ...corsHeaders,
+        }
         if (res && typeof res.writeHead === 'function') {
           const text = JSON.stringify(body)
-          res.writeHead(status, {
-            'Content-Type': 'application/json; charset=utf-8',
-            'Cache-Control': 'no-store',
-          })
+          res.writeHead(status, headers)
           res.end(text)
           return
         }
         if (typeof Response !== 'undefined') {
-          return new Response(JSON.stringify(body), {
-            status,
-            headers: {
-              'Content-Type': 'application/json; charset=utf-8',
-              'Cache-Control': 'no-store',
-            },
-          })
+          return new Response(JSON.stringify(body), { status, headers })
         }
         return body
       }
 
       const method = String(req?.method || 'POST').toUpperCase()
+      if (method === 'OPTIONS') {
+        if (!originHeader || originHeader.toLowerCase() === 'null' || !TRUSTED_CLIENT_ORIGIN_RE.test(originHeader)) {
+          return sendEmpty(403)
+        }
+        return sendEmpty(204)
+      }
       if (method !== 'POST') {
         return sendJson(405, { success: false, error: 'Method Not Allowed' })
       }
 
-      // 防跨站与陌生进程探测：必须携带插件声明头且通过 Fetch Metadata 同源校验
+      // 强制校验受信 Origin 与插件标识头
+      if (!originHeader || originHeader.toLowerCase() === 'null' || !TRUSTED_CLIENT_ORIGIN_RE.test(originHeader)) {
+        return sendJson(403, { success: false, error: 'Forbidden: 仅允许受信客户端浏览器来源申请会话令牌' })
+      }
       const pluginHeader = String(getHeader(req, 'x-dsh-plugin') || '').trim()
       if (pluginHeader !== 'dsh-plugin-scu-urp') {
         return sendJson(403, { success: false, error: 'Forbidden: 缺少受信插件标识头' })
       }
-      const fetchSite = String(getHeader(req, 'sec-fetch-site') || '').trim().toLowerCase()
-      if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') {
-        return sendJson(403, { success: false, error: `Forbidden: 拒绝跨站来源 (sec-fetch-site=${fetchSite})` })
-      }
 
-      const originHeader = String(getHeader(req, 'origin') || '').trim()
-      if (!originHeader || originHeader.toLowerCase() === 'null' || !TRUSTED_CLIENT_ORIGIN_RE.test(originHeader)) {
-        return sendJson(403, { success: false, error: 'Forbidden: 仅允许受信客户端浏览器来源申请会话令牌' })
+      // 强制校验 DSH Host 经 webserver/index-inject 注入的高熵握手密钥，彻底阻断本机其他进程盗领
+      const providedSecret = String(getHeader(req, 'x-scu-host-secret') || '').trim()
+      if (!verifyHostProxySecret(providedSecret)) {
+        return sendJson(403, { success: false, error: 'Forbidden: 缺少或无效的宿主握手凭证' })
       }
 
       const payload = await readJsonBody(req)
@@ -394,30 +474,40 @@ export function apply(ctx, config) {
         origin: originHeader,
         ttlSeconds: payload?.ttlSeconds,
       })
-      return sendJson(issued.success ? 200 : 403, issued)
+      return sendJson(issued.success ? 200 : 503, issued)
     }
 
+    // 0a. 注册 DSH 原生 index 注入：将宿主代理端点与运行期握手密钥注入受信页面
+    if (typeof ctx.on === 'function') {
+      ctx.on('webserver/index-inject', (table) => {
+        try {
+          const hostOrigin = typeof ctx.webServer?.getOrigin === 'function' ? ctx.webServer.getOrigin() : ''
+          if (hostOrigin && Array.isArray(table)) {
+            table.push({
+              kind: 'global',
+              name: '__SCU_URP_HOST_AUTH__',
+              value: {
+                endpoint: `${hostOrigin}/api/scu-urp/client-token`,
+                secret: hostProxySecret,
+              },
+            })
+          }
+        } catch (_) {}
+      })
+    }
+
+    // 0b. 使用 DSH 官方 exact 路由签名注册受控客户端令牌签发端点
     try {
       const registerRoute = ctx.webServer?.register
       if (typeof registerRoute === 'function') {
-        ctx.effect(() => {
-          try {
-            return registerRoute.call(ctx.webServer, '/api/scu-urp/client-token', handleClientTokenRequest)
-          } catch (_) {
-            try {
-              return registerRoute.call(ctx.webServer, {
-                path: '/api/scu-urp/client-token',
-                method: 'POST',
-                handler: handleClientTokenRequest,
-              })
-            } catch (_) {
-              return undefined
-            }
-          }
-        })
+        ctx.effect(() => registerRoute.call(ctx.webServer, {
+          kind: 'exact',
+          path: '/api/scu-urp/client-token',
+          handler: handleClientTokenRequest,
+        }))
       }
     } catch (e) {
-      console.warn('[SCU-URP] 注册同源 WebServer 令牌端点失败:', e?.message || e)
+      console.warn('[SCU-URP] 注册 Host WebServer 令牌端点失败:', e?.message || e)
     }
   })
 
@@ -1057,6 +1147,189 @@ export function apply(ctx, config) {
           return { success: false, error: res.data.message || '获取图书馆读者信息失败', data: res.data }
         }
         return res
+      },
+    })
+
+    registerJsonTool({
+      name: 'scu_get_todos',
+      description: '查询四川大学课表随堂备忘与作业待办清单，支持按课程名或完成状态筛选，数据与插件课表面板实时双向同步。',
+      parameters: {
+        type: 'object',
+        properties: {
+          courseName: { type: 'string', description: '可选：按课程名称关键词筛选待办（如 "操作系统"、"高等数学"）。' },
+          onlyPending: { type: 'boolean', description: '可选：是否仅返回未完成的待办事项，默认为 false。' },
+        },
+        additionalProperties: false,
+      },
+      render(args, value) {
+        if (!value.success) return [{ type: 'text', text: `查询课程待办失败: ${value.error}` }]
+        const todos = value.data?.todos || []
+        const pendingCount = todos.filter(t => !t.completed).length
+        if (todos.length === 0) {
+          return [{ type: 'text', text: args?.courseName ? `课程「${args.courseName}」当前暂无待办事项。` : '当前暂无课程随堂待办事项。' }]
+        }
+        const rows = todos.map((t, i) => `${i + 1}. ${t.completed ? '✅' : '⬜'} **[${t.courseName || '通用待办'}]** ${t.title} ${t.createdAt ? `(${t.createdAt})` : ''} \`id:${t.id}\``).join('\n')
+        return [{
+          type: 'text',
+          text: `**川大课程作业与随堂待办 (${todos.length} 条 · 待完成 ${pendingCount} 条)**:\n${rows}\n\n提示: 待办数据与左侧「川大教务 → 课表」卡片角标及待办总览面板实时同步。`,
+        }]
+      },
+      async execute(args = {}) {
+        const res = await callBackend('/api/todos')
+        if (!res.success) return res
+        let todos = Array.isArray(res.data?.todos) ? res.data.todos : []
+        if (args.courseName) {
+          const kw = String(args.courseName).trim().toLowerCase()
+          todos = todos.filter(t => String(t.courseName || '').toLowerCase().includes(kw))
+        }
+        if (args.onlyPending) {
+          todos = todos.filter(t => !t.completed)
+        }
+        return {
+          success: true,
+          data: {
+            total: todos.length,
+            pendingCount: todos.filter(t => !t.completed).length,
+            todos,
+          },
+        }
+      },
+    })
+
+    registerJsonTool({
+      name: 'scu_add_todo',
+      description: '为四川大学课程添加一条随堂备忘或作业待办事项，自动匹配本学期课表课程名称并持久化，添加后将立即在插件课表面板的对应课程卡片右上角显示待办徽章。',
+      parameters: {
+        type: 'object',
+        properties: {
+          courseName: { type: 'string', description: '必填：关联的课程名称（支持简称或关键词，如 "编译原理"、"数据结构"；若是通用事项可填 "通用待办"）。' },
+          title: { type: 'string', description: '必填：待办内容或作业要求（如 "本周五前提交第三章实验报告"）。' },
+        },
+        required: ['courseName', 'title'],
+        additionalProperties: false,
+      },
+      render(_args, value) {
+        if (!value.success) return [{ type: 'text', text: `添加课程待办失败: ${value.error}` }]
+        const item = value.data?.todo || {}
+        return [{
+          type: 'text',
+          text: `✅ **已添加课程随堂待办并同步至插件课表**:\n• **关联课程**: **${item.courseName}**\n• **待办内容**: ${item.title}\n• **记录日期**: ${item.createdAt || '今天'} · **当前待完成总计**: ${value.data?.pendingCount ?? 1} 条\n\n💡 打开左侧「川大教务 → 课表」，对应课程卡片右上角已亮起待办角标，点击卡片或顶部【待办】按钮即可查看与勾选完成。`,
+        }]
+      },
+      async execute(args = {}) {
+        const rawCourse = String(args.courseName || '').trim()
+        const title = String(args.title || '').trim()
+        if (!rawCourse || !title) {
+          return { success: false, error: '课程名称 (courseName) 与待办内容 (title) 均不能为空' }
+        }
+
+        // 尝试自动对齐课表中的精确课程名称，让课表卡片右上角角标精准高亮
+        let matchedCourseName = rawCourse
+        try {
+          const schedRes = await callBackend('/api/schedule')
+          if (schedRes.success && Array.isArray(schedRes.data?.courses)) {
+            const lower = rawCourse.toLowerCase()
+            const exact = schedRes.data.courses.find(c => String(c.name || '').trim().toLowerCase() === lower)
+            const fuzzy = exact || schedRes.data.courses.find(c => String(c.name || '').toLowerCase().includes(lower))
+            if (fuzzy?.name) {
+              matchedCourseName = String(fuzzy.name).trim()
+            }
+          }
+        } catch (_) {}
+
+        const loadRes = await callBackend('/api/todos')
+        if (!loadRes.success) return loadRes
+        const existing = Array.isArray(loadRes.data?.todos) ? loadRes.data.todos : []
+
+        const now = new Date()
+        const mm = String(now.getMonth() + 1).padStart(2, '0')
+        const dd = String(now.getDate()).padStart(2, '0')
+        const newTodo = {
+          id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+          courseName: matchedCourseName,
+          title,
+          completed: false,
+          createdAt: `${mm}/${dd}`,
+        }
+
+        const nextTodos = [newTodo, ...existing]
+        const saveRes = await callBackend('/api/todos', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ todos: nextTodos }),
+        })
+        if (!saveRes.success) return saveRes
+
+        return {
+          success: true,
+          data: {
+            todo: newTodo,
+            total: nextTodos.length,
+            pendingCount: nextTodos.filter(t => !t.completed).length,
+          },
+        }
+      },
+    })
+
+    registerJsonTool({
+      name: 'scu_update_todo',
+      description: '更新四川大学课程待办事项的状态（标记已完成、恢复未完成或删除），更新后同步反映到插件课表面板。',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['complete', 'reopen', 'delete'], description: '操作类型：complete(标记完成)、reopen(恢复未完成)、delete(删除)。' },
+          id: { type: 'string', description: '可选：待办条目 ID（可通过 scu_get_todos 获取）。' },
+          keyword: { type: 'string', description: '可选：当未知 ID 时，按课程名或待办内容关键词模糊匹配最近一条待办。' },
+        },
+        required: ['action'],
+        additionalProperties: false,
+      },
+      render(_args, value) {
+        if (!value.success) return [{ type: 'text', text: `更新课程待办失败: ${value.error}` }]
+        const item = value.data?.todo || {}
+        const actionLabel = value.data?.action === 'complete' ? '已标记完成' : value.data?.action === 'reopen' ? '已恢复为待完成' : '已删除'
+        return [{
+          type: 'text',
+          text: `✅ **课程待办${actionLabel}**:\n• **[${item.courseName || '通用待办'}]** ${item.title}\n• 当前剩余未完成待办: **${value.data?.pendingCount ?? 0} 条**`,
+        }]
+      },
+      async execute(args = {}) {
+        const action = String(args.action || '').trim()
+        if (!['complete', 'reopen', 'delete'].includes(action)) {
+          return { success: false, error: '无效的 action，仅支持 complete / reopen / delete' }
+        }
+        const loadRes = await callBackend('/api/todos')
+        if (!loadRes.success) return loadRes
+        const existing = Array.isArray(loadRes.data?.todos) ? loadRes.data.todos : []
+        const id = String(args.id || '').trim()
+        const kw = String(args.keyword || '').trim().toLowerCase()
+        const idx = existing.findIndex(t => (id && t.id === id) || (kw && (`${t.courseName || ''} ${t.title || ''}`).toLowerCase().includes(kw)))
+        if (idx === -1) {
+          return { success: false, error: '未找到匹配的课程待办事项，请先调用 scu_get_todos 核对清单。' }
+        }
+        const target = existing[idx]
+        let nextTodos
+        if (action === 'delete') {
+          nextTodos = existing.filter((_, i) => i !== idx)
+        } else {
+          const updated = { ...target, completed: action === 'complete' }
+          nextTodos = existing.map((t, i) => (i === idx ? updated : t))
+        }
+        const saveRes = await callBackend('/api/todos', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ todos: nextTodos }),
+        })
+        if (!saveRes.success) return saveRes
+        return {
+          success: true,
+          data: {
+            action,
+            todo: target,
+            total: nextTodos.length,
+            pendingCount: nextTodos.filter(t => !t.completed).length,
+          },
+        }
       },
     })
   })

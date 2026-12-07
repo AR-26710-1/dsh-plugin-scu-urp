@@ -321,6 +321,6 @@ ddddocr>=1.5.6
 ## 5. 关键踩坑与避坑指南
 
 1. **终端输入密码无回显**：Windows 原生命令行中 `getpass` 属于静默输入，远程连接时易被误解为卡死。若在命令行交互环境中使用，务必使用 `msvcrt` 做星号实时回显。若做成 Web/API 服务，直接由前端表单传输密码。
-2. **二维码协议属性**：竹云 IDaaS 的移动端二维码为私有协议（`one_time_login`），只能用“智慧川大 APP”扫码，不支持微信开放平台扫码。自动化程序应首选**账号密码 + SM2 + ddddocr** 方案。
+2. **二维码协议区分**：竹云 IDaaS 的 `one_time_login` 接口返回的是私有 APP 字典协议二维码（微信扫码无法登录）；川大统一身份认证实际开放给微信扫码的是 `enterpriseAuthId=scdxwechat`（`GET /api/public/bff/v1.2/authenticate/wechat/login_scdxwechat`），通过微信开放平台 OAuth2 `open.weixin.qq.com/connect/qrconnect` + `lp.open.weixin.qq.com/connect/l/qrconnect` 长轮询获取 `wx_code`，再回调 `/api/public/bff/v1.2/authenticate/wechat/callback` 换取 `access_token`。自动化无人值守保活仍推荐**账号密码 + SM2 + ddddocr** 方案，交互式免密登录可使用该微信扫码通道。
 3. **参数不可为空**：`queryRoomInfo` 和 `verificationRoom` 对 `cusNo` 有强制校验要求，若直接访问 `/air/home` 模版页面，`cusNo` 为空会导致服务端返回 `respCode: 99`（参数不全），必须通过单点登录重定向回调链路获取真实绑定的 `cusNo`。
 4. **安全判空规范**：当接口报错（如参数错误或房间不存在）时，服务端的 `data` 字段为 `null`（在 Python 中解析为 `None`）。在代码中应始终采用 `data = resp.get("data") or {}`，避免出现 `'NoneType' object has no attribute 'get'`。

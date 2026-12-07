@@ -121,7 +121,7 @@ function getUnarrangedClassroom(course) {
   return course?.classroom || course?.schedules?.[0]?.classroom || '待安排'
 }
 
-export function ScheduleView({ onRequireLogin }) {
+export function ScheduleView({ isActive = true, onRequireLogin }) {
   const { toast } = useToast()
 
   const cachedSchedule = useMemo(() => SCU_CACHE.get('schedule'), [])
@@ -244,6 +244,27 @@ export function ScheduleView({ onRequireLogin }) {
     SCU_TODO_STORE.load().then(setTodos)
     setCustomStore(SCU_CUSTOM_SCHEDULE_STORE.load())
   }, [fetchSchedule, cachedSchedule])
+
+  // 当切回课表、窗口重获焦点或 Agent 工具更新待办后，静默拉取最新待办实现零刷新联动
+  useEffect(() => {
+    const syncTodos = () => {
+      SCU_TODO_STORE.load().then(setTodos).catch(() => {})
+    }
+    if (isActive) {
+      syncTodos()
+    }
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') syncTodos()
+    }
+    window.addEventListener('focus', syncTodos)
+    window.addEventListener('scu-todos-updated', syncTodos)
+    document.addEventListener('visibilitychange', handleVisibility)
+    return () => {
+      window.removeEventListener('focus', syncTodos)
+      window.removeEventListener('scu-todos-updated', syncTodos)
+      document.removeEventListener('visibilitychange', handleVisibility)
+    }
+  }, [isActive])
 
   const handleSelectWeek = (val) => {
     userSelectedWeekRef.current = true
