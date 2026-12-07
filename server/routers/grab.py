@@ -59,7 +59,7 @@ class GrabScheduledRequest(BaseModel):
 
 
 @router.get("/api/grab/phases")
-def get_grab_phases_api():
+async def get_grab_phases_api():
     """获取四川大学支持的选课阶段元数据及当前选定阶段"""
     phases = list(PHASE_META.values())
     return {
@@ -154,7 +154,7 @@ def get_selected_courses_api():
 
 
 @router.get("/api/grab/tasks")
-def get_grab_tasks_api():
+async def get_grab_tasks_api():
     """获取当前抢课任务队列（含各任务状态、尝试次数、备选组 ID）"""
     tasks_data = []
     with grabber_manager._lock:
@@ -275,13 +275,13 @@ def stop_grab_api():
 
 
 @router.get("/api/grab/status")
-def get_grab_status_api():
+async def get_grab_status_api():
     """获取当前抢课运行状态（时长、尝试次数、成功率、各状态任务统计等）"""
     return grabber_manager.get_status_overview()
 
 
 @router.get("/api/grab/logs")
-def get_grab_logs_api(since_id: int = Query(default=0, description="增量日志序列号游标")):
+async def get_grab_logs_api(since_id: int = Query(default=0, description="增量日志序列号游标")):
     """增量拉取最新的抢课控制台日志"""
     logs = grabber_manager.get_logs(since_id=since_id)
     latest_id = logs[-1]["id"] if logs else since_id
@@ -295,7 +295,7 @@ def get_grab_logs_api(since_id: int = Query(default=0, description="增量日志
 
 
 @router.get("/api/grab/config")
-def get_grab_config_api():
+async def get_grab_config_api():
     """获取抢课配置参数"""
     cfg = grabber_manager.config
     return {
@@ -386,7 +386,7 @@ async def stream_grab_logs_api(request: Request):
 
 
 @router.get("/api/grab/scheduled")
-def get_grab_scheduled_api():
+async def get_grab_scheduled_api():
     """获取当前毫秒级定时开抢任务状态、目标时间与剩余倒计时"""
     return grabber_manager.get_scheduled_status()
 

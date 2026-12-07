@@ -12,6 +12,7 @@
 """
 import collections
 import datetime
+import functools
 import json
 import logging
 import os
@@ -27,6 +28,25 @@ from typing import Any, Dict, List, Optional, Tuple
 import requests
 
 from ocr_service import get_ocr
+from storage_utils import write_json_atomic
+
+_RE_TOKEN_VAL_32 = re.compile(r'value=["\']([a-zA-Z0-9]{32})["\']')
+_RE_NON_ALNUM = re.compile(r"[^a-zA-Z0-9]")
+_FAJHH_PATTERNS = tuple(
+    re.compile(p)
+    for p in (
+        r"fajhh=(\d+)",
+        r"name[\"']fajhh[\"']\s+value[\"'](\d+)[\"']",
+        r"value[\"'](\d+)[\"']\s+name[\"']fajhh[\"']",
+        r"fajhh\s*=\s*[\"'](\d+)[\"']",
+        r"fajhh[\"']?\s*:\s*[\"']?(\d+)[\"']?",
+    )
+)
+
+
+@functools.lru_cache(maxsize=512)
+def _encode_course_name_cached(name_with_seq: str) -> str:
+    return ",".join(str(ord(ch)) for ch in name_with_seq)
 
 logger = logging.getLogger("CourseGrabber")
 
@@ -239,8 +259,9 @@ class CourseGrabberManager:
         self.scheduled_epoch: Optional[float] = None
         self.is_scheduled_waiting: bool = False
 
-        # OCR 引擎实例缓存
+        # OCR 引擎实例缓存与选课入口预热记录（避免每轮搜索都冗余 GET 完整选课 HTML）
         self._ocr = None
+        self._select_page_warm_at: Dict[int, float] = {}
 
         self._load_config()
         self._load_tasks()
@@ -283,11 +304,22 @@ class CourseGrabberManager:
                     pass
 
     def get_logs(self, since_id: int = 0) -> List[Dict[str, Any]]:
-        """获取序列号大于 since_id 的增量日志"""
+        """获取序列号大于 since_id 的增量日志（利用严格单调 ID 实现 O(k) 尾部截取）"""
         with self._lock:
+            if not self._logs or since_id >= self._log_counter:
+                return []
             if since_id <= 0:
                 return list(self._logs)
-            return [l for l in self._logs if l["id"] > since_id]
+            oldest_id = self._logs[0]["id"]
+            if since_id < oldest_id:
+                return list(self._logs)
+            # id 连续递增，直接从偏移位置切片返回
+            tail_count = self._log_counter - since_id
+            logs_len = len(self._logs)
+            if tail_count >= logs_len:
+                return list(self._logs)
+            # deque 尾部索引精准读取，避免扫描整条 300 长度队列
+            return [self._logs[i] for i in range(logs_len - tail_count, logs_len)]
 
     @staticmethod
     def parse_scheduled_epoch(time_str: str) -> Optional[float]:
@@ -402,9 +434,7 @@ class CourseGrabberManager:
         if new_cfg:
             self.config = new_cfg
         try:
-            os.makedirs(self.data_dir, exist_ok=True)
-            with open(self.config_file, "w", encoding="utf-8") as f:
-                json.dump(asdict(self.config), f, ensure_ascii=False, indent=2)
+            write_json_atomic(self.config_file, asdict(self.config))
         except Exception as e:
             logger.error(f"保存抢课配置失败: {e}")
 
@@ -453,7 +483,6 @@ class CourseGrabberManager:
     def save_tasks(self):
         with self._lock:
             try:
-                os.makedirs(self.data_dir, exist_ok=True)
                 serialized = []
                 for t in self.tasks:
                     serialized.append({
@@ -465,8 +494,7 @@ class CourseGrabberManager:
                         "created_at": t.created_at,
                         "updated_at": t.updated_at,
                     })
-                with open(self.tasks_file, "w", encoding="utf-8") as f:
-                    json.dump(serialized, f, ensure_ascii=False, indent=2)
+                write_json_atomic(self.tasks_file, serialized)
             except Exception as e:
                 logger.error(f"持久化抢课队列异常: {e}")
 
@@ -475,21 +503,22 @@ class CourseGrabberManager:
     @staticmethod
     def encode_course_name(name_with_seq: str) -> str:
         """
-        四川大学教务处 checkInputCodeAndSubmit 核心算法:
+        四川大学教务处 checkInputCodeAndSubmit 核心算法（LRU 缓存加速）:
         将 '课程名_课序号' 每个字符转化为 Unicode 十进制字符码并用英文逗号拼接
         """
-        return ",".join(str(ord(ch)) for ch in name_with_seq)
+        return _encode_course_name_cached(name_with_seq)
 
     def extract_token_from_page(self, session: requests.Session) -> str:
         """从选课主页抓取 32 位动态 security tokenValue"""
         try:
             resp = session.get(COURSE_SELECT_URL, headers=HTTP_HEADERS, timeout=12)
+            self._select_page_warm_at[id(session)] = time.monotonic()
             html = resp.text
             idx = html.find('id="tokenValue"')
             if idx == -1:
                 idx = html.find('name="tokenValue"')
             if idx != -1:
-                val_m = re.search(r'value=["\']([a-zA-Z0-9]{32})["\']', html[max(0, idx - 20) : idx + 80])
+                val_m = _RE_TOKEN_VAL_32.search(html[max(0, idx - 20) : idx + 80])
                 if val_m:
                     return val_m.group(1)
                 # 兼容旧式切片
@@ -502,16 +531,10 @@ class CourseGrabberManager:
         """从选课主页或个人信息中探测并自动更新方案计划号 (fajhh)"""
         try:
             resp = session.get(COURSE_SELECT_URL, headers=HTTP_HEADERS, timeout=12)
+            self._select_page_warm_at[id(session)] = time.monotonic()
             html = resp.text
-            patterns = [
-                r"fajhh=(\d+)",
-                r"name[\"']fajhh[\"']\s+value[\"'](\d+)[\"']",
-                r"value[\"'](\d+)[\"']\s+name[\"']fajhh[\"']",
-                r"fajhh\s*=\s*[\"'](\d+)[\"']",
-                r"fajhh[\"']?\s*:\s*[\"']?(\d+)[\"']?",
-            ]
-            for pat in patterns:
-                m = re.search(pat, html)
+            for pat in _FAJHH_PATTERNS:
+                m = pat.search(html)
                 if m:
                     fajhh = m.group(1)
                     if auto_save and fajhh:
@@ -553,11 +576,15 @@ class CourseGrabberManager:
         if meta["needMajorId"] and fajhh:
             payload["fajhh"] = fajhh
 
-        # 确保已先进入选课主页就绪
-        try:
-            session.get(COURSE_SELECT_URL, headers=HTTP_HEADERS, timeout=10)
-        except Exception:
-            pass
+        # 确保已先进入选课主页就绪（60 秒内已访问过则跳过冗余整页 GET，抢课轮询 RTT 减半）
+        sid = id(session)
+        now_mono = time.monotonic()
+        if (now_mono - self._select_page_warm_at.get(sid, 0.0)) > 60.0:
+            try:
+                session.get(COURSE_SELECT_URL, headers=HTTP_HEADERS, timeout=10)
+                self._select_page_warm_at[sid] = now_mono
+            except Exception:
+                pass
 
         try:
             resp = session.post(meta["url"], data=payload, headers=HTTP_HEADERS, timeout=15)

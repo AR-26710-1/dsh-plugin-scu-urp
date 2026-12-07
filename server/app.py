@@ -19,6 +19,7 @@ try:
     import uvicorn
     from fastapi import FastAPI
     from fastapi.middleware.cors import CORSMiddleware
+    from fastapi.middleware.gzip import GZipMiddleware
 except ImportError as exc:
     print(f"[SCU-URP] 缺少后端运行依赖: {exc}。请先运行: pip install -r server/requirements.txt", file=sys.stderr)
     sys.exit(1)
@@ -94,7 +95,22 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# 先注册鉴权中间件，再注册精确收紧后的 CORSMiddleware（确保 CORS 头覆盖 401/403 响应）
+class _NonStreamingGZipMiddleware:
+    """对普通大响应 (>1KB) 开启 GZip 压缩，自动绕过 SSE 日志流保证零缓冲实时推送"""
+
+    def __init__(self, app, minimum_size: int = 1024, compresslevel: int = 4):
+        self.app = app
+        self._gzip = GZipMiddleware(app, minimum_size=minimum_size, compresslevel=compresslevel)
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope.get("path", "").endswith("/stream"):
+            await self.app(scope, receive, send)
+            return
+        await self._gzip(scope, receive, send)
+
+
+# 中间件洋葱顺序（外 -> 内）：CORS -> SecurityAuth(纯ASGI) -> GZip(跳过SSE) -> 路由
+app.add_middleware(_NonStreamingGZipMiddleware, minimum_size=1024, compresslevel=4)
 app.add_middleware(SecurityAuthMiddleware)
 app.add_middleware(
     CORSMiddleware,

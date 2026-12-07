@@ -2,6 +2,7 @@ export const SERVICE_URL = 'http://127.0.0.1:48080'
 
 let cachedToken = ''
 let tokenPromise = null
+const inflightGetMap = new Map()
 
 export async function getAuthToken(forceRefresh = false) {
   if (cachedToken && !forceRefresh) return cachedToken
@@ -34,33 +35,54 @@ export async function getAuthToken(forceRefresh = false) {
 
 export async function apiFetch(path, options = {}) {
   const url = path.startsWith('http') ? path : `${SERVICE_URL}${path}`
+  const method = (options.method || 'GET').toUpperCase()
   const isTokenEndpoint = url.includes('/api/auth/token') || url.includes('/api/health')
 
-  const headers = new Headers(options.headers || {})
-  if (!isTokenEndpoint) {
-    const token = await getAuthToken()
-    if (token) {
-      headers.set('X-Auth-Token', token)
-      headers.set('Authorization', `Bearer ${token}`)
-    }
+  // 对无自定义 AbortSignal 的幂等 GET 请求做并发去重，防止多视图/组件同时打重复 HTTP 请求
+  const canDedupe = method === 'GET' && !options.signal && !options._noDedupe && !isTokenEndpoint
+  if (canDedupe && inflightGetMap.has(url)) {
+    const sharedResp = await inflightGetMap.get(url)
+    return sharedResp.clone()
   }
 
-  let resp = await window.fetch(url, { ...options, headers })
-
-  // 如果本地服务重启导致密钥轮换，自动重新拉取一次 token 并重试
-  if (resp.status === 401 && !isTokenEndpoint && !options._retried) {
-    const bodyClone = await resp.clone().json().catch(() => null)
-    if (bodyClone?.detail?.includes('Token') || bodyClone?.detail?.includes('Unauthorized')) {
-      const freshToken = await getAuthToken(true)
-      if (freshToken) {
-        headers.set('X-Auth-Token', freshToken)
-        headers.set('Authorization', `Bearer ${freshToken}`)
-        resp = await window.fetch(url, { ...options, headers, _retried: true })
+  const doRequest = async () => {
+    const headers = new Headers(options.headers || {})
+    if (!isTokenEndpoint) {
+      const token = await getAuthToken()
+      if (token) {
+        headers.set('X-Auth-Token', token)
+        headers.set('Authorization', `Bearer ${token}`)
       }
     }
+
+    let resp = await window.fetch(url, { ...options, headers })
+
+    // 如果本地服务重启导致密钥轮换，自动重新拉取一次 token 并重试
+    if (resp.status === 401 && !isTokenEndpoint && !options._retried) {
+      const bodyClone = await resp.clone().json().catch(() => null)
+      if (bodyClone?.detail?.includes('Token') || bodyClone?.detail?.includes('Unauthorized')) {
+        const freshToken = await getAuthToken(true)
+        if (freshToken) {
+          headers.set('X-Auth-Token', freshToken)
+          headers.set('Authorization', `Bearer ${freshToken}`)
+          resp = await window.fetch(url, { ...options, headers, _retried: true })
+        }
+      }
+    }
+
+    return resp
   }
 
-  return resp
+  if (!canDedupe) {
+    return doRequest()
+  }
+
+  const promise = doRequest().finally(() => {
+    inflightGetMap.delete(url)
+  })
+  inflightGetMap.set(url, promise)
+  const resp = await promise
+  return resp.clone()
 }
 
 /**
@@ -158,27 +180,45 @@ export async function downloadWithAuth(path, fallbackFilename, fetchOptions = {}
 }
 
 /**
- * 本地 SWR 缓存管理
+ * 本地 SWR 缓存管理（L1 内存 Map + L2 localStorage 双级缓存，消除重复 JSON.parse）
  */
+const _MEM_CACHE = new Map()
+
 export const SCU_CACHE = {
   get(key) {
+    if (_MEM_CACHE.has(key)) {
+      return _MEM_CACHE.get(key)
+    }
     try {
       const raw = localStorage.getItem(`scu_cache_${key}`)
-      return raw ? JSON.parse(raw) : null
+      const parsed = raw ? JSON.parse(raw) : null
+      _MEM_CACHE.set(key, parsed)
+      return parsed
     } catch {
       return null
     }
   },
   set(key, data) {
+    const entry = {
+      data,
+      timestamp: Date.now(),
+      updatedAt: new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }),
+    }
+    _MEM_CACHE.set(key, entry)
     try {
-      localStorage.setItem(
-        `scu_cache_${key}`,
-        JSON.stringify({
-          data,
-          timestamp: Date.now(),
-          updatedAt: new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }),
-        })
-      )
+      localStorage.setItem(`scu_cache_${key}`, JSON.stringify(entry))
+    } catch {}
+    return entry
+  },
+  clearAll() {
+    _MEM_CACHE.clear()
+    try {
+      const keysToRemove = []
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i)
+        if (k && k.startsWith('scu_cache_')) keysToRemove.push(k)
+      }
+      keysToRemove.forEach((k) => localStorage.removeItem(k))
     } catch {}
   },
   isFresh(cached, ttlMs) {
@@ -220,24 +260,32 @@ export const SCU_TODO_STORE = {
 }
 
 /**
- * 自定义课表/排课覆盖存储
+ * 自定义课表/排课覆盖存储（带 L1 内存缓存，零重复 JSON.parse）
  */
+let _customScheduleMem = null
+
 export const SCU_CUSTOM_SCHEDULE_STORE = {
   KEY: 'scu_custom_schedule_v2',
   load() {
+    if (_customScheduleMem) return _customScheduleMem
     try {
       const raw = localStorage.getItem(this.KEY)
-      if (!raw) return { overrides: {}, customCourses: [] }
+      if (!raw) {
+        _customScheduleMem = { overrides: {}, customCourses: [] }
+        return _customScheduleMem
+      }
       const parsed = JSON.parse(raw)
-      return {
+      _customScheduleMem = {
         overrides: parsed.overrides || {},
         customCourses: Array.isArray(parsed.customCourses) ? parsed.customCourses : [],
       }
+      return _customScheduleMem
     } catch {
       return { overrides: {}, customCourses: [] }
     }
   },
   save(data) {
+    _customScheduleMem = data
     try {
       localStorage.setItem(this.KEY, JSON.stringify(data))
     } catch {}

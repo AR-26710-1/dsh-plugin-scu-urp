@@ -134,7 +134,7 @@ def get_wfw_card_lost_found_api(student_id: str = Query(default="", description=
 
 
 @router.get("/api/wfw/bus/schedule")
-def get_wfw_shuttle_bus_api(route: Optional[str] = Query(default=None, description="可选：按路线 ID 或名称过滤")):
+async def get_wfw_shuttle_bus_api(route: Optional[str] = Query(default=None, description="可选：按路线 ID 或名称过滤")):
     """获取望江、江安、华西校区间校园交通车时刻表与下一班车倒计时"""
     try:
         return state.wfw_client.get_shuttle_bus_schedule(route=route)

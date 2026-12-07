@@ -21,9 +21,21 @@ import urllib.parse
 from typing import Dict, Any, Optional, Tuple, List
 
 import requests
+from requests.adapters import HTTPAdapter
 from gmssl import sm2
 
 from ocr_service import get_ocr
+
+_RE_NON_ALNUM = re.compile(r"[^a-zA-Z0-9]")
+_RE_GO_URL = re.compile(r'var goUrl = "(.*?)";')
+_RE_SP_CODE = re.compile(r'sp_code=([^&"\']+)')
+_RE_APP_KEY = re.compile(r'application_key=([a-zA-Z0-9_-]+)')
+_RE_USER_NAME = re.compile(r'class="userName"[^>]*>([^<]+)<')
+_RE_STUDENT_ID = re.compile(r'(\d{13})')
+_RE_CUS_NO_JS = re.compile(r"var cusNo\s*=\s*'([^']*)'")
+_RE_CUS_NO_HTML = re.compile(r'id="cusNo"[^>]*value="([^"]*)"')
+_RE_CUS_NAME_JS = re.compile(r"var cusName\s*=\s*'([^']*)'")
+_RE_CUS_NAME_HTML = re.compile(r'id="cusName"[^>]*value="([^"]*)"')
 
 
 class SCUUnifiedAuthHub:
@@ -54,6 +66,9 @@ class SCUUnifiedAuthHub:
     def _create_session(self) -> requests.Session:
         s = requests.Session()
         s.trust_env = False  # 防止被全局代理劫持
+        adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32)
+        s.mount("https://", adapter)
+        s.mount("http://", adapter)
         s.headers.update({
             "User-Agent": self.UA,
             "Referer": f"{self.BASE_IDSCU}/frontend/login",
@@ -113,7 +128,7 @@ class SCUUnifiedAuthHub:
             if self.ocr:
                 try:
                     raw_text = self.ocr.classification(base64.b64decode(cap_b64))
-                    cap_text = re.sub(r"[^a-zA-Z0-9]", "", raw_text)
+                    cap_text = _RE_NON_ALNUM.sub("", raw_text)
                 except Exception as e:
                     print(f"[AuthHub] 验证码自动识别异常: {e}")
             
@@ -257,11 +272,11 @@ class SCUUnifiedAuthHub:
         )
         r_entry = s.get(urp_sso_entry, allow_redirects=True, timeout=12)
         sp_code = ""
-        m_go = re.search(r'var goUrl = "(.*?)";', r_entry.text)
+        m_go = _RE_GO_URL.search(r_entry.text)
         if m_go:
             go_url = m_go.group(1)
             if "sp_code=" in go_url:
-                m_sp = re.search(r'sp_code=([^&"\']+)', go_url)
+                m_sp = _RE_SP_CODE.search(go_url)
                 if m_sp:
                     sp_code = m_sp.group(1)
 
@@ -282,10 +297,10 @@ class SCUUnifiedAuthHub:
         html = r_home.text
 
         # 校验是否已进入教务系统
-        name_match = re.search(r'class="userName"[^>]*>([^<]+)<', html)
+        name_match = _RE_USER_NAME.search(html)
         student_name = name_match.group(1).strip() if name_match else ""
 
-        user_match = re.search(r'(\d{13})', html)
+        user_match = _RE_STUDENT_ID.search(html)
         username = user_match.group(1) if user_match else ""
 
         if not student_name and not username and "四川大学教务系统" not in html:
@@ -313,15 +328,15 @@ class SCUUnifiedAuthHub:
         sp_code = ""
         app_key = self.ELE_APP_KEY
 
-        m_go = re.search(r'var goUrl = "(.*?)";', r_entry.text)
+        m_go = _RE_GO_URL.search(r_entry.text)
         if m_go:
             go_url = m_go.group(1)
             if "sp_code=" in go_url:
-                m_sp = re.search(r'sp_code=([^&"\']+)', go_url)
+                m_sp = _RE_SP_CODE.search(go_url)
                 if m_sp:
                     sp_code = m_sp.group(1)
 
-        m_app = re.search(r'application_key=([a-zA-Z0-9_-]+)', r_entry.text)
+        m_app = _RE_APP_KEY.search(r_entry.text)
         if m_app:
             app_key = m_app.group(1)
 
@@ -339,8 +354,8 @@ class SCUUnifiedAuthHub:
         
         # 3. 提取绑定的用户信息
         html = r_sp.text
-        m_no = re.search(r"var cusNo\s*=\s*'([^']*)'", html) or re.search(r'id="cusNo"[^>]*value="([^"]*)"', html)
-        m_name = re.search(r"var cusName\s*=\s*'([^']*)'", html) or re.search(r'id="cusName"[^>]*value="([^"]*)"', html)
+        m_no = _RE_CUS_NO_JS.search(html) or _RE_CUS_NO_HTML.search(html)
+        m_name = _RE_CUS_NAME_JS.search(html) or _RE_CUS_NAME_HTML.search(html)
 
         cus_no = m_no.group(1) if m_no else ""
         cus_name = m_name.group(1) if m_name else ""
@@ -348,8 +363,8 @@ class SCUUnifiedAuthHub:
         # 若未直接提取到，二次刷新 airWarrant 触发重载
         if not cus_no:
             r_w = s.get(f"{self.BASE_PAYAPP}/eleFees/oauth/airWarrant", allow_redirects=True, timeout=15)
-            m_no = re.search(r"var cusNo\s*=\s*'([^']*)'", r_w.text) or re.search(r'id="cusNo"[^>]*value="([^"]*)"', r_w.text)
-            m_name = re.search(r"var cusName\s*=\s*'([^']*)'", r_w.text) or re.search(r'id="cusName"[^>]*value="([^"]*)"', r_w.text)
+            m_no = _RE_CUS_NO_JS.search(r_w.text) or _RE_CUS_NO_HTML.search(r_w.text)
+            m_name = _RE_CUS_NAME_JS.search(r_w.text) or _RE_CUS_NAME_HTML.search(r_w.text)
             if m_no:
                 cus_no = m_no.group(1)
             if m_name:

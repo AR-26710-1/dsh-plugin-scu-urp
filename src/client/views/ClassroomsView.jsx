@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react'
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { apiFetch } from '../api.js'
 import { getOfficialScuTimetable, formatLocalDate } from '../utils.js'
 import { RefreshIcon, SnowflakeIcon, SearchIcon, LibraryIcon, ClockIcon } from '../icons.jsx'
@@ -80,29 +80,56 @@ export function ClassroomsView({ onRequireLogin }) {
   const [searchKw, setSearchKw] = useState('')
   const [data, setData] = useState({ classrooms: [], buildings: [], targetSessions: [], timetable: [] })
   const [activeRoom, setActiveRoom] = useState(null)
+  const roomCacheRef = useRef(new Map())
+  const abortRef = useRef(null)
 
-  const fetchClassrooms = useCallback(async () => {
+  const fetchClassrooms = useCallback(async (forceRefresh = false) => {
+    const q = new URLSearchParams({ campus, building, date: selectedDate })
+    if (selectedSession > 0) q.set('session', String(selectedSession))
+    else if (selectedTimeSlot !== 'all') q.set('timeSlot', selectedTimeSlot)
+    const cacheKey = q.toString()
+
+    if (!forceRefresh) {
+      const hit = roomCacheRef.current.get(cacheKey)
+      if (hit && Date.now() - hit.ts < 60000) {
+        setData(hit.data)
+        setLoading(false)
+        setError('')
+        return
+      }
+    }
+
+    if (abortRef.current) {
+      abortRef.current.abort()
+    }
+    const controller = new AbortController()
+    abortRef.current = controller
+
     setLoading(true)
     setError('')
     try {
-      const q = new URLSearchParams({ campus, building, date: selectedDate })
-      if (selectedSession > 0) q.set('session', String(selectedSession))
-      else if (selectedTimeSlot !== 'all') q.set('timeSlot', selectedTimeSlot)
-
-      const resp = await apiFetch(`/api/classrooms/free?${q.toString()}`)
+      const resp = await apiFetch(`/api/classrooms/free?${cacheKey}`, { signal: controller.signal })
       if (resp.status === 401) return onRequireLogin()
       const d = await resp.json()
       if (!resp.ok) throw new Error(d.detail || '获取自习室数据失败')
+      if (roomCacheRef.current.size > 40) roomCacheRef.current.clear()
+      roomCacheRef.current.set(cacheKey, { ts: Date.now(), data: d })
       setData(d)
     } catch (e) {
+      if (e?.name === 'AbortError') return
       setError(e.message || '查询空闲教室失败')
     } finally {
-      setLoading(false)
+      if (abortRef.current === controller) {
+        setLoading(false)
+      }
     }
   }, [campus, building, selectedDate, selectedSession, selectedTimeSlot, onRequireLogin])
 
   useEffect(() => {
-    fetchClassrooms()
+    fetchClassrooms(false)
+    return () => {
+      if (abortRef.current) abortRef.current.abort()
+    }
   }, [fetchClassrooms])
 
   const handleCampusChange = (c) => {
@@ -213,7 +240,7 @@ export function ClassroomsView({ onRequireLogin }) {
                 {data.targetLabel}
               </span>
             )}
-            <button type="button" className="scu-btn scu-btn--sm" onClick={fetchClassrooms} disabled={loading}>
+            <button type="button" className="scu-btn scu-btn--sm" onClick={() => fetchClassrooms(true)} disabled={loading}>
               <RefreshIcon size={13} className={loading ? 'scu-spin' : ''} /> 刷新
             </button>
           </div>

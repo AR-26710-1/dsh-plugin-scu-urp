@@ -1,6 +1,7 @@
 """
 教务处核心业务领域路由：课表、日历导出 (GET + POST 自定义排课合并)、成绩与 CSV 导出、考试、空闲教室、待办、培养方案
 """
+import asyncio
 import csv
 import datetime
 import io
@@ -24,21 +25,23 @@ class ScheduleExportIcsRequest(BaseModel):
 
 
 def _get_cached_or_fetch_schedule(refresh: bool = False) -> Dict[str, Any]:
-    """优先复用 3 分钟内存缓存获取课表数据"""
-    if not refresh:
-        cached = state.api_cache.get("schedule", ttl_seconds=180)
-        if cached is not None:
-            return cached
-    return state.api_cache.set("schedule", state.client.get_schedule())
+    """优先复用 3 分钟内存缓存获取课表数据（内置 Per-Key Single-Flight 防并发击穿）"""
+    return state.api_cache.get_or_fetch(
+        "schedule",
+        ttl_seconds=180,
+        fetcher=state.client.get_schedule,
+        force_refresh=refresh,
+    )
 
 
 def _get_cached_or_fetch_grades(refresh: bool = False) -> Dict[str, Any]:
-    """优先复用 5 分钟内存缓存获取成绩数据"""
-    if not refresh:
-        cached = state.api_cache.get("grades", ttl_seconds=300)
-        if cached is not None:
-            return cached
-    return state.api_cache.set("grades", state.client.get_grades())
+    """优先复用 5 分钟内存缓存获取成绩数据（内置 Per-Key Single-Flight 防并发击穿）"""
+    return state.api_cache.get_or_fetch(
+        "grades",
+        ttl_seconds=300,
+        fetcher=state.client.get_grades,
+        force_refresh=refresh,
+    )
 
 
 def _build_ics_response(
@@ -51,9 +54,12 @@ def _build_ics_response(
 ):
     actual_start_date = (start_date or "").strip() or schedule_data.get("firstMondayDate") or "2026-08-31"
     try:
-        datetime.datetime.strptime(actual_start_date, "%Y-%m-%d")
+        datetime.date.fromisoformat(actual_start_date)
     except ValueError:
-        raise HTTPException(status_code=400, detail=f"无效的开学周一日期格式: {actual_start_date}，需为 YYYY-MM-DD")
+        try:
+            datetime.datetime.strptime(actual_start_date, "%Y-%m-%d")
+        except ValueError:
+            raise HTTPException(status_code=400, detail=f"无效的开学周一日期格式: {actual_start_date}，需为 YYYY-MM-DD")
 
     final_schedule = (
         merge_schedule_with_customizations(schedule_data, overrides=overrides, custom_courses=custom_courses)
@@ -86,35 +92,49 @@ def _build_ics_response(
 
 
 @router.get("/api/schedule")
-def get_schedule(refresh: bool = Query(default=False, description="是否跳过本地缓存强制刷新")):
-    """获取当前学期课表（带 3 分钟内存缓存，避免并发工具/视图重复爬网）"""
-    state.ensure_authenticated()
+async def get_schedule(refresh: bool = Query(default=False, description="是否跳过本地缓存强制刷新")):
+    """获取当前学期课表（命中 3 分钟内存缓存时零序列化、零线程池切换直出）"""
+    if state.client.is_logged_in and not refresh:
+        raw_bytes = state.api_cache.get_json_bytes("schedule", ttl_seconds=180)
+        if raw_bytes is not None:
+            return Response(content=raw_bytes, media_type="application/json")
+    await asyncio.to_thread(state.ensure_authenticated)
     try:
-        return _get_cached_or_fetch_schedule(refresh=refresh)
+        return await asyncio.to_thread(_get_cached_or_fetch_schedule, refresh)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"获取课表失败: {str(e)}")
 
 
 @router.get("/api/grades")
-def get_grades(refresh: bool = Query(default=False, description="是否跳过本地缓存强制刷新")):
-    """获取全量成绩与 GPA 统计（带 5 分钟内存缓存）"""
-    state.ensure_authenticated()
+async def get_grades(refresh: bool = Query(default=False, description="是否跳过本地缓存强制刷新")):
+    """获取全量成绩与 GPA 统计（命中 5 分钟内存缓存时零序列化、零线程池切换直出）"""
+    if state.client.is_logged_in and not refresh:
+        raw_bytes = state.api_cache.get_json_bytes("grades", ttl_seconds=300)
+        if raw_bytes is not None:
+            return Response(content=raw_bytes, media_type="application/json")
+    await asyncio.to_thread(state.ensure_authenticated)
     try:
-        return _get_cached_or_fetch_grades(refresh=refresh)
+        return await asyncio.to_thread(_get_cached_or_fetch_grades, refresh)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"获取成绩失败: {str(e)}")
 
 
 @router.get("/api/exams")
-def get_exams(refresh: bool = Query(default=False, description="是否跳过本地缓存强制刷新")):
-    """获取考试日程（带 5 分钟内存缓存）"""
-    state.ensure_authenticated()
-    if not refresh:
-        cached = state.api_cache.get("exams", ttl_seconds=300)
-        if cached is not None:
-            return cached
+async def get_exams(refresh: bool = Query(default=False, description="是否跳过本地缓存强制刷新")):
+    """获取考试日程（命中 5 分钟内存缓存时零序列化、零线程池切换直出）"""
+    if state.client.is_logged_in and not refresh:
+        raw_bytes = state.api_cache.get_json_bytes("exams", ttl_seconds=300)
+        if raw_bytes is not None:
+            return Response(content=raw_bytes, media_type="application/json")
+    await asyncio.to_thread(state.ensure_authenticated)
     try:
-        return state.api_cache.set("exams", state.client.get_exams())
+        return await asyncio.to_thread(
+            state.api_cache.get_or_fetch,
+            "exams",
+            300,
+            state.client.get_exams,
+            refresh,
+        )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"获取考试日程失败: {str(e)}")
 
@@ -216,7 +236,7 @@ def export_grades_csv(
 
 
 @router.get("/api/classrooms/buildings")
-def get_classroom_buildings():
+async def get_classroom_buildings():
     """获取支持查询自习室的校区与各校区常用教学楼字典"""
     return {
         "campuses": state.client.SCU_CAMPUS_DICT,
@@ -251,8 +271,8 @@ def get_free_classrooms_api(
 
 
 @router.get("/api/todos")
-def get_todos_api():
-    """获取所有课程随堂备忘录与作业待办"""
+async def get_todos_api():
+    """获取所有课程随堂备忘录与作业待办（命中 stat 缓存时零磁盘 I/O 与零线程池调度）"""
     return {"todos": state.load_todos()}
 
 
@@ -264,15 +284,28 @@ def save_todos_api(payload: dict = Body(...)):
     return {"success": ok, "todos": todos}
 
 
+def _fetch_program_scheme_with_cache(refresh: bool = False) -> Dict[str, Any]:
+    """优先复用已缓存的 grades 与 schedule 数据构建培养方案，避免重复远程爬网"""
+    cached_grades = None if refresh else state.api_cache.get("grades", ttl_seconds=300)
+    cached_schedule = None if refresh else state.api_cache.get("schedule", ttl_seconds=180)
+    return state.client.get_study_plan(grades_data=cached_grades, schedule_data=cached_schedule)
+
+
 @router.get("/api/program/scheme")
-def get_program_scheme_api(refresh: bool = Query(default=False, description="是否跳过本地缓存强制刷新")):
-    """获取培养方案全景大纲与未来加权均分/GPA预测模拟数据（带 10 分钟内存缓存）"""
-    state.ensure_authenticated()
-    if not refresh:
-        cached = state.api_cache.get("program_scheme", ttl_seconds=600)
-        if cached is not None:
-            return cached
+async def get_program_scheme_api(refresh: bool = Query(default=False, description="是否跳过本地缓存强制刷新")):
+    """获取培养方案全景大纲与未来加权均分/GPA预测模拟数据（带 10 分钟内存缓存与 Single-Flight）"""
+    if state.client.is_logged_in and not refresh:
+        raw_bytes = state.api_cache.get_json_bytes("program_scheme", ttl_seconds=600)
+        if raw_bytes is not None:
+            return Response(content=raw_bytes, media_type="application/json")
+    await asyncio.to_thread(state.ensure_authenticated)
     try:
-        return state.api_cache.set("program_scheme", state.client.get_study_plan())
+        return await asyncio.to_thread(
+            state.api_cache.get_or_fetch,
+            "program_scheme",
+            600,
+            lambda: _fetch_program_scheme_with_cache(refresh=refresh),
+            refresh,
+        )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"获取培养方案数据失败: {str(e)}")

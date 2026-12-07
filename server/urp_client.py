@@ -8,6 +8,8 @@
 - 考试安排查询
 - Session 自动保活与透明重连
 """
+import concurrent.futures
+import functools
 import io
 import re
 import sys
@@ -17,8 +19,102 @@ import datetime
 import threading
 from typing import Dict, Any, List, Optional, Tuple
 import requests
+from requests.adapters import HTTPAdapter
 
 from ocr_service import get_ocr
+
+# 模块级预编译高频正则与常量查找表，消除热路径反复编译与临时 dict 构造
+_RE_TOKEN_1 = re.compile(r'(?:id|name)=[\'"]tokenValue[\'"][^>]*value=[\'"]([^\'"]+)[\'"]', re.IGNORECASE)
+_RE_TOKEN_2 = re.compile(r'value=[\'"]([^\'"]+)[\'"][^>]*(?:id|name)=[\'"]tokenValue[\'"]', re.IGNORECASE)
+_RE_ENCODE_1 = re.compile(r'(?:id|name)=[\'"]loginEncodeType[\'"][^>]*value=[\'"]([^\'"]+)[\'"]', re.IGNORECASE)
+_RE_ENCODE_2 = re.compile(r'value=[\'"]([^\'"]+)[\'"][^>]*(?:id|name)=[\'"]loginEncodeType[\'"]', re.IGNORECASE)
+_RE_HIDDEN_INPUT = re.compile(r'<input[^>]+type=[\'"]hidden[\'"][^>]*>', re.IGNORECASE)
+_RE_INPUT_NAME = re.compile(r'name=[\'"]([^\'"]+)[\'"]')
+_RE_INPUT_VAL = re.compile(r'value=[\'"]([^\'"]*)[\'"]')
+_RE_NON_ALNUM = re.compile(r'[^a-zA-Z0-9]')
+_RE_USER_NAME = re.compile(r'class="userName"[^>]*>([^<]+)<')
+_RE_STUDENT_ID = re.compile(r'(\d{13})')
+_RE_ERROR_CODE = re.compile(r'[?&]errorCode=([^&#]+)')
+_RE_ALERT_TEXT = re.compile(r'class="[^"]*alert[^"]*"[^>]*>(?:[\s\S]*?<strong>[^<]*</strong>)?\s*([^<]+)')
+_RE_WEEK_DESC_RANGE = re.compile(r'(?:第)?(\d+)(?:[-~至到](\d+))?周(?:\(([单双])\))?')
+_RE_WEEK_DESC_LIST = re.compile(r'((?:\d+[、,，\s]+)+\d+)周')
+_RE_DIGITS = re.compile(r'\d+')
+_RE_SCHED_DAY = re.compile(r'(?:周|星期)([一二三四五六日天1-7])')
+_RE_SCHED_SEC = re.compile(r'第?(\d+)(?:[-~至到](\d+))?节')
+_RE_SCHED_ROOM = re.compile(r'((?:[一二三四五六七八]教|综合楼|综|基教楼|文科楼|二基楼|临医楼|逸夫楼)[A-Za-z0-9-座区]*|\d{3,4}|[A-Za-z0-9-]+教室)')
+_RE_CAL_SPAN = re.compile(r'<span[^>]*class=["\']span_bbzx["\'][^>]*>(.*?)</span>', re.S)
+_RE_CAL_ALT = re.compile(r'(\d{4}\s*[-–—~至]\s*\d{4}[^<>\r\n]+第\s*\d+\s*周[^<>\r\n]*)')
+_RE_WHITESPACE = re.compile(r'\s+')
+_RE_CAL_YEAR = re.compile(r'(\d{4}\s*[-–—~至]\s*\d{4})')
+_RE_CAL_TERM = re.compile(r'([春秋夏])(?:季|学期)?')
+_RE_CAL_WEEK = re.compile(r'第\s*(\d+)\s*周')
+_RE_CAL_DAY = re.compile(r'(?:星期|周)([一二三四五六日天])')
+_RE_SEMESTER_ID = re.compile(r'soliderboxval[^>]*value="([^"]+)"')
+_RE_SCORE_TOKEN = re.compile(r'/scoreQuery/([^/]+)/allTermScores/data')
+_RE_COLLEGE = re.compile(r'学院[：:]\s*([^\s<]+)')
+_RE_MAJOR = re.compile(r'专业[：:]\s*([^\s<]+)')
+_RE_HTML_TAG = re.compile(r'<[^>]+>')
+_RE_COURSE_PROP_TAIL = re.compile(r'\s*(必修|选修|限选|任选).*$')
+
+_DAY_CHAR_MAP = {
+    "一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "日": 7, "天": 7,
+    "1": 1, "2": 2, "3": 3, "4": 4, "5": 5, "6": 6, "7": 7,
+}
+_GPA_LEVEL_MAP = {
+    "A": 4.0, "A-": 3.7, "B+": 3.3, "B": 3.0, "B-": 2.7,
+    "C+": 2.3, "C": 2.0, "C-": 1.7, "D+": 1.3, "D": 1.0, "F": 0.0,
+    "优秀": 4.0, "良好": 3.3, "中等": 2.3, "及格": 1.0, "不及格": 0.0,
+}
+
+# 预计算望江/华西与江安校区每节结束分钟数，消除热路径字符串切分
+_TIMETABLE_END_MINS_WJ_HX = (
+    (1, 525), (2, 580), (3, 645), (4, 700),
+    (5, 885), (6, 940), (7, 995), (8, 1060), (9, 1115),
+    (10, 1215), (11, 1270), (12, 1325),
+)
+_TIMETABLE_END_MINS_JA = (
+    (1, 540), (2, 595), (3, 660), (4, 715),
+    (5, 875), (6, 930), (7, 985), (8, 1050), (9, 1105),
+    (10, 1205), (11, 1260), (12, 1315),
+)
+
+
+@functools.lru_cache(maxsize=512)
+def _parse_class_weeks_cached(class_week_bitmap: str) -> Tuple[int, ...]:
+    return tuple(idx + 1 for idx, bit in enumerate(class_week_bitmap[:24]) if bit == "1")
+
+
+@functools.lru_cache(maxsize=512)
+def _parse_weeks_desc_cached(desc: str) -> Tuple[int, ...]:
+    if not desc:
+        return ()
+    weeks = set()
+    for m in _RE_WEEK_DESC_RANGE.finditer(desc):
+        try:
+            start = int(m.group(1))
+            end = int(m.group(2)) if m.group(2) else start
+            odd_even = m.group(3)
+            if 1 <= start <= 30 and 1 <= end <= 30:
+                for w in range(start, end + 1):
+                    if odd_even == '单' and (w & 1) == 0:
+                        continue
+                    if odd_even == '双' and (w & 1) == 1:
+                        continue
+                    weeks.add(w)
+        except Exception:
+            continue
+
+    m_list = _RE_WEEK_DESC_LIST.search(desc)
+    if m_list:
+        for num_s in _RE_DIGITS.findall(m_list.group(1)):
+            try:
+                w = int(num_s)
+                if 1 <= w <= 30:
+                    weeks.add(w)
+            except Exception:
+                pass
+
+    return tuple(sorted(weeks))
 
 
 class SCUUrpClient:
@@ -31,6 +127,9 @@ class SCUUrpClient:
         self.session = requests.Session()
         # 避坑要点：禁用环境代理，防止校园网内网路由被系统科学上网工具劫持
         self.session.trust_env = False
+        _adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32)
+        self.session.mount("http://", _adapter)
+        self.session.mount("https://", _adapter)
         self.headers = {
             "User-Agent": (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -43,6 +142,13 @@ class SCUUrpClient:
         self.is_logged_in = False
         self.student_name = ""
         self._sso_sessions: Dict[str, Dict[str, Any]] = {}
+        # 性能缓存：整楼自习室原始占用矩阵 (120s TTL)、专业学院信息与培养方案树 (30min TTL)
+        self._cache_lock = threading.RLock()
+        self._classroom_raw_cache: Dict[Tuple[str, str, str], Tuple[float, Dict[str, Any]]] = {}
+        self._classroom_inflight: Dict[Tuple[str, str, str], threading.Event] = {}
+        self._program_cache: Dict[Tuple[str, str], Tuple[float, Tuple[float, str, List[Dict[str, Any]]]]] = {}
+        self._cached_college: str = ""
+        self._cached_major: str = ""
 
     @property
     def ocr(self):
@@ -112,13 +218,18 @@ class SCUUrpClient:
                 self.student_name = student_name
 
     def clear_state(self):
-        """线程安全清空教务系统会话与用户状态"""
+        """线程安全清空教务系统会话、用户状态与业务缓存"""
         with self._session_lock:
             self.username = ""
             self.password = ""
             self.student_name = ""
             self.is_logged_in = False
             self.session.cookies.clear()
+        with self._cache_lock:
+            self._classroom_raw_cache.clear()
+            self._program_cache.clear()
+            self._cached_college = ""
+            self._cached_major = ""
 
     def _get_cookie_safe(self, name: str) -> str:
         """安全读取 Cookie，避免 requests 抛出 CookieConflictError"""
@@ -281,13 +392,17 @@ class SCUUrpClient:
         return False, "教务系统登录未能成功，请检查网络或账号密码"
 
     def request(self, method: str, path: str, **kwargs) -> requests.Response:
-        """带自动重连与会话保活的统一请求封装（线程安全会话锁保护）"""
+        """
+        带自动重连与会话保活的统一请求封装：
+        常规已登录请求直接利用 urllib3 线程安全连接池并发执行（不持有重锁阻塞其他并行查询），
+        仅在检测到会话失效需要重登时进入 _session_lock Single-Flight 保护。
+        """
         url = path if path.startswith("http") else f"{self.BASE_URL}{path}"
-        with self._session_lock:
-            resp = self.session.request(method, url, headers=self.headers, timeout=15, **kwargs)
+        resp = self.session.request(method, url, headers=self.headers, timeout=15, **kwargs)
 
-            # 检查是否重定向到登录页或返回未登录状态
-            if "/login" in resp.url or resp.status_code in (302, 401) or "登录" in resp.text[:400]:
+        # 检查是否重定向到登录页或返回未登录状态
+        if "/login" in resp.url or resp.status_code in (302, 401) or "登录" in resp.text[:400]:
+            with self._session_lock:
                 self.is_logged_in = False
                 ok, msg = self.login()
                 if ok:
@@ -295,8 +410,8 @@ class SCUUrpClient:
                 else:
                     raise RuntimeError(f"教务系统会话失效且自动重登失败: {msg}")
 
-            resp.raise_for_status()
-            return resp
+        resp.raise_for_status()
+        return resp
 
     def load_session_cookies(self, cookies: Dict[str, str]) -> bool:
         """载入持久化的 Session Cookies 并验证恢复会话"""
@@ -479,53 +594,21 @@ class SCUUrpClient:
     @staticmethod
     def parse_class_weeks(class_week_bitmap: str) -> List[int]:
         """
-        解析 24 位周次位图字符串
+        解析 24 位周次位图字符串（LRU 缓存加速）
         例如 '0111111000...' -> [2, 3, 4, 5, 6, 7]
         """
-        active_weeks = []
-        for idx, bit in enumerate(class_week_bitmap[:24]):
-            if bit == "1":
-                active_weeks.append(idx + 1)
-        return active_weeks
+        if not class_week_bitmap:
+            return []
+        return list(_parse_class_weeks_cached(class_week_bitmap))
 
     @staticmethod
     def parse_weeks_from_description(desc: str) -> List[int]:
         """
-        从周次文字描述中智能解析整型周次列表（针对《形势与政策》等集中授课或单双周课程）
-        严格限定周次上限为 1~30 周，防止将教室号（如 301/302）误判为周次。
-        例如: '第1-8周(单)', '第4-8周', '第5周,第8周,第12周', '1-16周'
+        从周次文字描述中智能解析整型周次列表（预编译正则 + LRU 缓存）
         """
         if not desc:
             return []
-        weeks = set()
-        # 模式 1: 显式带 '周' 的区间或单周，如 '第6-10周', '4-8周(双)', '第5周'
-        for m in re.finditer(r'(?:第)?(\d+)(?:[-~至到](\d+))?周(?:\(([单双])\))?', desc):
-            try:
-                start = int(m.group(1))
-                end = int(m.group(2)) if m.group(2) else start
-                odd_even = m.group(3)
-                if 1 <= start <= 30 and 1 <= end <= 30:
-                    for w in range(start, end + 1):
-                        if odd_even == '单' and w % 2 == 0:
-                            continue
-                        if odd_even == '双' and w % 2 != 0:
-                            continue
-                        weeks.add(w)
-            except Exception:
-                continue
-
-        # 模式 2: 逗号/顿号隔开的周次列表，如 '1,3,5周' 或 '1、3、5周'
-        m_list = re.search(r'((?:\d+[、,，\s]+)+\d+)周', desc)
-        if m_list:
-            for num_s in re.findall(r'\d+', m_list.group(1)):
-                try:
-                    w = int(num_s)
-                    if 1 <= w <= 30:
-                        weeks.add(w)
-                except Exception:
-                    pass
-
-        return sorted(list(weeks))
+        return list(_parse_weeks_desc_cached(desc))
 
     @staticmethod
     def _parse_schedule_from_text(text: str) -> Tuple[int, int, int, str]:
@@ -535,18 +618,14 @@ class SCUUrpClient:
         """
         if not text:
             return 0, 0, 0, ""
-        day_map = {
-            "一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "日": 7, "天": 7,
-            "1": 1, "2": 2, "3": 3, "4": 4, "5": 5, "6": 6, "7": 7,
-        }
         day = 0
-        m_day = re.search(r'(?:周|星期)([一二三四五六日天1-7])', text)
+        m_day = _RE_SCHED_DAY.search(text)
         if m_day:
-            day = day_map.get(m_day.group(1), 0)
+            day = _DAY_CHAR_MAP.get(m_day.group(1), 0)
 
         start_sec = 0
         cont_sec = 2
-        m_sec = re.search(r'第?(\d+)(?:[-~至到](\d+))?节', text)
+        m_sec = _RE_SCHED_SEC.search(text)
         if m_sec:
             try:
                 start_sec = int(m_sec.group(1))
@@ -558,10 +637,7 @@ class SCUUrpClient:
                 pass
 
         room = ""
-        m_room = re.search(
-            r'((?:[一二三四五六七八]教|综合楼|综|基教楼|文科楼|二基楼|临医楼|逸夫楼)[A-Za-z0-9-座区]*|\d{3,4}|[A-Za-z0-9-]+教室)',
-            text,
-        )
+        m_room = _RE_SCHED_ROOM.search(text)
         if m_room:
             room = m_room.group(1)
 
@@ -571,36 +647,33 @@ class SCUUrpClient:
     def parse_school_calendar_text(page_html: str) -> Dict[str, Any]:
         """
         从教务处页面中提取并解析官方当前学年、学期、教学周次与星期信息
-        匹配目标: <span class="span_bbzx">2026-2027 秋  第12周   星期三</span>
-        并基于提取时刻的日期反推第一教学周周一的公历日期，支持系统后续自演进计算教学周
         """
         if not page_html:
             return {}
 
-        m_span = re.search(r'<span[^>]*class=["\']span_bbzx["\'][^>]*>(.*?)</span>', page_html, re.S)
+        m_span = _RE_CAL_SPAN.search(page_html)
         raw_text = m_span.group(1).strip() if m_span else ""
         if not raw_text:
-            m_alt = re.search(r'(\d{4}\s*[-–—~至]\s*\d{4}[^<>\r\n]+第\s*\d+\s*周[^<>\r\n]*)', page_html)
+            m_alt = _RE_CAL_ALT.search(page_html)
             raw_text = m_alt.group(1).strip() if m_alt else ""
 
         if not raw_text:
             return {}
 
-        clean_text = re.sub(r'\s+', ' ', raw_text)
+        clean_text = _RE_WHITESPACE.sub(' ', raw_text)
 
-        year_m = re.search(r'(\d{4}\s*[-–—~至]\s*\d{4})', clean_text)
+        year_m = _RE_CAL_YEAR.search(clean_text)
         academic_year = year_m.group(1).replace(' ', '') if year_m else ''
 
-        term_m = re.search(r'([春秋夏])(?:季|学期)?', clean_text)
+        term_m = _RE_CAL_TERM.search(clean_text)
         term = term_m.group(1) if term_m else ''
 
-        week_m = re.search(r'第\s*(\d+)\s*周', clean_text)
+        week_m = _RE_CAL_WEEK.search(clean_text)
         week_num = int(week_m.group(1)) if week_m else 0
 
-        day_m = re.search(r'(?:星期|周)([一二三四五六日天])', clean_text)
+        day_m = _RE_CAL_DAY.search(clean_text)
         day_char = day_m.group(1) if day_m else ''
-        day_map = {'一': 1, '二': 2, '三': 3, '四': 4, '五': 5, '六': 6, '日': 7, '天': 7}
-        day_num = day_map.get(day_char, 0)
+        day_num = _DAY_CHAR_MAP.get(day_char, 0)
         day_name = f"星期{day_char}" if day_char else ''
 
         today = datetime.date.today()
@@ -626,12 +699,20 @@ class SCUUrpClient:
     def get_schedule(self) -> Dict[str, Any]:
         """
         获取并整理个人课表数据
-        深度支持《形势与政策》、创新创业、实验实践等阶段性集中授课课程的完整识别与时间地点补全
+        同时缓存页面中的学院与专业信息，避免 get_study_plan() 重复请求 weekLySchedule 页面。
         """
         # 1. 提取当前学年编号与教务处当前教学周/学期信息
         page = self.request("GET", "/student/personalSenate/giveLessonInfo/thisSemesterSchedule/weekLySchedule").text
         calendar_info = self.parse_school_calendar_text(page)
-        sem_match = re.search(r'soliderboxval[^>]*value="([^"]+)"', page)
+        col_m = _RE_COLLEGE.search(page)
+        maj_m = _RE_MAJOR.search(page)
+        if col_m or maj_m:
+            with self._cache_lock:
+                if col_m:
+                    self._cached_college = col_m.group(1).strip()
+                if maj_m:
+                    self._cached_major = maj_m.group(1).strip()
+        sem_match = _RE_SEMESTER_ID.search(page)
         if not sem_match:
             raise RuntimeError("未能从教务系统页面中提取当前学期编号")
         semester_id = sem_match.group(1)
@@ -822,17 +903,13 @@ class SCUUrpClient:
     @staticmethod
     def calculate_gpa(score_str: str, grade_level: str = "") -> float:
         """
-        四川大学标准绩点换算逻辑 (五级等级制与百分制对照)
+        四川大学标准绩点换算逻辑 (五级等级制与百分制对照，使用常量表免反复建 dict)
         """
-        # 五级制对照优先
-        grade_upper = (grade_level or "").strip().upper()
-        gpa_map = {
-            "A": 4.0, "A-": 3.7, "B+": 3.3, "B": 3.0, "B-": 2.7,
-            "C+": 2.3, "C": 2.0, "C-": 1.7, "D+": 1.3, "D": 1.0, "F": 0.0,
-            "优秀": 4.0, "良好": 3.3, "中等": 2.3, "及格": 1.0, "不及格": 0.0
-        }
-        if grade_upper in gpa_map:
-            return gpa_map[grade_upper]
+        if grade_level:
+            grade_upper = grade_level.strip().upper()
+            mapped = _GPA_LEVEL_MAP.get(grade_upper)
+            if mapped is not None:
+                return mapped
 
         try:
             num = float(score_str)
@@ -846,13 +923,13 @@ class SCUUrpClient:
             if num >= 64: return 1.5
             if num >= 60: return 1.0
             return 0.0
-        except ValueError:
+        except (ValueError, TypeError):
             return 0.0
 
     def get_grades(self) -> Dict[str, Any]:
         """获取全量成绩并计算加权绩点与均分"""
         page = self.request("GET", "/student/integratedQuery/scoreQuery/allTermScores/index").text
-        token_match = re.search(r"/scoreQuery/([^/]+)/allTermScores/data", page)
+        token_match = _RE_SCORE_TOKEN.search(page)
         if not token_match:
             raise RuntimeError("未能从成绩页面获取动态安全 Token")
         token = token_match.group(1)
@@ -1123,29 +1200,129 @@ class SCUUrpClient:
     @classmethod
     def get_current_session_by_time(cls, campus_code: str = "03", dt: Optional[datetime.datetime] = None) -> int:
         """
-        根据当前时刻及所在校区推算对应上课小节 (1~12)
-        若在课间或之前则归入下一个小节，晚上课程结束后返回 0 (已下课)
+        根据当前时刻及所在校区推算对应上课小节 (1~12)，使用预计算分钟表零字符串拆分
         """
         if dt is None:
             dt = datetime.datetime.now()
         cur_min = dt.hour * 60 + dt.minute
 
-        tt = cls.get_campus_timetable(campus_code)
-        # 将各节次转为分钟数
-        first_start = int(tt[0]["start"].split(":")[0]) * 60 + int(tt[0]["start"].split(":")[1])
+        first_start = 495 if campus_code == "03" else 480
         if cur_min < first_start:
             return 1
 
-        for t in tt:
-            s_end = int(t["end"].split(":")[0]) * 60 + int(t["end"].split(":")[1])
-            # 下一节开始前有 10-20 分钟课间，在课间视作即将开始下一节
+        end_mins = _TIMETABLE_END_MINS_JA if campus_code == "03" else _TIMETABLE_END_MINS_WJ_HX
+        for sess_no, s_end in end_mins:
             if cur_min <= s_end + 5:
-                return t["session"]
-
-        last_end = int(tt[-1]["end"].split(":")[0]) * 60 + int(tt[-1]["end"].split(":")[1])
-        if cur_min > last_end:
-            return 0
+                return sess_no
         return 0
+
+    def _fetch_building_occupancy_cached(
+        self,
+        campus_code: str,
+        building_code: str,
+        target_date: str,
+        ttl_seconds: float = 120.0,
+    ) -> Dict[str, Any]:
+        """
+        拉取并缓存指定 (校区, 教学楼, 日期) 的整栋楼 1~12 节原始占用矩阵（带 Single-Flight 防并发击穿）。
+        不同时段/节次/容量/仅看空闲筛选全部复用同一份楼栋占用数据，切筛选 0 网络 RTT。
+        """
+        cache_key = (campus_code, building_code, target_date)
+        while True:
+            wait_ev: Optional[threading.Event] = None
+            with self._cache_lock:
+                entry = self._classroom_raw_cache.get(cache_key)
+                if entry is not None and (time.monotonic() - entry[0]) <= ttl_seconds:
+                    return entry[1]
+                existing_ev = self._classroom_inflight.get(cache_key)
+                if existing_ev is not None:
+                    wait_ev = existing_ev
+                else:
+                    my_ev = threading.Event()
+                    self._classroom_inflight[cache_key] = my_ev
+                    break
+            if wait_ev is not None:
+                wait_ev.wait(timeout=15.0)
+
+        try:
+            payload = {
+                "xqh": campus_code,
+                "jxlh": building_code,
+                "searchDate": target_date,
+                "jslx": "",
+                "jasm": "",
+                "zwFrom": "",
+                "zwTo": "",
+            }
+            resp = self.request("POST", "/student/teachingResources/classroomUseStatus/jasInfo", data=payload)
+            data = resp.json()
+
+            classrooms_raw = data.get("classrooms") or []
+            times_raw = data.get("classroomTime") or []
+            occupancy_map: Dict[str, Dict[str, Any]] = {}
+            for c in classrooms_raw:
+                cid = c.get("id", {})
+                c_num = cid.get("classroomNumber") or c.get("classroomName") or ""
+                if not c_num:
+                    continue
+                remark = c.get("remark") or ""
+                has_ac = ("空调" in remark) or ("研讨" in remark)
+                occupancy_map[c_num] = {
+                    "name": c.get("classroomName", c_num),
+                    "roomNumber": c_num,
+                    "capacity": int(c.get("placeNum") or 0),
+                    "remark": remark,
+                    "hasAirConditioner": has_ac,
+                    "sessions": [True] * 12,
+                }
+
+            for t in times_raw:
+                t_id = t.get("id", {})
+                c_num = t_id.get("classroomNumber") or ""
+                room_info = occupancy_map.get(c_num)
+                if room_info is not None:
+                    try:
+                        start_jc = int(t_id.get("sessionstart") or 1)
+                        continuing = int(t.get("continuingsession") or 1)
+                        sess_arr = room_info["sessions"]
+                        for s in range(max(1, start_jc), min(start_jc + continuing, 13)):
+                            sess_arr[s - 1] = False
+                    except (ValueError, TypeError):
+                        continue
+
+            # 预计算每间教室的固定派生字段（occupiedSessions / isAllDayFree）
+            prepared_rooms = []
+            free_all_day_count = 0
+            for info in occupancy_map.values():
+                sess = info["sessions"]
+                occupied = [idx + 1 for idx, is_free in enumerate(sess) if not is_free]
+                is_all_free = not occupied
+                if is_all_free:
+                    free_all_day_count += 1
+                prepared_rooms.append({
+                    **info,
+                    "occupiedSessions": occupied,
+                    "isFreeAllDay": is_all_free,
+                })
+
+            snapshot = {
+                "teachingWeek": data.get("jxzc") or 1,
+                "dayOfWeek": data.get("week") or 1,
+                "resDate": data.get("date") or target_date,
+                "rooms": prepared_rooms,
+                "totalClassrooms": len(prepared_rooms),
+                "freeAllDayCount": free_all_day_count,
+            }
+            with self._cache_lock:
+                if len(self._classroom_raw_cache) > 64:
+                    self._classroom_raw_cache.clear()
+                self._classroom_raw_cache[cache_key] = (time.monotonic(), snapshot)
+            return snapshot
+        finally:
+            with self._cache_lock:
+                ev = self._classroom_inflight.pop(cache_key, None)
+            if ev is not None:
+                ev.set()
 
     def get_free_classrooms(
         self,
@@ -1163,53 +1340,44 @@ class SCUUrpClient:
         """
         # 校区标准化
         campus_code = "03"
+        campus_name = "江安校区"
         for c in self.SCU_CAMPUS_DICT:
             if campus in (c["code"], c["name"], c["short"]):
                 campus_code = c["code"]
+                campus_name = c["name"]
                 break
 
         # 教学楼标准化
         building_code = "301" if campus_code == "03" else ("104" if campus_code == "01" else "201")
+        building_name = building_code
         b_list = self.SCU_BUILDINGS_DICT.get(campus_code, [])
         for b in b_list:
-            if building in ([b["code"], b["name"]] + b.get("aliases", [])):
+            if building == b["code"] or building == b["name"] or building in b.get("aliases", ()):
                 building_code = b["code"]
+                building_name = b["name"]
                 break
+        else:
+            for b in b_list:
+                if b["code"] == building_code:
+                    building_name = b["name"]
+                    break
 
         # 日期默认为今天
         today_str = datetime.date.today().strftime("%Y-%m-%d")
         target_date = query_date.strip() if query_date else today_str
         is_today = (target_date == today_str)
 
-        # 发送教务系统底层占用接口查询
-        payload = {
-            "xqh": campus_code,
-            "jxlh": building_code,
-            "searchDate": target_date,
-            "jslx": "",
-            "jasm": "",
-            "zwFrom": str(min_capacity) if min_capacity > 0 else "",
-            "zwTo": "",
-        }
-
-        resp = self.request("POST", "/student/teachingResources/classroomUseStatus/jasInfo", data=payload)
-        data = resp.json()
-
-        classrooms_raw = data.get("classrooms") or []
-        times_raw = data.get("classroomTime") or []
-        teaching_week = data.get("jxzc") or 1
-        day_of_week = data.get("week") or 1
-        res_date = data.get("date") or target_date
+        snapshot = self._fetch_building_occupancy_cached(campus_code, building_code, target_date)
+        teaching_week = snapshot["teachingWeek"]
+        day_of_week = snapshot["dayOfWeek"]
+        res_date = snapshot["resDate"]
+        prepared_rooms = snapshot["rooms"]
 
         # 获取当前校区的官方教学时刻表
         timetable = self.get_campus_timetable(campus_code)
-
         cur_realtime_session = self.get_current_session_by_time(campus_code) if is_today else 0
 
         # 解析用户目标筛选节次集合 (target_sessions)
-        target_sessions: List[int] = []
-        target_label = f"全天 (第1~12节 · {timetable[0]['start']}-{timetable[11]['end']})"
-
         if session is not None and 1 <= session <= 12:
             target_sessions = [session]
             t_info = timetable[session - 1]
@@ -1228,84 +1396,58 @@ class SCUUrpClient:
             t_info = timetable[cur_realtime_session - 1]
             target_label = f"当前时段: 第 {cur_realtime_session} 节 ({t_info['start']} - {t_info['end']})"
         else:
-            target_sessions = list(range(1, 13))
+            target_sessions = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
             target_label = f"全天时段 (第1~12节 · {timetable[0]['start']}-{timetable[11]['end']})"
 
-        # 构建教室基础占用字典
-        occupancy_map: Dict[str, Dict[str, Any]] = {}
-        for c in classrooms_raw:
-            cid = c.get("id", {})
-            c_num = cid.get("classroomNumber") or c.get("classroomName") or ""
-            if not c_num:
-                continue
-            remark = c.get("remark") or ""
-            has_ac = ("空调" in remark) or ("研讨" in remark)
-            occupancy_map[c_num] = {
-                "name": c.get("classroomName", c_num),
-                "roomNumber": c_num,
-                "capacity": int(c.get("placeNum") or 0),
-                "remark": remark,
-                "hasAirConditioner": has_ac,
-                "sessions": [True] * 12,  # True 表示空闲 (1~12节)
-            }
-
-        # 标注占用节次
-        for t in times_raw:
-            t_id = t.get("id", {})
-            c_num = t_id.get("classroomNumber") or ""
-            if c_num in occupancy_map:
-                try:
-                    start_jc = int(t_id.get("sessionstart") or 1)
-                    continuing = int(t.get("continuingsession") or 1)
-                    for s in range(start_jc, min(start_jc + continuing, 13)):
-                        occupancy_map[c_num]["sessions"][s - 1] = False
-                except (ValueError, TypeError):
-                    continue
-
-        # 详细分析每间教室在目标时段及全天的状态
+        # 纯内存亚毫秒级筛选与排序
         classroom_items = []
-        base_start_session = target_sessions[0] if target_sessions else 1
+        base_start_idx = (target_sessions[0] - 1) if target_sessions else 0
+        target_indices = tuple(s - 1 for s in target_sessions if 1 <= s <= 12)
+        realtime_idx = cur_realtime_session - 1 if 1 <= cur_realtime_session <= 12 else -1
+        free_now_count = 0
+        target_free_count = 0
 
-        for c_num, info in occupancy_map.items():
+        for info in prepared_rooms:
             sess = info["sessions"]
-            is_all_free = all(sess)
+            is_realtime_free = sess[realtime_idx] if realtime_idx >= 0 else True
+            if is_realtime_free:
+                free_now_count += 1
 
-            # 检查在目标筛选集合内是否全部空闲
-            is_target_free = all(sess[s - 1] for s in target_sessions if 1 <= s <= 12)
-
-            # 当前实时小节是否空闲 (如果是今天)
-            is_realtime_free = sess[cur_realtime_session - 1] if 1 <= cur_realtime_session <= 12 else True
-
-            # 计算从目标起始节次起连续空闲小节数
-            consecutive_free = 0
-            for is_f in sess[base_start_session - 1:]:
-                if is_f:
-                    consecutive_free += 1
-                else:
+            is_target_free = True
+            for ti in target_indices:
+                if not sess[ti]:
+                    is_target_free = False
                     break
-
-            item = {
-                "name": info["name"],
-                "roomNumber": info["roomNumber"],
-                "capacity": info["capacity"],
-                "remark": info["remark"],
-                "hasAirConditioner": info["hasAirConditioner"],
-                "sessions": sess,
-                "occupiedSessions": [idx + 1 for idx, is_free in enumerate(sess) if not is_free],
-                "isTargetFree": is_target_free,
-                "isCurrentFree": is_realtime_free if is_today else is_target_free,
-                "isFreeAllDay": is_all_free,
-                "consecutiveFreeSessions": consecutive_free,
-            }
 
             if only_current_free and not is_target_free:
                 continue
             if min_capacity > 0 and info["capacity"] < min_capacity:
                 continue
 
-            classroom_items.append(item)
+            if is_target_free:
+                target_free_count += 1
 
-        # 排序：目标时段空闲优先，连续空闲节数降序，容量降序，教室名升序
+            consecutive_free = 0
+            for idx in range(base_start_idx, 12):
+                if sess[idx]:
+                    consecutive_free += 1
+                else:
+                    break
+
+            classroom_items.append({
+                "name": info["name"],
+                "roomNumber": info["roomNumber"],
+                "capacity": info["capacity"],
+                "remark": info["remark"],
+                "hasAirConditioner": info["hasAirConditioner"],
+                "sessions": sess,
+                "occupiedSessions": info["occupiedSessions"],
+                "isTargetFree": is_target_free,
+                "isCurrentFree": is_realtime_free if is_today else is_target_free,
+                "isFreeAllDay": info["isFreeAllDay"],
+                "consecutiveFreeSessions": consecutive_free,
+            })
+
         classroom_items.sort(
             key=lambda x: (
                 1 if x["isTargetFree"] else 0,
@@ -1315,20 +1457,6 @@ class SCUUrpClient:
             ),
             reverse=True
         )
-
-        campus_name = "江安校区"
-        for c in self.SCU_CAMPUS_DICT:
-            if c["code"] == campus_code:
-                campus_name = c["name"]
-                break
-
-        building_name = building_code
-        for b in b_list:
-            if b["code"] == building_code:
-                building_name = b["name"]
-                break
-
-        target_free_count = sum(1 for it in classroom_items if it["isTargetFree"])
 
         return {
             "campus": campus_name,
@@ -1345,9 +1473,9 @@ class SCUUrpClient:
             "targetSessions": target_sessions,
             "targetLabel": target_label,
             "targetFreeCount": target_free_count,
-            "totalClassrooms": len(occupancy_map),
-            "freeNowCount": sum(1 for it in occupancy_map.values() if (it["sessions"][cur_realtime_session - 1] if 1 <= cur_realtime_session <= 12 else True)),
-            "freeAllDayCount": sum(1 for it in occupancy_map.values() if all(it["sessions"])),
+            "totalClassrooms": snapshot["totalClassrooms"],
+            "freeNowCount": free_now_count,
+            "freeAllDayCount": snapshot["freeAllDayCount"],
             "campuses": self.SCU_CAMPUS_DICT,
             "buildings": b_list,
             "timetable": timetable,
@@ -1377,19 +1505,46 @@ class SCUUrpClient:
             return 1.0
         return 0.0
 
-    def get_study_plan(self) -> Dict[str, Any]:
+    def get_study_plan(
+        self,
+        grades_data: Optional[Dict[str, Any]] = None,
+        schedule_data: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         """
-        获取学生个人培养方案完成度全景与均分测算模型数据
-        支持查看已完成课程、在读课程与方案待修课程，提供基准总均分与保研必修均分
+        获取学生个人培养方案完成度全景与均分测算模型数据（并行拉取成绩与课表 + 复用学院/专业缓存 + 方案树 30 分钟缓存）
+        支持由上层路由器传入已命中的 grades_data / schedule_data 缓存，避免重复远程爬网。
         """
-        # 1. 获取已完成课程（历史成绩单）
-        grades_res = self.get_grades()
+        # 1. 并行获取成绩与课表（当调用方未传入缓存数据时）
+        if grades_data is None and schedule_data is None:
+            def _safe_sched():
+                try:
+                    return self.get_schedule()
+                except Exception:
+                    return None
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="urp_plan") as pool:
+                f_grades = pool.submit(self.get_grades)
+                f_sched = pool.submit(_safe_sched)
+                grades_res = f_grades.result()
+                sched_res = f_sched.result()
+        else:
+            grades_res = grades_data if grades_data is not None else self.get_grades()
+            if schedule_data is not None:
+                sched_res = schedule_data
+            else:
+                try:
+                    sched_res = self.get_schedule()
+                except Exception:
+                    sched_res = None
+
         all_grades = grades_res.get("grades", [])
 
         total_weighted_score = 0.0
         total_credit = 0.0
         req_weighted_score = 0.0
         req_credit = 0.0
+        total_weighted_gpa = 0.0
+        req_weighted_gpa = 0.0
 
         completed_courses = []
         completed_names = set()
@@ -1400,19 +1555,20 @@ class SCUUrpClient:
             credit = float(g.get("credit", 0.0))
             is_req = bool(g.get("isRequired"))
 
-            # 解析分数值
             try:
                 score_val = float(g.get("rawScore") or g.get("score") or 0)
             except Exception:
                 score_val = 75.0
 
+            gpa_val = float(g["gpa"]) if g.get("gpa") is not None else self.score_to_gpa(score_val)
+
             total_weighted_score += score_val * credit
             total_credit += credit
+            total_weighted_gpa += gpa_val * credit
             if is_req:
                 req_weighted_score += score_val * credit
                 req_credit += credit
-
-            gpa_val = float(g["gpa"]) if g.get("gpa") is not None else self.score_to_gpa(score_val)
+                req_weighted_gpa += gpa_val * credit
 
             completed_courses.append({
                 "id": f"comp-{len(completed_courses)}",
@@ -1429,25 +1585,25 @@ class SCUUrpClient:
 
         base_overall_avg = round(total_weighted_score / total_credit, 2) if total_credit > 0 else 0.0
         base_req_avg = round(req_weighted_score / req_credit, 2) if req_credit > 0 else 0.0
-        base_overall_gpa = round(sum(c["gpa"] * c["credit"] for c in completed_courses) / total_credit, 2) if total_credit > 0 else 0.0
-        base_req_gpa = round(sum(c["gpa"] * c["credit"] for c in completed_courses if c["isRequired"]) / req_credit, 2) if req_credit > 0 else 0.0
+        base_overall_gpa = round(total_weighted_gpa / total_credit, 2) if total_credit > 0 else 0.0
+        base_req_gpa = round(req_weighted_gpa / req_credit, 2) if req_credit > 0 else 0.0
 
-        # 2. 获取当前进行中修读课程（课表）
+        # 2. 整理当前进行中修读课程（课表）
         in_progress_courses = []
-        try:
-            sched_res = self.get_schedule()
-            curr_courses = sched_res.get("courses", [])
-            for c in curr_courses:
+        in_progress_names = set()
+        if sched_res:
+            for c in sched_res.get("courses", []):
                 c_name = c.get("name", "").strip()
                 if c_name not in completed_names:
                     credit = float(c.get("credit", 2.0))
                     prop = c.get("property", "必修")
                     is_req = ("必修" in prop)
+                    in_progress_names.add(c_name)
                     in_progress_courses.append({
                         "id": f"prog-{len(in_progress_courses)}",
                         "name": c_name,
                         "credit": credit,
-                        "score": 85.0,  # 默认预测模拟分
+                        "score": 85.0,
                         "gradeLevel": "B+",
                         "property": prop,
                         "isRequired": is_req,
@@ -1455,31 +1611,43 @@ class SCUUrpClient:
                         "term": "当前在读学期",
                         "gpa": self.score_to_gpa(85.0),
                     })
-        except Exception:
-            pass
 
-        # 3. 提取方案大纲与待修读课程（严禁硬编码真实学院/专业隐私信息）
-        college = ""
-        major = ""
+        # 3. 提取方案大纲与待修读课程（优先复用 get_schedule 已解析的学院/专业，避免重复请求 weekLySchedule）
+        with self._cache_lock:
+            college = self._cached_college
+            major = self._cached_major
+
         grade_year = self.username[:4] if len(self.username) >= 4 and self.username[:4].isdigit() else ""
-        program_name = "本科培养方案"
+        program_name = f"{major}培养方案" if major else "本科培养方案"
         required_total_credit = 165.0
 
         pending_courses = []
         try:
-            # 尝试从周课表页面正则提取真实学院和专业
-            schedule_page = self.request("GET", "/student/personalSenate/giveLessonInfo/thisSemesterSchedule/weekLySchedule").text
-            col_m = re.search(r'学院[：:]\s*([^\s<]+)', schedule_page)
-            maj_m = re.search(r'专业[：:]\s*([^\s<]+)', schedule_page)
-            if col_m:
-                college = col_m.group(1).strip()
-            if maj_m:
-                major = maj_m.group(1).strip()
-                program_name = f"{major}培养方案"
+            if not major:
+                schedule_page = self.request("GET", "/student/personalSenate/giveLessonInfo/thisSemesterSchedule/weekLySchedule").text
+                col_m = _RE_COLLEGE.search(schedule_page)
+                maj_m = _RE_MAJOR.search(schedule_page)
+                if col_m:
+                    college = col_m.group(1).strip()
+                if maj_m:
+                    major = maj_m.group(1).strip()
+                    program_name = f"{major}培养方案"
+                if college or major:
+                    with self._cache_lock:
+                        self._cached_college = college
+                        self._cached_major = major
 
-            # 查询方案库（仅当识别出专业名称时匹配对应培养方案）
             if major:
-                with self._session_lock:
+                prog_key = (grade_year, major)
+                prog_cached = None
+                with self._cache_lock:
+                    ent = self._program_cache.get(prog_key)
+                    if ent is not None and (time.monotonic() - ent[0]) <= 1800.0:
+                        prog_cached = ent[1]
+
+                if prog_cached is not None:
+                    required_total_credit, program_name, tree_courses = prog_cached
+                else:
                     resp_load = self.session.post(
                         f"{self.BASE_URL}/student/comprehensiveQuery/search/trainProgram/load",
                         data={"pageNum": 1, "pageSize": 500, "nj": grade_year},
@@ -1487,18 +1655,18 @@ class SCUUrpClient:
                         timeout=8
                     ).json()
 
-                records = resp_load.get("data", {}).get("records", [])
-                matched_fajhh = ""
-                for rec in records:
-                    famc = rec.get("FAMC", "")
-                    zym = rec.get("ZYM", "")
-                    if major in famc or major in zym:
-                        matched_fajhh = rec.get("FAJHH")
-                        program_name = famc
-                        break
+                    records = resp_load.get("data", {}).get("records", [])
+                    matched_fajhh = ""
+                    for rec in records:
+                        famc = rec.get("FAMC", "")
+                        zym = rec.get("ZYM", "")
+                        if major in famc or major in zym:
+                            matched_fajhh = rec.get("FAJHH")
+                            program_name = famc
+                            break
 
-                if matched_fajhh:
-                    with self._session_lock:
+                    tree_courses = []
+                    if matched_fajhh:
                         resp_detail = self.session.post(
                             f"{self.BASE_URL}/student/comprehensiveQuery/search/trainProgram/detail",
                             data={"fajhh": matched_fajhh, "lx": "1"},
@@ -1506,36 +1674,50 @@ class SCUUrpClient:
                             timeout=8
                         ).json()
 
-                    jh = resp_detail.get("jhFajhb", {})
-                    required_total_credit = float(jh.get("yqzxf", 165.0))
-                    tree = resp_detail.get("treeList", [])
+                        jh = resp_detail.get("jhFajhb", {})
+                        required_total_credit = float(jh.get("yqzxf", 165.0))
+                        tree = resp_detail.get("treeList", [])
 
-                    category_map = {}
-                    for node in tree:
-                        p_id = node.get("pId")
-                        n_id = node.get("id")
-                        raw_name = re.sub(r'<[^>]+>', '', node.get("name", "")).strip()
-                        if p_id == -1 or p_id == "-1":
-                            category_map[n_id] = raw_name
-                        elif node.get("urlPath") and "@" in node.get("urlPath"):
-                            c_name = re.sub(r'\s*(必修|选修|限选|任选).*$', '', raw_name).strip()
-                            # 若既没有修过，也不在当前课表，则视为待修读课程
-                            if c_name not in completed_names and not any(p["name"] == c_name for p in in_progress_courses):
-                                is_req = "必修" in raw_name
-                                cat = category_map.get(p_id, "专业课程")
-                                pending_courses.append({
-                                    "id": f"pend-{len(pending_courses)}",
+                        category_map = {}
+                        for node in tree:
+                            p_id = node.get("pId")
+                            n_id = node.get("id")
+                            raw_name = _RE_HTML_TAG.sub('', node.get("name", "")).strip()
+                            if p_id == -1 or p_id == "-1":
+                                category_map[n_id] = raw_name
+                            elif node.get("urlPath") and "@" in node.get("urlPath"):
+                                c_name = _RE_COURSE_PROP_TAIL.sub('', raw_name).strip()
+                                tree_courses.append({
                                     "name": c_name,
-                                    "credit": 3.0,  # 默认3学分
-                                    "score": 85.0,  # 默认预测模拟分
-                                    "gradeLevel": "待修",
-                                    "property": "必修" if is_req else "选修",
-                                    "isRequired": is_req,
-                                    "category": cat,
-                                    "status": "PENDING",
-                                    "term": "后续学期",
-                                    "gpa": self.score_to_gpa(85.0),
+                                    "isRequired": "必修" in raw_name,
+                                    "category": category_map.get(p_id, "专业课程"),
                                 })
+
+                        with self._cache_lock:
+                            self._program_cache[prog_key] = (
+                                time.monotonic(),
+                                (required_total_credit, program_name, tree_courses),
+                            )
+
+                # O(1) 集合差集过滤待修读课程（消除原 O(N*M) 线性扫描）
+                default_gpa_85 = self.score_to_gpa(85.0)
+                for tc in tree_courses:
+                    c_name = tc["name"]
+                    if c_name not in completed_names and c_name not in in_progress_names:
+                        is_req = tc["isRequired"]
+                        pending_courses.append({
+                            "id": f"pend-{len(pending_courses)}",
+                            "name": c_name,
+                            "credit": 3.0,
+                            "score": 85.0,
+                            "gradeLevel": "待修",
+                            "property": "必修" if is_req else "选修",
+                            "isRequired": is_req,
+                            "category": tc["category"],
+                            "status": "PENDING",
+                            "term": "后续学期",
+                            "gpa": default_gpa_85,
+                        })
         except Exception:
             pass
 

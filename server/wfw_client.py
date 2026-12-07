@@ -14,12 +14,58 @@
 import datetime
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import requests
+from requests.adapters import HTTPAdapter
 
 from auth_hub import auth_hub
 from crypto_store import CredentialStore
+
+
+def _preparse_bus_times(times: Tuple[str, ...]) -> Tuple[Tuple[str, int], ...]:
+    out = []
+    for t_str in times:
+        h, m = t_str.split(":")
+        out.append((t_str, int(h) * 60 + int(m)))
+    return tuple(out)
+
+
+_BUS_WJ_JA_WEEKDAY_RAW = (
+    "07:10", "07:30", "08:00", "08:30", "09:00", "10:00", "11:00", "12:00",
+    "12:40", "13:10", "14:00", "15:00", "16:00", "17:00", "17:30", "18:00",
+    "19:00", "20:00", "21:00", "21:40", "22:30",
+)
+_BUS_WJ_JA_WEEKEND_RAW = (
+    "08:00", "09:00", "10:00", "11:00", "12:30", "14:00", "15:00", "16:00",
+    "17:00", "18:00", "19:00", "20:00", "21:30", "22:30",
+)
+_BUS_WJ_HX_RAW = ("07:40", "09:40", "11:40", "13:40", "15:40", "17:10", "18:00")
+_BUS_JA_HX_RAW = ("07:10", "12:40", "17:30")
+
+_BUS_WJ_JA_WEEKDAY = _preparse_bus_times(_BUS_WJ_JA_WEEKDAY_RAW)
+_BUS_WJ_JA_WEEKEND = _preparse_bus_times(_BUS_WJ_JA_WEEKEND_RAW)
+_BUS_WJ_HX = _preparse_bus_times(_BUS_WJ_HX_RAW)
+_BUS_JA_HX = _preparse_bus_times(_BUS_JA_HX_RAW)
+
+_BUS_ROUTES_WEEKDAY = (
+    ("wj_ja", "望江 ➔ 江安", "望江校区", "江安校区", "东区基础教学楼北门车站 / 望江北门", "4 元 (学生刷一卡通优惠)", list(_BUS_WJ_JA_WEEKDAY_RAW), _BUS_WJ_JA_WEEKDAY),
+    ("ja_wj", "江安 ➔ 望江", "江安校区", "望江校区", "青春广场校车站 / 西园一食堂门前", "4 元 (学生刷一卡通优惠)", list(_BUS_WJ_JA_WEEKDAY_RAW), _BUS_WJ_JA_WEEKDAY),
+    ("wj_hx", "望江 ⇄ 华西", "望江 / 华西", "华西 / 望江", "望江基础教学楼 ⇄ 华西校区钟楼后", "免费 / 刷卡", list(_BUS_WJ_HX_RAW), _BUS_WJ_HX),
+    ("ja_hx", "江安 ⇄ 华西", "江安 / 华西", "华西 / 江安", "江安青春广场 ⇄ 华西钟楼", "4 元", list(_BUS_JA_HX_RAW), _BUS_JA_HX),
+)
+_BUS_ROUTES_WEEKEND = (
+    ("wj_ja", "望江 ➔ 江安", "望江校区", "江安校区", "东区基础教学楼北门车站 / 望江北门", "4 元 (学生刷一卡通优惠)", list(_BUS_WJ_JA_WEEKEND_RAW), _BUS_WJ_JA_WEEKEND),
+    ("ja_wj", "江安 ➔ 望江", "江安校区", "望江校区", "青春广场校车站 / 西园一食堂门前", "4 元 (学生刷一卡通优惠)", list(_BUS_WJ_JA_WEEKEND_RAW), _BUS_WJ_JA_WEEKEND),
+    ("wj_hx", "望江 ⇄ 华西", "望江 / 华西", "华西 / 望江", "望江基础教学楼 ⇄ 华西校区钟楼后", "免费 / 刷卡", list(_BUS_WJ_HX_RAW), _BUS_WJ_HX),
+    ("ja_hx", "江安 ⇄ 华西", "江安 / 华西", "华西 / 江安", "江安青春广场 ⇄ 华西钟楼", "4 元", list(_BUS_JA_HX_RAW), _BUS_JA_HX),
+)
+
+
+def _mount_wfw_pool(session: requests.Session) -> None:
+    adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
 
 
 class SCUMicroServiceClient:
@@ -44,6 +90,18 @@ class SCUMicroServiceClient:
         self.last_card_time: float = 0.0
         self.last_network_cache: Optional[Dict[str, Any]] = None
         self.last_network_time: float = 0.0
+        # 补齐微应用广场 (10分钟)、图书馆 (3分钟)、失物招领原始列表 (2分钟) 的内存 TTL 缓存
+        self.last_apps_cache: Optional[Dict[str, Any]] = None
+        self.last_apps_time: float = 0.0
+        self._apps_search_index: List[Tuple[str, Dict[str, Any]]] = []
+        self.last_library_cache: Optional[Dict[str, Any]] = None
+        self.last_library_time: float = 0.0
+        self.last_lost_found_items: Optional[List[Dict[str, Any]]] = None
+        self.last_lost_found_by_cardno: Dict[str, Dict[str, Any]] = {}
+        self.last_lost_found_time: float = 0.0
+        # 校车时刻表按分钟级别缓存（同一分钟内直接 O(1) 返回）
+        self._bus_cache_key: Optional[Tuple[int, int, int, Optional[str]]] = None
+        self._bus_cache_val: Optional[Dict[str, Any]] = None
 
     def bind_shared_dependencies(
         self,
@@ -61,6 +119,7 @@ class SCUMicroServiceClient:
         with self._session_lock:
             self.session = session
             self.session.trust_env = False
+            _mount_wfw_pool(self.session)
             self.session.headers.update({
                 "User-Agent": self.UA,
                 "X-Requested-With": "XMLHttpRequest",
@@ -74,7 +133,7 @@ class SCUMicroServiceClient:
             self._last_verified_at = 0.0
 
     def clear_state(self) -> None:
-        """退出登录时彻底清空微服务会话、活性时间戳与业务缓存"""
+        """退出登录时彻底清空微服务会话、活性时间戳与全部业务缓存"""
         with self._session_lock:
             if self.session is not None:
                 try:
@@ -87,6 +146,16 @@ class SCUMicroServiceClient:
             self.last_card_time = 0.0
             self.last_network_cache = None
             self.last_network_time = 0.0
+            self.last_apps_cache = None
+            self.last_apps_time = 0.0
+            self._apps_search_index = []
+            self.last_library_cache = None
+            self.last_library_time = 0.0
+            self.last_lost_found_items = None
+            self.last_lost_found_by_cardno = {}
+            self.last_lost_found_time = 0.0
+            self._bus_cache_key = None
+            self._bus_cache_val = None
 
     def _is_session_error_response(self, resp: Optional[requests.Response], payload: Optional[Dict[str, Any]]) -> bool:
         """判断远端响应是否属于登录态失效，需要重置会话并重连"""
@@ -435,9 +504,14 @@ class SCUMicroServiceClient:
     # ================= 扩展微服务：全校微应用广场与全局搜索 =================
     def get_app_square(self, force_refresh: bool = False) -> Dict[str, Any]:
         """
-        获取四川大学微服务平台 9 大分类全量微应用列表与常用推荐
+        获取四川大学微服务平台 9 大分类全量微应用列表与常用推荐（带 10 分钟内存缓存与预建小写检索索引）
         规范化契约：每个应用均同时提供 link 与 url 字段（100% 兼容）
         """
+        now = time.monotonic()
+        with self._session_lock:
+            if not force_refresh and self.last_apps_cache is not None and (now - self.last_apps_time) < 600.0:
+                return self.last_apps_cache
+
         try:
             res = self._request_json_with_retry(
                 "GET",
@@ -451,6 +525,7 @@ class SCUMicroServiceClient:
                 categories = []
                 total_apps = 0
                 flat_apps = []
+                search_index = []
 
                 for cat in raw_cats:
                     c_name = cat.get("name", "未分类")
@@ -461,6 +536,7 @@ class SCUMicroServiceClient:
                         app_pic = app.get("pic", "") or ""
                         if app_pic and not app_pic.startswith("http"):
                             app_pic = f"{self.BASE_URL}/{app_pic.lstrip('/')}"
+                        desc = app.get("desc", f"四川大学微服务-{app_name}")
 
                         item = {
                             "id": str(app.get("id", "")),
@@ -469,10 +545,11 @@ class SCUMicroServiceClient:
                             "link": app_link,
                             "url": app_link,
                             "icon": app_pic,
-                            "description": app.get("desc", f"四川大学微服务-{app_name}"),
+                            "description": desc,
                         }
                         apps_in_cat.append(item)
                         flat_apps.append(item)
+                        search_index.append((f"{app_name}\x00{c_name}\x00{desc}".lower(), item))
 
                     total_apps += len(apps_in_cat)
                     categories.append({
@@ -481,13 +558,18 @@ class SCUMicroServiceClient:
                         "apps": apps_in_cat,
                     })
 
-                return {
+                result = {
                     "success": True,
                     "categories": categories,
                     "allApps": flat_apps,
                     "totalApps": total_apps,
                     "lastUpdated": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 }
+                with self._session_lock:
+                    self.last_apps_cache = result
+                    self.last_apps_time = now
+                    self._apps_search_index = search_index
+                return result
         except Exception as e:
             print(f"[WfwClient] 获取微应用广场异常: {e}")
 
@@ -525,11 +607,13 @@ class SCUMicroServiceClient:
         }
 
     def search_apps(self, keyword: str) -> List[Dict[str, Any]]:
-        """按关键词在微应用广场进行全局检索"""
+        """按关键词在微应用广场进行全局检索（复用缓存与预建小写索引，微秒级响应）"""
         kw = keyword.strip().lower()
         if not kw:
             return []
         square = self.get_app_square()
+        if not square.get("isFallback") and self._apps_search_index:
+            return [item for haystack, item in self._apps_search_index if kw in haystack]
         apps = square.get("allApps", [])
         return [
             a
@@ -542,61 +626,76 @@ class SCUMicroServiceClient:
     # ================= 扩展微服务：校园卡失物招领中心 =================
     def get_card_lost_found(self, my_student_id: str = "") -> Dict[str, Any]:
         """
-        拉取全校最新捡拾到的校园一卡通招领列表，并进行学号匹配自查
-        （严禁硬编码默认学号，未传入学号时仅展示招领清单）
+        拉取全校最新捡拾到的校园一卡通招领列表，并进行学号匹配自查（带 120s 原始清单缓存 + O(1) 哈希匹配）
         """
+        now = time.monotonic()
+        flat_items: Optional[List[Dict[str, Any]]] = None
+        by_cardno: Dict[str, Dict[str, Any]] = {}
+        with self._session_lock:
+            if self.last_lost_found_items is not None and (now - self.last_lost_found_time) < 120.0:
+                flat_items = self.last_lost_found_items
+                by_cardno = self.last_lost_found_by_cardno
+
         try:
-            res = self._request_json_with_retry(
-                "GET",
-                f"{self.BASE_URL}/cardlost/wap/default/info",
-                timeout=10,
-            )
-            if res.get("e") != 0:
-                return {
-                    "success": False,
-                    "message": res.get("m", "拉取失物招领失败"),
-                    "isSafe": True,
-                    "records": [],
-                }
+            if flat_items is None:
+                res = self._request_json_with_retry(
+                    "GET",
+                    f"{self.BASE_URL}/cardlost/wap/default/info",
+                    timeout=10,
+                )
+                if res.get("e") != 0:
+                    return {
+                        "success": False,
+                        "message": res.get("m", "拉取失物招领失败"),
+                        "isSafe": True,
+                        "records": [],
+                    }
 
-            raw_list = res.get("d", {}).get("list", {})
-            flat_items = []
+                raw_list = res.get("d", {}).get("list", {})
+                flat_items = []
+                by_cardno = {}
 
-            if isinstance(raw_list, dict):
-                for date_key, items in raw_list.items():
-                    for it in items:
+                if isinstance(raw_list, dict):
+                    for date_key, items in raw_list.items():
+                        for it in items:
+                            cno = str(it.get("cardno", "")).strip()
+                            masked = f"{cno[:4]}****{cno[-3:]}" if len(cno) >= 8 else cno
+                            entry = {
+                                "id": str(it.get("id", "")),
+                                "cardno": cno,
+                                "maskedCardno": masked,
+                                "addr": it.get("addr", "未标明地点"),
+                                "time": it.get("time", ""),
+                                "date": date_key,
+                                "status": it.get("status", "0"),
+                            }
+                            flat_items.append(entry)
+                            if cno and cno not in by_cardno:
+                                by_cardno[cno] = entry
+                elif isinstance(raw_list, list):
+                    for it in raw_list:
                         cno = str(it.get("cardno", "")).strip()
                         masked = f"{cno[:4]}****{cno[-3:]}" if len(cno) >= 8 else cno
-                        flat_items.append({
+                        entry = {
                             "id": str(it.get("id", "")),
                             "cardno": cno,
                             "maskedCardno": masked,
                             "addr": it.get("addr", "未标明地点"),
                             "time": it.get("time", ""),
-                            "date": date_key,
+                            "date": it.get("created", "")[:10] if it.get("created") else "近期",
                             "status": it.get("status", "0"),
-                        })
-            elif isinstance(raw_list, list):
-                for it in raw_list:
-                    cno = str(it.get("cardno", "")).strip()
-                    masked = f"{cno[:4]}****{cno[-3:]}" if len(cno) >= 8 else cno
-                    flat_items.append({
-                        "id": str(it.get("id", "")),
-                        "cardno": cno,
-                        "maskedCardno": masked,
-                        "addr": it.get("addr", "未标明地点"),
-                        "time": it.get("time", ""),
-                        "date": it.get("created", "")[:10] if it.get("created") else "近期",
-                        "status": it.get("status", "0"),
-                    })
+                        }
+                        flat_items.append(entry)
+                        if cno and cno not in by_cardno:
+                            by_cardno[cno] = entry
+
+                with self._session_lock:
+                    self.last_lost_found_items = flat_items
+                    self.last_lost_found_by_cardno = by_cardno
+                    self.last_lost_found_time = now
 
             my_id_clean = (my_student_id or "").strip()
-            matched_record = None
-            if my_id_clean:
-                for it in flat_items:
-                    if it["cardno"] == my_id_clean:
-                        matched_record = it
-                        break
+            matched_record = by_cardno.get(my_id_clean) if my_id_clean else None
 
             if matched_record:
                 card_status_tip = f"⚠️ 警报：在失物招领中检测到您的校园卡！捡拾地点：{matched_record['addr']}"
@@ -636,89 +735,43 @@ class SCUMicroServiceClient:
     # ================= 扩展微服务：校园交通车 / 校车时刻表 =================
     def get_shuttle_bus_schedule(self, route: Optional[str] = None) -> Dict[str, Any]:
         """
-        获取四川大学官方校园班车时刻表与下一班车动态倒计时
-        涵盖路线：望江 ⇄ 江安、望江 ⇄ 华西、江安 ⇄ 华西
-        规范化契约：每条路线保留 timetable 字符串数组，并新增 departures 对象数组、origin、destination、nextBus、countdownMinutes
+        获取四川大学官方校园班车时刻表与下一班车动态倒计时（预解析常量班次 + 分钟级结果缓存）
         """
         now = datetime.datetime.now()
-        cur_hour = now.hour
-        cur_min = now.minute
-        cur_time_str = f"{cur_hour:02d}:{cur_min:02d}"
-        now_total_min = cur_hour * 60 + cur_min
-        is_weekend = now.weekday() >= 5  # 5: 周六, 6: 周日
+        is_weekend = now.weekday() >= 5
+        now_total_min = now.hour * 60 + now.minute
+        norm_route = str(route).strip().lower() if (route and str(route).strip()) else None
+        cache_key = (now.toordinal(), now_total_min, 1 if is_weekend else 0, norm_route)
+
+        if self._bus_cache_key == cache_key and self._bus_cache_val is not None:
+            return self._bus_cache_val
+
+        cur_time_str = f"{now.hour:02d}:{now.minute:02d}"
         day_type = "weekend" if is_weekend else "weekday"
         day_type_text = "双休日 / 节假日班次" if is_weekend else "工作日班次"
-
-        # 官方校车班次矩阵 (望江 ⇄ 江安)
-        wj_ja_weekday = ["07:10", "07:30", "08:00", "08:30", "09:00", "10:00", "11:00", "12:00", "12:40", "13:10", "14:00", "15:00", "16:00", "17:00", "17:30", "18:00", "19:00", "20:00", "21:00", "21:40", "22:30"]
-        ja_wj_weekday = ["07:10", "07:30", "08:00", "08:30", "09:00", "10:00", "11:00", "12:00", "12:40", "13:10", "14:00", "15:00", "16:00", "17:00", "17:30", "18:00", "19:00", "20:00", "21:00", "21:40", "22:30"]
-
-        wj_ja_weekend = ["08:00", "09:00", "10:00", "11:00", "12:30", "14:00", "15:00", "16:00", "17:00", "18:00", "19:00", "20:00", "21:30", "22:30"]
-        ja_wj_weekend = ["08:00", "09:00", "10:00", "11:00", "12:30", "14:00", "15:00", "16:00", "17:00", "18:00", "19:00", "20:00", "21:30", "22:30"]
-
-        # 望江 ⇄ 华西 / 江安 ⇄ 华西
-        wj_hx = ["07:40", "09:40", "11:40", "13:40", "15:40", "17:10", "18:00"]
-        ja_hx = ["07:10", "12:40", "17:30"]
-
-        raw_routes = [
-            {
-                "id": "wj_ja",
-                "name": "望江 ➔ 江安",
-                "fromCampus": "望江校区",
-                "toCampus": "江安校区",
-                "station": "东区基础教学楼北门车站 / 望江北门",
-                "price": "4 元 (学生刷一卡通优惠)",
-                "timetable": wj_ja_weekend if is_weekend else wj_ja_weekday,
-            },
-            {
-                "id": "ja_wj",
-                "name": "江安 ➔ 望江",
-                "fromCampus": "江安校区",
-                "toCampus": "望江校区",
-                "station": "青春广场校车站 / 西园一食堂门前",
-                "price": "4 元 (学生刷一卡通优惠)",
-                "timetable": ja_wj_weekend if is_weekend else ja_wj_weekday,
-            },
-            {
-                "id": "wj_hx",
-                "name": "望江 ⇄ 华西",
-                "fromCampus": "望江 / 华西",
-                "toCampus": "华西 / 望江",
-                "station": "望江基础教学楼 ⇄ 华西校区钟楼后",
-                "price": "免费 / 刷卡",
-                "timetable": wj_hx,
-            },
-            {
-                "id": "ja_hx",
-                "name": "江安 ⇄ 华西",
-                "fromCampus": "江安 / 华西",
-                "toCampus": "华西 / 江安",
-                "station": "江安青春广场 ⇄ 华西钟楼",
-                "price": "4 元",
-                "timetable": ja_hx,
-            },
-        ]
+        route_defs = _BUS_ROUTES_WEEKEND if is_weekend else _BUS_ROUTES_WEEKDAY
 
         routes: List[Dict[str, Any]] = []
-        for r in raw_routes:
-            tt = r["timetable"]
+        selected_route: Optional[Dict[str, Any]] = None
+
+        for r_id, r_name, origin, destination, station, price, tt_list, parsed_times in route_defs:
+            if norm_route is not None and r_id != norm_route and norm_route not in r_name.lower():
+                continue
+
             route_next_bus: Optional[str] = None
             route_min_diff: Optional[int] = None
-            for t_str in tt:
-                th, tm = map(int, t_str.split(":"))
-                diff = (th * 60 + tm) - now_total_min
-                if diff >= 0 and (route_min_diff is None or diff < route_min_diff):
+            for t_str, t_min in parsed_times:
+                diff = t_min - now_total_min
+                if diff >= 0:
                     route_min_diff = diff
                     route_next_bus = t_str
+                    break
 
-            origin = r["fromCampus"]
-            destination = r["toCampus"]
             departures = []
-            for t_str in tt:
-                th, tm = map(int, t_str.split(":"))
-                diff = (th * 60 + tm) - now_total_min
+            for t_str, t_min in parsed_times:
+                diff = t_min - now_total_min
                 is_passed = diff < 0
-                is_next = route_next_bus is not None and t_str == route_next_bus
+                is_next = (t_str == route_next_bus)
                 if is_next:
                     note = f"下一班 · {route_min_diff}分钟后" if route_min_diff and route_min_diff > 0 else "即将发车"
                 elif is_passed:
@@ -734,24 +787,28 @@ class SCUMicroServiceClient:
                     "note": note,
                 })
 
-            routes.append({
-                **r,
+            built = {
+                "id": r_id,
+                "name": r_name,
+                "fromCampus": origin,
+                "toCampus": destination,
+                "station": station,
+                "price": price,
+                "timetable": tt_list,
                 "origin": origin,
                 "destination": destination,
                 "nextBus": route_next_bus,
                 "countdownMinutes": route_min_diff,
                 "departures": departures,
-            })
+            }
+            routes.append(built)
+            if norm_route is not None and selected_route is None:
+                selected_route = built
+                break
 
-        selected_route: Optional[Dict[str, Any]] = None
-        if route and str(route).strip():
-            req_route = str(route).strip().lower()
-            for r in routes:
-                if r["id"].lower() == req_route or req_route in r["name"].lower():
-                    selected_route = r
-                    break
-            if selected_route is not None:
-                routes = [selected_route]
+        # 若按 route 参数未命中任何路线，回退展示全部路线
+        if not routes and norm_route is not None:
+            return self.get_shuttle_bus_schedule(route=None)
 
         focus_route = selected_route or (routes[1] if len(routes) > 1 else routes[0])
         next_bus = focus_route.get("nextBus")
@@ -774,18 +831,26 @@ class SCUMicroServiceClient:
                     "https://imgwfw.scu.edu.cn/image/29/cb070bc5a27863277bb3b0ba8f645704.png",
                 ],
             },
-            "lastUpdated": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "lastUpdated": now.strftime("%Y-%m-%d %H:%M:%S"),
         }
         if selected_route is not None:
             result["selectedRoute"] = selected_route["id"]
+
+        self._bus_cache_key = cache_key
+        self._bus_cache_val = result
         return result
 
     # ================= 扩展微服务：我的图书馆借阅看板 =================
     def get_library_status(self, force_refresh: bool = False) -> Dict[str, Any]:
         """
-        获取四川大学图书馆读者证状态、在借册数、借阅上限与欠费情况
+        获取四川大学图书馆读者证状态、在借册数、借阅上限与欠费情况（带 3 分钟内存缓存）
         严格真实数据原则：拉取失败时如实返回 success=False，绝不伪造硬编码假读者数据。
         """
+        now = time.monotonic()
+        with self._session_lock:
+            if not force_refresh and self.last_library_cache is not None and (now - self.last_library_time) < 180.0:
+                return self.last_library_cache
+
         try:
             res = self._request_json_with_retry(
                 "GET",
@@ -810,7 +875,7 @@ class SCUMicroServiceClient:
             reg_date = str(data.get("zcrq") or "")
             reader_type = data.get("dzlx") or "读者"
 
-            return {
+            result = {
                 "success": True,
                 "readerNo": zjh,
                 "readerType": reader_type,
@@ -825,6 +890,10 @@ class SCUMicroServiceClient:
                 "historyUrl": "https://wfw.scu.edu.cn/site/library/history",
                 "lastUpdated": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             }
+            with self._session_lock:
+                self.last_library_cache = result
+                self.last_library_time = now
+            return result
         except Exception as e:
             print(f"[WfwClient] 获取图书馆信息异常: {e}")
             return {

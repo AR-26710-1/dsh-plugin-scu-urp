@@ -37,8 +37,8 @@ class TicketRequest(BaseModel):
 
 
 @router.get("/api/health")
-def get_health():
-    """轻量健康检查端点 (免鉴权)"""
+async def get_health():
+    """轻量健康检查端点 (免鉴权，纯事件循环直出)"""
     return {
         "status": "ok",
         "service": "scu-urp-bridge",
@@ -60,7 +60,7 @@ def shutdown_service():
 
 
 @router.get("/api/auth/token")
-def get_auth_token_endpoint(request: Request):
+async def get_auth_token_endpoint(request: Request):
     """
     本地客户端鉴权 Token 引导获取端点 (免鉴权，严格来源隔离)：
     - 无 Origin 头的同机本地进程 (Node/CLI/TestClient) 放行
@@ -83,7 +83,7 @@ def get_auth_token_endpoint(request: Request):
 
 
 @router.post("/api/auth/ticket")
-def issue_auth_ticket_endpoint(
+async def issue_auth_ticket_endpoint(
     request: Request,
     payload: Optional[TicketRequest] = Body(default=None),
 ):
@@ -112,8 +112,8 @@ def issue_auth_ticket_endpoint(
 
 
 @router.get("/api/status")
-def get_status():
-    """获取当前服务与各子系统登录状态"""
+async def get_status():
+    """获取当前服务与各子系统登录状态（命中内存凭据缓存，零磁盘解密与零线程池调度）"""
     creds = state.cred_store.load_credentials()
     has_saved_creds = bool(creds and (creds.get("username") or creds.get("cookies")))
     auth_type = creds.get("authType", "unified_sso") if creds else "unified_sso"
@@ -138,7 +138,7 @@ def get_status():
 
 
 @router.get("/api/auth/saved-credentials")
-def get_saved_credentials():
+async def get_saved_credentials():
     """读取本地加密安全保存的账号凭据状态（安全脱敏规范：严禁回传明文 password 字段）"""
     creds = state.cred_store.load_credentials()
     if not creds:
@@ -185,11 +185,10 @@ def check_sso_qrcode_status(code: str = Query(..., description="临时二维码�
     if status_code == "SUCCESS" and access_token:
         with state.auth_lock:
             state.api_cache.invalidate()
-            ok_urp, _, u_data = state.auth_hub.activate_urp_session(access_token)
+            (ok_urp, _, u_data), (ok_ele, _, e_data) = state.activate_dual_sessions_parallel(access_token)
             if ok_urp:
                 state.client.update_session(u_data["session"], u_data["username"], u_data["studentName"])
 
-            ok_ele, _, e_data = state.auth_hub.activate_electricity_session(access_token)
             if ok_ele:
                 state.ele_client.update_session(e_data["session"], e_data["cusNo"], e_data["cusName"])
                 state.wfw_client.update_session(e_data["session"])
@@ -267,7 +266,7 @@ def login_api(req: LoginRequest):
             try:
                 access_token = state.auth_hub.login_by_password(username, password)
 
-                ok_urp, _, u_data = state.auth_hub.activate_urp_session(access_token)
+                (ok_urp, _, u_data), (ok_ele, _, e_data) = state.activate_dual_sessions_parallel(access_token)
                 if ok_urp:
                     state.client.update_session(
                         u_data["session"],
@@ -275,7 +274,6 @@ def login_api(req: LoginRequest):
                         u_data.get("studentName", ""),
                     )
 
-                ok_ele, _, e_data = state.auth_hub.activate_electricity_session(access_token)
                 if ok_ele:
                     state.ele_client.update_session(
                         e_data["session"],

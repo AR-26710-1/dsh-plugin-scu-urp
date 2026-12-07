@@ -9,14 +9,29 @@
 import os
 import json
 import datetime
-from typing import Dict, Any, List, Optional
-from storage_utils import read_json_file, update_json_atomic
+import threading
+import time
+from typing import Dict, Any, List, Optional, Tuple
+from storage_utils import _norm_key, get_json_cache_version, read_json_file_cached, update_json_atomic
 try:
     from path_utils import get_data_dir
     DATA_DIR = get_data_dir()
 except Exception:
     DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
 NOTES_FILE = os.path.join(DATA_DIR, "card_notes.json")
+
+_WEEKDAY_NAMES = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+_RECHARGE_KEYWORDS = ("充值", "补助", "圈存", "退款")
+
+# 记账聚合结果缓存: (records_sig, notes_file_norm, notes_ver, today_str) -> (mono_ts, result)
+_ANALYSIS_CACHE_LOCK = threading.RLock()
+_ANALYSIS_CACHE: Dict[Tuple[Any, ...], Tuple[float, Dict[str, Any]]] = {}
+_ANALYSIS_CACHE_TTL = 30.0
+
+
+def _invalidate_analysis_cache() -> None:
+    with _ANALYSIS_CACHE_LOCK:
+        _ANALYSIS_CACHE.clear()
 
 
 def _ensure_data_dir():
@@ -26,9 +41,9 @@ def _ensure_data_dir():
 
 
 def load_card_notes() -> Dict[str, Any]:
-    """线程安全加载所有自定义交易备注与记账标签"""
+    """线程安全加载所有自定义交易备注与记账标签（命中文件缓存时零读盘）"""
     _ensure_data_dir()
-    data = read_json_file(NOTES_FILE, default={})
+    data = read_json_file_cached(NOTES_FILE, default={})
     return data if isinstance(data, dict) else {}
 
 
@@ -52,16 +67,42 @@ def save_card_note(record_id: str, note: str, tag: str = "") -> bool:
         return notes
 
     ok, _ = update_json_atomic(NOTES_FILE, dict, _updater)
+    _invalidate_analysis_cache()
     return ok
+
+
+def _records_signature(records: List[Dict[str, Any]]) -> Tuple[Any, ...]:
+    n = len(records)
+    if n == 0:
+        return (0,)
+    first = records[0]
+    last = records[-1]
+    return (
+        n,
+        first.get("id") if isinstance(first, dict) else None,
+        first.get("amount") if isinstance(first, dict) else None,
+        last.get("id") if isinstance(last, dict) else None,
+        last.get("amount") if isinstance(last, dict) else None,
+    )
 
 
 def analyze_card_records(records: List[Dict[str, Any]]) -> Dict[str, Any]:
     """
-    对一卡通交易流水进行每日消费统计与核算 (无需消费场景分类)
+    对一卡通交易流水进行每日消费统计与核算 (无需消费场景分类，带轻量结果缓存与高速日期解析)
     """
-    notes = load_card_notes()
     now = datetime.datetime.now()
     today_str = now.strftime("%Y-%m-%d")
+    notes_norm = _norm_key(NOTES_FILE)
+    notes_ver = get_json_cache_version(NOTES_FILE)
+    cache_key = (_records_signature(records), notes_norm, notes_ver, today_str)
+    mono_now = time.monotonic()
+
+    with _ANALYSIS_CACHE_LOCK:
+        cached = _ANALYSIS_CACHE.get(cache_key)
+        if cached is not None and (mono_now - cached[0]) <= _ANALYSIS_CACHE_TTL:
+            return dict(cached[1])
+
+    notes = load_card_notes()
 
     # 本周起始日期 (周一)
     start_of_week = (now - datetime.timedelta(days=now.weekday())).strftime("%Y-%m-%d")
@@ -91,7 +132,7 @@ def analyze_card_records(records: List[Dict[str, Any]]) -> Dict[str, Any]:
         text = f"{merchant} {raw_to} {t_type}".lower()
 
         # 判断是否为充值补助类流水
-        is_recharge = any(k in text for k in ["充值", "补助", "圈存", "退款"]) or "充值" in t_type
+        is_recharge = ("充值" in t_type) or any(k in text for k in _RECHARGE_KEYWORDS)
 
         # 挂载用户自定义备注
         user_note = notes.get(r_id, {})
@@ -126,16 +167,17 @@ def analyze_card_records(records: List[Dict[str, Any]]) -> Dict[str, Any]:
 
         # 归入当天的分组（只统计支出，充值单独记录）
         if r_date:
-            if r_date not in day_groups:
+            grp = day_groups.get(r_date)
+            if grp is None:
                 try:
-                    d_obj = datetime.datetime.strptime(r_date, "%Y-%m-%d")
-                    w_str = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"][d_obj.weekday()]
+                    d_obj = datetime.date.fromisoformat(r_date)
+                    w_str = _WEEKDAY_NAMES[d_obj.weekday()]
                     s_date = r_date[5:]
                 except Exception:
                     w_str = ""
                     s_date = r_date
 
-                day_groups[r_date] = {
+                grp = {
                     "date": r_date,
                     "shortDate": s_date,
                     "weekday": w_str,
@@ -144,13 +186,14 @@ def analyze_card_records(records: List[Dict[str, Any]]) -> Dict[str, Any]:
                     "count": 0,
                     "records": []
                 }
+                day_groups[r_date] = grp
 
-            day_groups[r_date]["records"].append(enhanced_item)
+            grp["records"].append(enhanced_item)
             if is_recharge:
-                day_groups[r_date]["rechargeAmt"] = round(day_groups[r_date]["rechargeAmt"] + amount, 2)
+                grp["rechargeAmt"] = round(grp["rechargeAmt"] + amount, 2)
             else:
-                day_groups[r_date]["totalSpent"] = round(day_groups[r_date]["totalSpent"] + amount, 2)
-                day_groups[r_date]["count"] += 1
+                grp["totalSpent"] = round(grp["totalSpent"] + amount, 2)
+                grp["count"] += 1
 
     # 倒序排列每天的消费明细清单
     daily_expense_list = sorted(day_groups.values(), key=lambda x: x["date"], reverse=True)
@@ -164,7 +207,7 @@ def analyze_card_records(records: List[Dict[str, Any]]) -> Dict[str, Any]:
         daily_trend.append({
             "date": t_str,
             "shortDate": t_str[5:],
-            "weekday": ["周一", "周二", "周三", "周四", "周五", "周六", "周日"][target_d.weekday()],
+            "weekday": _WEEKDAY_NAMES[target_d.weekday()],
             "amount": existing["totalSpent"] if existing else 0.0,
             "count": existing["count"] if existing else 0
         })
@@ -177,7 +220,7 @@ def analyze_card_records(records: List[Dict[str, Any]]) -> Dict[str, Any]:
     # 花费最高的一天
     max_day = max(spending_days, key=lambda x: x["totalSpent"]) if spending_days else None
 
-    return {
+    result = {
         "success": True,
         "summary": {
             "todaySpent": round(today_spent, 2),
@@ -198,5 +241,10 @@ def analyze_card_records(records: List[Dict[str, Any]]) -> Dict[str, Any]:
         "dailyTrend": daily_trend,            # 近 14 天每日花费走势 (绘图用)
         "dailyExpenseList": daily_expense_list, # 按天归类的账单明细列表
         "records": enhanced_records,          # 扁平化全部流水
-        "lastUpdated": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        "lastUpdated": now.strftime("%Y-%m-%d %H:%M:%S")
     }
+    with _ANALYSIS_CACHE_LOCK:
+        if len(_ANALYSIS_CACHE) > 8:
+            _ANALYSIS_CACHE.clear()
+        _ANALYSIS_CACHE[cache_key] = (mono_now, result)
+    return dict(result)

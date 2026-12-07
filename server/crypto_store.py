@@ -14,6 +14,7 @@ import json
 import os
 import platform
 import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -170,6 +171,10 @@ class CredentialStore:
         self._legacy_fernet = Fernet(_get_machine_key())
         self.protection_mode: str = "pending"
         self._fernet: Optional[Fernet] = None
+        # 基于文件 (mtime_ns, size) + 250ms stat 节流窗口的内存解密缓存
+        self._cred_cache: Optional[Dict[str, Any]] = None
+        self._cred_stat: Optional[tuple[int, int]] = None
+        self._cred_checked_at: float = 0.0
 
     @property
     def fernet(self) -> Fernet:
@@ -225,12 +230,35 @@ class CredentialStore:
             write_bytes_atomic(self.master_key_path, payload, chmod_mode=0o600)
             return new_key
 
+    @staticmethod
+    def _clone_creds(data: Dict[str, Any]) -> Dict[str, Any]:
+        """快速浅克隆凭据字典及其内层 cookie 字典，比 copy.deepcopy 快一个数量级"""
+        cloned = dict(data)
+        cookies = cloned.get("cookies")
+        if isinstance(cookies, dict):
+            cloned["cookies"] = dict(cookies)
+        ele_cookies = cloned.get("eleCookies")
+        if isinstance(ele_cookies, dict):
+            cloned["eleCookies"] = dict(ele_cookies)
+        return cloned
+
     def _write_encrypted_dict(self, data: Dict[str, Any]) -> bool:
-        """将凭据字典使用主密钥加密并原子落盘"""
+        """将凭据字典使用主密钥加密并原子落盘，同时同步刷新内存解密缓存"""
         try:
-            raw_data = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            raw_data = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             encrypted = self.fernet.encrypt(raw_data)
-            return write_bytes_atomic(self.file_path, encrypted, chmod_mode=0o600)
+            ok = write_bytes_atomic(self.file_path, encrypted, chmod_mode=0o600)
+            if ok:
+                try:
+                    st = os.stat(self.file_path)
+                    self._cred_stat = (st.st_mtime_ns, st.st_size)
+                    self._cred_checked_at = time.monotonic()
+                    self._cred_cache = self._clone_creds(data) if data.get("remember", False) else None
+                except OSError:
+                    self._cred_stat = None
+                    self._cred_checked_at = 0.0
+                    self._cred_cache = None
+            return ok
         except Exception as e:
             print(f"[CryptoStore] 加密写入凭据失败: {e}")
             return False
@@ -305,13 +333,28 @@ class CredentialStore:
 
     def load_credentials(self) -> Optional[Dict[str, Any]]:
         """
-        读取并解密本地凭据：
+        读取并解密本地凭据（带文件 stat 指纹内存缓存，命中时零读盘零 Fernet 解密）：
         1. 优先使用当前强随机主密钥解密；
         2. 若解密失败，自动尝试使用旧版 _get_machine_key() 解密，并在成功后平滑重加密迁移至新主密钥。
         """
         with self._lock:
-            if not self.file_path.exists():
+            now = time.monotonic()
+            if self._cred_stat is not None and (now - self._cred_checked_at) <= 0.25:
+                return self._clone_creds(self._cred_cache) if self._cred_cache is not None else None
+
+            try:
+                st = os.stat(self.file_path)
+            except OSError:
+                self._cred_cache = None
+                self._cred_stat = None
+                self._cred_checked_at = 0.0
                 return None
+
+            sig = (st.st_mtime_ns, st.st_size)
+            if self._cred_stat == sig:
+                self._cred_checked_at = now
+                return self._clone_creds(self._cred_cache) if self._cred_cache is not None else None
+
             try:
                 encrypted = self.file_path.read_bytes()
             except Exception as e:
@@ -345,14 +388,22 @@ class CredentialStore:
             if migrated_from_legacy:
                 if self._write_encrypted_dict(data):
                     print("[CryptoStore] 已将旧版机器派生密钥凭据平滑迁移为强主密钥加密")
+                return self._clone_creds(data) if data.get("remember", False) else None
 
+            self._cred_stat = sig
+            self._cred_checked_at = now
             if data.get("remember", False):
-                return data
+                self._cred_cache = self._clone_creds(data)
+                return self._clone_creds(data)
+            self._cred_cache = None
             return None
 
     def clear_credentials(self) -> bool:
-        """清除本地保存的凭据"""
+        """清除本地保存的凭据与内存缓存"""
         with self._lock:
+            self._cred_cache = None
+            self._cred_stat = None
+            self._cred_checked_at = 0.0
             try:
                 if self.file_path.exists():
                     os.remove(self.file_path)

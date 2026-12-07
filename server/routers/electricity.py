@@ -49,9 +49,14 @@ class ElectricityRechargeRequest(BaseModel):
 
 
 @router.get("/api/electricity/status")
-def get_electricity_status_api():
-    """获取当前宿舍的空调电费与照明电费数据 (自动利用统一认证凭据免二次登录并打点持久化)"""
+def get_electricity_status_api(refresh: bool = Query(default=False, description="是否跳过30秒缓存强制刷新")):
+    """获取当前宿舍的空调电费与照明电费数据 (支持30秒内存缓存，自动打点持久化)"""
     state.ensure_electricity_authenticated()
+    if not refresh:
+        cached = state.api_cache.get("electricity_status", ttl_seconds=30)
+        if cached is not None:
+            return cached
+
     data = state.ele_client.query_electricity()
     if not data.get("success"):
         try:
@@ -61,6 +66,8 @@ def get_electricity_status_api():
             pass
     if not data.get("success"):
         raise HTTPException(status_code=500, detail=data.get("message") or "获取电费信息失败")
+
+    state.api_cache.set("electricity_status", data)
 
     try:
         air_b = data.get("air", {}).get("balance") if data.get("air") else None
@@ -73,8 +80,8 @@ def get_electricity_status_api():
 
 
 @router.get("/api/electricity/history")
-def get_electricity_history_api(days: int = Query(default=14, description="查询近N天耗电历史")):
-    """获取宿舍电费历史抄表快照、每日耗电量变化与趋势分析数据"""
+async def get_electricity_history_api(days: int = Query(default=14, description="查询近N天耗电历史")):
+    """获取宿舍电费历史抄表快照、每日耗电量变化与趋势分析数据（带文件指纹结果缓存）"""
     try:
         return get_electricity_trend(days=max(3, min(90, days)))
     except Exception as e:
@@ -121,7 +128,10 @@ def verify_room_api(payload: dict = Body(...)):
     if not ok:
         raise HTTPException(status_code=400, detail=msg)
 
+    state.api_cache.invalidate("electricity_status")
     latest = state.ele_client.query_electricity()
+    if latest.get("success"):
+        state.api_cache.set("electricity_status", latest)
     return {
         "success": True,
         "message": msg,

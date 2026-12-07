@@ -95,16 +95,11 @@ export function StudyPlanView({ onRequireLogin }) {
     }
   }, [fetchPlan, cachedPlan, initDefaultScores])
 
-  // 计算基准与实时预测统计（已修未重修课直接使用教务原始 c.gpa，确保未动滑块时 deltaGpa === 0.00）
-  const { sim, baseline, activeSimCount } = useMemo(() => {
+  // 拆分基准统计计算：仅依赖 data，滑块拖动时绝不重复遍历历史成绩
+  const baseline = useMemo(() => {
     if (!data) {
-      return {
-        sim: { overallAvg: '0.00', reqAvg: '0.00', overallGpa: '0.00', reqGpa: '0.00', totalCredit: '0.0', reqCredit: '0.0' },
-        baseline: { overallGpa: 0, requiredGpa: 0, overallAvg: 0, requiredAvg: 0 },
-        activeSimCount: 0,
-      }
+      return { overallGpa: 0, requiredGpa: 0, overallAvg: 0, requiredAvg: 0, bCred: 0, bScore: 0, bGpa: 0, brCred: 0, brScore: 0, brGpa: 0 }
     }
-
     let bCred = 0, bScore = 0, bGpa = 0
     let brCred = 0, brScore = 0, brGpa = 0
     ;(data.completedCourses || []).forEach((c) => {
@@ -123,18 +118,32 @@ export function StudyPlanView({ onRequireLogin }) {
         brGpa += rawGpa * cred
       }
     })
-
     const computedBaseOverallGpa = bCred > 0 ? Number((bGpa / bCred).toFixed(2)) : 0
     const computedBaseReqGpa = brCred > 0 ? Number((brGpa / brCred).toFixed(2)) : 0
-    const baseObj = {
+    return {
       overallGpa: data.baseStats?.overallGpa ?? computedBaseOverallGpa,
       requiredGpa: data.baseStats?.requiredGpa ?? computedBaseReqGpa,
       overallAvg: bCred > 0 ? Number((bScore / bCred).toFixed(2)) : (data.baseStats?.overallAvg ?? 0),
       requiredAvg: brCred > 0 ? Number((brScore / brCred).toFixed(2)) : (data.baseStats?.requiredAvg ?? 0),
+      bCred, bScore, bGpa, brCred, brScore, brGpa,
+    }
+  }, [data])
+
+  const retakeSet = useMemo(() => new Set(retakeIds), [retakeIds])
+  const activeInProgressSet = useMemo(() => new Set(activeInProgressIds), [activeInProgressIds])
+  const activePendingSet = useMemo(() => new Set(activePendingIds), [activePendingIds])
+
+  // 计算实时预测统计（O(1) Set 查找，滑块高频拖动 60fps 零卡顿）
+  const { sim, activeSimCount } = useMemo(() => {
+    if (!data) {
+      return {
+        sim: { overallAvg: '0.00', reqAvg: '0.00', overallGpa: '0.00', reqGpa: '0.00', totalCredit: '0.0', reqCredit: '0.0' },
+        activeSimCount: 0,
+      }
     }
 
-    let tCred = 0, tScore = 0, tGpa = 0
-    let rCred = 0, rScore = 0, rGpa = 0
+    let tCred = baseline.bCred, tScore = baseline.bScore, tGpa = baseline.bGpa
+    let rCred = baseline.brCred, rScore = baseline.brScore, rGpa = baseline.brGpa
 
     const acc = (c, score, explicitGpa = null) => {
       const cred = Number(c.credit) || 0
@@ -152,39 +161,49 @@ export function StudyPlanView({ onRequireLogin }) {
       }
     }
 
-    ;(data.completedCourses || []).forEach((c) => {
-      const isRetake = retakeIds.includes(c.id)
-      if (isRetake) {
-        const s = clampScore(simScores[c.id] ?? c.score ?? 85)
-        acc(c, s, null)
-      } else {
-        const rawScore = Number(c.score) || 0
-        const origGpa =
+    // 仅对标记重修的课程做差量替换，避免每次全量重算全部已修课程
+    if (retakeSet.size > 0) {
+      ;(data.completedCourses || []).forEach((c) => {
+        if (!retakeSet.has(c.id)) return
+        const cred = Number(c.credit) || 0
+        const oldScore = Number(c.score) || 0
+        const oldGpa =
           c.gpa !== undefined && c.gpa !== null && !Number.isNaN(Number(c.gpa))
             ? Number(c.gpa)
-            : scoreToScuGpa(rawScore)
-        acc(c, rawScore, origGpa)
-      }
-    })
+            : scoreToScuGpa(oldScore)
+        const newScore = clampScore(simScores[c.id] ?? c.score ?? 85)
+        const newGpa = scoreToScuGpa(newScore)
+        tScore += (newScore - oldScore) * cred
+        tGpa += (newGpa - oldGpa) * cred
+        if (c.isRequired) {
+          rScore += (newScore - oldScore) * cred
+          rGpa += (newGpa - oldGpa) * cred
+        }
+      })
+    }
 
-    ;(data.inProgressCourses || []).forEach((c) => {
-      if (activeInProgressIds.includes(c.id)) {
-        acc(c, clampScore(simScores[c.id] ?? c.score ?? 85), null)
-      }
-    })
+    if (activeInProgressSet.size > 0) {
+      ;(data.inProgressCourses || []).forEach((c) => {
+        if (activeInProgressSet.has(c.id)) {
+          acc(c, clampScore(simScores[c.id] ?? c.score ?? 85), null)
+        }
+      })
+    }
 
-    ;(data.pendingCourses || []).forEach((c) => {
-      if (activePendingIds.includes(c.id)) {
-        acc(c, clampScore(simScores[c.id] ?? c.score ?? 85), null)
-      }
-    })
+    if (activePendingSet.size > 0) {
+      ;(data.pendingCourses || []).forEach((c) => {
+        if (activePendingSet.has(c.id)) {
+          acc(c, clampScore(simScores[c.id] ?? c.score ?? 85), null)
+        }
+      })
+    }
 
     customCourses.forEach((c) => {
       acc(c, clampScore(c.score ?? 85), null)
     })
 
     const count =
-      activeInProgressIds.length + retakeIds.length + activePendingIds.length + customCourses.length
+      activeInProgressSet.size + retakeSet.size + activePendingSet.size + customCourses.length
 
     return {
       sim: {
@@ -195,10 +214,9 @@ export function StudyPlanView({ onRequireLogin }) {
         totalCredit: tCred.toFixed(1),
         reqCredit: rCred.toFixed(1),
       },
-      baseline: baseObj,
       activeSimCount: count,
     }
-  }, [data, simScores, activeInProgressIds, retakeIds, activePendingIds, customCourses])
+  }, [data, baseline, simScores, activeInProgressSet, retakeSet, activePendingSet, customCourses])
 
   const deltaGpaNum = activeSimCount === 0 ? 0 : parseFloat(sim.overallGpa) - (baseline.overallGpa || 0)
   const deltaReqGpaNum = activeSimCount === 0 ? 0 : parseFloat(sim.reqGpa) - (baseline.requiredGpa || 0)
@@ -225,12 +243,12 @@ export function StudyPlanView({ onRequireLogin }) {
       ...(data.inProgressCourses || []).map((c) => ({
         ...c,
         currentSimScore: clampScore(simScores[c.id] ?? c.score ?? 85),
-        isIncludedInSim: activeInProgressIds.includes(c.id),
+        isIncludedInSim: activeInProgressSet.has(c.id),
       })),
       ...(data.pendingCourses || []).map((c) => ({
         ...c,
         currentSimScore: clampScore(simScores[c.id] ?? c.score ?? 85),
-        isIncludedInSim: activePendingIds.includes(c.id),
+        isIncludedInSim: activePendingSet.has(c.id),
       })),
       ...customCourses.map((c) => ({
         ...c,
@@ -241,7 +259,7 @@ export function StudyPlanView({ onRequireLogin }) {
       ...(data.completedCourses || []).map((c) => ({
         ...c,
         currentSimScore: clampScore(simScores[c.id] ?? c.score ?? 85),
-        isRetake: retakeIds.includes(c.id),
+        isRetake: retakeSet.has(c.id),
       })),
     ]
     const kw = searchKw.trim().toLowerCase()
@@ -255,7 +273,7 @@ export function StudyPlanView({ onRequireLogin }) {
       if (kw && !c.name.toLowerCase().includes(kw)) return false
       return true
     })
-  }, [data, simScores, activeInProgressIds, activePendingIds, customCourses, retakeIds, statusFilter, propertyFilter, searchKw])
+  }, [data, simScores, activeInProgressSet, activePendingSet, customCourses, retakeSet, statusFilter, propertyFilter, searchKw])
 
   const handleScoreChange = (course, rawVal) => {
     const val = clampScore(rawVal)

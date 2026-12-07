@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react'
-import { apiFetch } from './api.js'
+import { apiFetch, SCU_CACHE } from './api.js'
 import { SCU_CSS_TEXT } from './styles.js'
 import { ErrorBoundary, ToastProvider } from './components/UiPrimitives.jsx'
 import {
@@ -48,6 +48,9 @@ const SHORTCUT_MAP = {
 
 function ScuWorkspace() {
   const [activeTab, setActiveTab] = useState('schedule')
+  // 惰性挂载 + Keep-Alive 保活已访问的只读/计算视图，切换 Tab 0ms 瞬开不重建 DOM
+  const [visitedTabs, setVisitedTabs] = useState(() => ({ schedule: true }))
+  const [sessionEpoch, setSessionEpoch] = useState(0)
   const [statusChecked, setStatusChecked] = useState(false)
   const [serviceReachable, setServiceReachable] = useState(false)
   const [isLoggedIn, setIsLoggedIn] = useState(false)
@@ -132,6 +135,13 @@ function ScuWorkspace() {
     return () => clearInterval(timer)
   }, [statusChecked, serviceReachable, checkStatus])
 
+  const switchTab = useCallback((nextTab) => {
+    setActiveTab(nextTab)
+    if (nextTab !== 'settings' && nextTab !== 'grab') {
+      setVisitedTabs((prev) => (prev[nextTab] ? prev : { ...prev, [nextTab]: true }))
+    }
+  }, [])
+
   // 键盘数字快捷键 1-8：严格屏蔽修饰键、输入态与弹窗态
   useEffect(() => {
     const handleKey = (e) => {
@@ -142,17 +152,20 @@ function ScuWorkspace() {
       const targetTab = SHORTCUT_MAP[e.key]
       if (targetTab) {
         e.preventDefault()
-        setActiveTab(targetTab)
+        switchTab(targetTab)
       }
     }
     window.addEventListener('keydown', handleKey)
     return () => window.removeEventListener('keydown', handleKey)
-  }, [])
+  }, [switchTab])
 
   const handleLogoutSuccess = useCallback(() => {
+    SCU_CACHE.clearAll()
     setIsLoggedIn(false)
     setHasCreds(false)
     setStudentName('')
+    setVisitedTabs({ schedule: true })
+    setSessionEpoch((n) => n + 1)
     setStatusDetail((prev) =>
       prev
         ? {
@@ -174,6 +187,8 @@ function ScuWorkspace() {
       setIsLoggedIn(true)
       setHasCreds(true)
       setStudentName(name || '')
+      setVisitedTabs({ schedule: true })
+      setSessionEpoch((n) => n + 1)
       setActiveTab('schedule')
       checkStatus(6, { silent: true })
     },
@@ -188,7 +203,7 @@ function ScuWorkspace() {
         key={tab.id}
         type="button"
         className={`scu-nav-btn ${active ? 'is-active' : ''}`}
-        onClick={() => setActiveTab(tab.id)}
+        onClick={() => switchTab(tab.id)}
         title={`${tab.label} (快捷键 ${tab.shortcut})`}
         aria-current={active ? 'page' : undefined}
       >
@@ -280,16 +295,54 @@ function ScuWorkspace() {
           />
         </ErrorBoundary>
       ) : (
-        <main key={activeTab}>
-          <ErrorBoundary resetKey={activeTab} title="当前模块渲染异常">
-            {activeTab === 'schedule' && <ScheduleView onRequireLogin={() => setActiveTab('settings')} />}
-            {activeTab === 'grades' && <GradesView onRequireLogin={() => setActiveTab('settings')} />}
-            {activeTab === 'studyPlan' && <StudyPlanView onRequireLogin={() => setActiveTab('settings')} />}
-            {activeTab === 'exams' && <ExamsView onRequireLogin={() => setActiveTab('settings')} />}
-            {activeTab === 'classrooms' && <ClassroomsView onRequireLogin={() => setActiveTab('settings')} />}
-            {activeTab === 'services' && <ServicesView onRequireLogin={() => setActiveTab('settings')} />}
-            {activeTab === 'grab' && <CourseGrabView onRequireLogin={() => setActiveTab('settings')} />}
-          </ErrorBoundary>
+        <main key={sessionEpoch}>
+          {visitedTabs.schedule && (
+            <div style={{ display: activeTab === 'schedule' ? 'block' : 'none' }}>
+              <ErrorBoundary resetKey={`${sessionEpoch}-schedule`} title="课表模块渲染异常">
+                <ScheduleView onRequireLogin={() => setActiveTab('settings')} />
+              </ErrorBoundary>
+            </div>
+          )}
+          {visitedTabs.grades && (
+            <div style={{ display: activeTab === 'grades' ? 'block' : 'none' }}>
+              <ErrorBoundary resetKey={`${sessionEpoch}-grades`} title="成绩模块渲染异常">
+                <GradesView onRequireLogin={() => setActiveTab('settings')} />
+              </ErrorBoundary>
+            </div>
+          )}
+          {visitedTabs.studyPlan && (
+            <div style={{ display: activeTab === 'studyPlan' ? 'block' : 'none' }}>
+              <ErrorBoundary resetKey={`${sessionEpoch}-studyPlan`} title="培养方案模块渲染异常">
+                <StudyPlanView onRequireLogin={() => setActiveTab('settings')} />
+              </ErrorBoundary>
+            </div>
+          )}
+          {visitedTabs.exams && (
+            <div style={{ display: activeTab === 'exams' ? 'block' : 'none' }}>
+              <ErrorBoundary resetKey={`${sessionEpoch}-exams`} title="考试模块渲染异常">
+                <ExamsView onRequireLogin={() => setActiveTab('settings')} />
+              </ErrorBoundary>
+            </div>
+          )}
+          {visitedTabs.classrooms && (
+            <div style={{ display: activeTab === 'classrooms' ? 'block' : 'none' }}>
+              <ErrorBoundary resetKey={`${sessionEpoch}-classrooms`} title="自习室模块渲染异常">
+                <ClassroomsView onRequireLogin={() => setActiveTab('settings')} />
+              </ErrorBoundary>
+            </div>
+          )}
+          {visitedTabs.services && (
+            <div style={{ display: activeTab === 'services' ? 'block' : 'none' }}>
+              <ErrorBoundary resetKey={`${sessionEpoch}-services`} title="微服务模块渲染异常">
+                <ServicesView onRequireLogin={() => setActiveTab('settings')} />
+              </ErrorBoundary>
+            </div>
+          )}
+          {activeTab === 'grab' && (
+            <ErrorBoundary resetKey={`${sessionEpoch}-grab`} title="选课模块渲染异常">
+              <CourseGrabView onRequireLogin={() => setActiveTab('settings')} />
+            </ErrorBoundary>
+          )}
         </main>
       )}
     </div>

@@ -55,19 +55,23 @@ export function ServicesView({ onRequireLogin }) {
   const [subView, setSubView] = useState('hub')
   const [category, setCategory] = useState('all')
 
-  // 仅读取本地缓存用于首页秒显，按需点击子服务再远程拉取（避免并发请求卡顿）
-  const [eleData, setEleData] = useState(() => SCU_CACHE.get('electricity')?.data || null)
-  const [eleUpdated, setEleUpdated] = useState(() => SCU_CACHE.get('electricity')?.updatedAt || '')
+  // 仅读取一次本地缓存用于首页秒显（L1 内存命中零 JSON.parse）
+  const initEle = SCU_CACHE.get('electricity')
+  const initCard = SCU_CACHE.get('wfw_card')
+  const initNet = SCU_CACHE.get('wfw_network')
+
+  const [eleData, setEleData] = useState(() => initEle?.data || null)
+  const [eleUpdated, setEleUpdated] = useState(() => initEle?.updatedAt || '')
   const [eleLoading, setEleLoading] = useState(false)
   const [eleErr, setEleErr] = useState('')
 
-  const [cardData, setCardData] = useState(() => SCU_CACHE.get('wfw_card')?.data || null)
-  const [cardUpdated, setCardUpdated] = useState(() => SCU_CACHE.get('wfw_card')?.updatedAt || '')
+  const [cardData, setCardData] = useState(() => initCard?.data || null)
+  const [cardUpdated, setCardUpdated] = useState(() => initCard?.updatedAt || '')
   const [cardLoading, setCardLoading] = useState(false)
   const [cardErr, setCardErr] = useState('')
 
-  const [netData, setNetData] = useState(() => SCU_CACHE.get('wfw_network')?.data || null)
-  const [netUpdated, setNetUpdated] = useState(() => SCU_CACHE.get('wfw_network')?.updatedAt || '')
+  const [netData, setNetData] = useState(() => initNet?.data || null)
+  const [netUpdated, setNetUpdated] = useState(() => initNet?.updatedAt || '')
   const [netLoading, setNetLoading] = useState(false)
   const [netErr, setNetErr] = useState('')
 
@@ -81,7 +85,7 @@ export function ServicesView({ onRequireLogin }) {
     setEleLoading(true)
     setEleErr('')
     try {
-      const resp = await apiFetch('/api/electricity/status')
+      const resp = await apiFetch(`/api/electricity/status${force ? '?refresh=true' : ''}`)
       if (resp.status === 401) {
         onRequireLogin()
         return false
@@ -89,8 +93,8 @@ export function ServicesView({ onRequireLogin }) {
       const d = await resp.json()
       if (!resp.ok) throw new Error(d.detail || '获取电费失败')
       setEleData(d)
-      SCU_CACHE.set('electricity', d)
-      setEleUpdated(SCU_CACHE.get('electricity')?.updatedAt || '')
+      const saved = SCU_CACHE.set('electricity', d)
+      setEleUpdated(saved?.updatedAt || '')
       return true
     } catch (e) {
       setEleErr(e.message)
@@ -118,8 +122,8 @@ export function ServicesView({ onRequireLogin }) {
       const d = await resp.json()
       if (!resp.ok) throw new Error(d.detail || '获取一卡通失败')
       setCardData(d)
-      SCU_CACHE.set('wfw_card', d)
-      setCardUpdated(SCU_CACHE.get('wfw_card')?.updatedAt || '')
+      const saved = SCU_CACHE.set('wfw_card', d)
+      setCardUpdated(saved?.updatedAt || '')
       return true
     } catch (e) {
       setCardErr(e.message)
@@ -147,8 +151,8 @@ export function ServicesView({ onRequireLogin }) {
       const d = await resp.json()
       if (!resp.ok) throw new Error(d.detail || '获取校园网失败')
       setNetData(d)
-      SCU_CACHE.set('wfw_network', d)
-      setNetUpdated(SCU_CACHE.get('wfw_network')?.updatedAt || '')
+      const saved = SCU_CACHE.set('wfw_network', d)
+      setNetUpdated(saved?.updatedAt || '')
       return true
     } catch (e) {
       setNetErr(e.message)

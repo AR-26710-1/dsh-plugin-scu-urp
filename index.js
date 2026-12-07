@@ -27,29 +27,64 @@ export function apply(ctx, config) {
   const serviceUrl = config?.serviceUrl || 'http://127.0.0.1:48080'
   const autoStart = config?.autoStartServer !== false
 
-  function getAuthToken() {
-    for (const p of [
-      path.resolve(__dirname, 'server', '.auth_secret'),
-      path.resolve(__dirname, '.auth_secret'),
-    ]) {
+  const tokenPaths = [
+    path.resolve(__dirname, 'server', '.auth_secret'),
+    path.resolve(__dirname, '.auth_secret'),
+  ]
+  let cachedAuthToken = ''
+  let cachedAuthPath = ''
+  let cachedAuthMtimeMs = -1
+  let cachedAuthCheckedAt = 0
+  const TOKEN_STAT_COALESCE_MS = 250
+
+  function getAuthToken(forceRefresh = false) {
+    const now = Date.now()
+    if (!forceRefresh && cachedAuthToken && (now - cachedAuthCheckedAt) <= TOKEN_STAT_COALESCE_MS) {
+      return cachedAuthToken
+    }
+    if (!forceRefresh && cachedAuthToken && cachedAuthPath) {
       try {
-        if (fs.existsSync(p)) {
-          const t = fs.readFileSync(p, 'utf-8').trim()
-          if (t) return t
+        const st = fs.statSync(cachedAuthPath)
+        if (st.mtimeMs === cachedAuthMtimeMs) {
+          cachedAuthCheckedAt = now
+          return cachedAuthToken
         }
       } catch (_) {}
     }
-    return ''
+
+    for (const p of tokenPaths) {
+      try {
+        const st = fs.statSync(p)
+        const t = fs.readFileSync(p, 'utf-8').trim()
+        if (t) {
+          cachedAuthToken = t
+          cachedAuthPath = p
+          cachedAuthMtimeMs = st.mtimeMs
+          cachedAuthCheckedAt = now
+          return t
+        }
+      } catch (_) {}
+    }
+    return cachedAuthToken || ''
   }
 
-  function authFetch(url, options = {}) {
+  async function authFetch(url, options = {}) {
     const token = getAuthToken()
     const headers = { ...(options.headers || {}) }
     if (token) {
       headers['X-Auth-Token'] = token
       headers['Authorization'] = `Bearer ${token}`
     }
-    return fetch(url, { ...options, headers })
+    let resp = await fetch(url, { ...options, headers })
+    if (resp.status === 401) {
+      const freshToken = getAuthToken(true)
+      if (freshToken && freshToken !== token) {
+        headers['X-Auth-Token'] = freshToken
+        headers['Authorization'] = `Bearer ${freshToken}`
+        resp = await fetch(url, { ...options, headers })
+      }
+    }
+    return resp
   }
 
   async function isServiceAlive() {

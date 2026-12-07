@@ -1,10 +1,10 @@
 """
-本地 API 访问安全鉴权模块 (Issue #606 + 深度安全边界加固)
+本地 API 访问安全鉴权模块 (Issue #606 + 深度安全边界加固 + 纯 ASGI 高性能中间件)
 功能：
 1. 自动生成与维护本地高熵随机主 Secret Token (.auth_secret)
 2. 精确的受信任本地/桌面 Webview Origin 白名单校验（严禁通配符 * 与 sandbox Origin: null）
 3. 短时效一次性 Ticket 签发与校验（支持 download / sse / pay 作用域，避免 URL 长期泄露主 Token）
-4. FastAPI 权限校验中间件与依赖（Header 仅接受主 Token；Query 同时兼容短时效 Ticket 与主 Token）
+4. 纯 ASGI 零包装鉴权中间件（消除 Starlette BaseHTTPMiddleware 流拷贝与 TaskGroup 开销，显著提升本地吞吐与 SSE 性能）
 5. 严格遵循免鉴权白名单最小化原则（仅放行轻量健康探针、Token 引导端与交互式文档）
 """
 import hmac
@@ -14,15 +14,15 @@ import secrets
 import threading
 import time
 from typing import Any, Dict, Optional, Tuple
+from urllib.parse import parse_qsl
 
 from fastapi import HTTPException, Request, status
-from fastapi.responses import JSONResponse
-from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from path_utils import get_auth_secret_path, get_base_dir
 
 # 免鉴权路径集合 (白名单)
-EXEMPT_PATHS = {
+EXEMPT_PATHS = frozenset({
     "/",
     "/api/status",
     "/api/health",
@@ -32,7 +32,7 @@ EXEMPT_PATHS = {
     "/openapi.json",
     "/favicon.ico",
     "/robots.txt",
-}
+})
 
 # 精确 CORS 与来源隔离正则：
 # 仅放行本地回环地址与受信任的本地桌面宿主/扩展 Webview 协议，绝不放行 "null" 或任意公网域
@@ -65,8 +65,20 @@ TICKET_SCOPE_ALLOWED_PATHS: Dict[str, Tuple[str, ...]] = {
 }
 
 _CACHED_TOKEN: Optional[str] = None
+_CACHED_TOKEN_MTIME_NS: Optional[int] = None
 _TICKET_LOCK = threading.RLock()
 _TICKETS: Dict[str, Dict[str, Any]] = {}
+_NEXT_TICKET_PRUNE_AT: float = 0.0
+
+# 预编码 401 响应体与响应头，热路径零重复 JSON 序列化
+_UNAUTHORIZED_BODY = (
+    b'{"detail":"Unauthorized: \xe7\xbc\xba\xe5\xb0\x91\xe6\x9c\x89\xe6\x95\x88\xe8\xae\xa4\xe8\xaf\x81'
+    b'\xe4\xbb\xa4\xe7\x89\x8c (Missing or invalid X-Auth-Token / Bearer token)"}'
+)
+_UNAUTHORIZED_HEADERS = [
+    (b"content-type", b"application/json"),
+    (b"content-length", str(len(_UNAUTHORIZED_BODY)).encode("ascii")),
+]
 
 
 def is_trusted_origin(origin: Optional[str]) -> bool:
@@ -89,27 +101,37 @@ def get_or_create_secret_token() -> str:
     2. 其次读取 server/.auth_secret 文件内容
     3. 若不存在则安全生成 32 字节 (64 位 hex) 高熵随机字符串并保存
     """
-    global _CACHED_TOKEN
+    global _CACHED_TOKEN, _CACHED_TOKEN_MTIME_NS
 
     env_token = os.environ.get("SCU_AUTH_TOKEN", "").strip()
     if env_token:
         _CACHED_TOKEN = env_token
+        _CACHED_TOKEN_MTIME_NS = None
         return env_token
 
     secret_file = get_auth_secret_path()
-    if secret_file.exists():
-        try:
-            token = secret_file.read_text(encoding="utf-8").strip()
-            if token:
-                _CACHED_TOKEN = token
-                return token
-        except Exception as e:
-            print(f"[AuthSecurity] 读取 .auth_secret 失败: {e}")
+    try:
+        st = os.stat(secret_file)
+        if _CACHED_TOKEN and _CACHED_TOKEN_MTIME_NS == st.st_mtime_ns:
+            return _CACHED_TOKEN
+        token = secret_file.read_text(encoding="utf-8").strip()
+        if token:
+            _CACHED_TOKEN = token
+            _CACHED_TOKEN_MTIME_NS = st.st_mtime_ns
+            return token
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        print(f"[AuthSecurity] 读取 .auth_secret 失败: {e}")
 
     new_token = secrets.token_hex(32)
     try:
         secret_file.parent.mkdir(parents=True, exist_ok=True)
         secret_file.write_text(new_token, encoding="utf-8")
+        try:
+            _CACHED_TOKEN_MTIME_NS = os.stat(secret_file).st_mtime_ns
+        except OSError:
+            _CACHED_TOKEN_MTIME_NS = None
 
         # 兼容性同步：若存在根目录且与 server 目录不同，同步写入根目录供 Node/Host 直接读取
         base_dir = get_base_dir()
@@ -137,28 +159,47 @@ def get_secret_token() -> str:
 
 def verify_token(token: Optional[str]) -> bool:
     """
-    恒定时间验证主 Token，抵御时序侧信道反推攻击
+    恒定时间验证主 Token，抵御时序侧信道反推攻击。
+    未命中时通过 stat mtime 快速判断是否需要重读磁盘，避免高频非法请求打满磁盘 I/O。
     """
     if not token or not isinstance(token, str):
         return False
 
     token_clean = token.strip()
-    expected = get_secret_token()
+    if not token_clean:
+        return False
 
+    expected = get_secret_token()
     if hmac.compare_digest(token_clean, expected):
         return True
 
-    # 若未匹配，重新自磁盘读取一次（应对外部进程更新文件场景）
+    # 仅在环境变量变化或磁盘文件 mtime 变动时才重载磁盘，否则直接返回 False
     reloaded = get_or_create_secret_token()
-    return hmac.compare_digest(token_clean, reloaded)
+    if reloaded != expected:
+        return hmac.compare_digest(token_clean, reloaded)
+    return False
 
 
-def _prune_expired_tickets_locked(now: Optional[float] = None) -> None:
-    """清理内存中已过期的短时效票据（调用方须已持有 _TICKET_LOCK）"""
+def _prune_expired_tickets_locked(now: Optional[float] = None, force: bool = False) -> None:
+    """惰性清理内存中已过期的短时效票据（调用方须已持有 _TICKET_LOCK）"""
+    global _NEXT_TICKET_PRUNE_AT
+    if not _TICKETS:
+        _NEXT_TICKET_PRUNE_AT = 0.0
+        return
     cur = now if now is not None else time.time()
-    expired = [k for k, v in _TICKETS.items() if v.get("expiresAt", 0) <= cur]
+    if not force and _NEXT_TICKET_PRUNE_AT > cur:
+        return
+    expired = []
+    earliest_live = float("inf")
+    for k, v in _TICKETS.items():
+        exp = v.get("expiresAt", 0)
+        if exp <= cur:
+            expired.append(k)
+        elif exp < earliest_live:
+            earliest_live = exp
     for k in expired:
         _TICKETS.pop(k, None)
+    _NEXT_TICKET_PRUNE_AT = earliest_live if earliest_live != float("inf") else 0.0
 
 
 def issue_ticket(
@@ -171,6 +212,7 @@ def issue_ticket(
     - scope: "download" (默认 60s) | "pay" (默认 60s) | "sse" (默认 120s)
     - single_use: 默认一次性消费，用后即焚
     """
+    global _NEXT_TICKET_PRUNE_AT
     norm_scope = (scope or "download").strip().lower()
     if norm_scope not in TICKET_SCOPE_DEFAULT_TTL:
         allowed = ", ".join(sorted(TICKET_SCOPE_DEFAULT_TTL.keys()))
@@ -190,6 +232,8 @@ def issue_ticket(
             "expiresAt": expires_at,
             "singleUse": bool(single_use),
         }
+        if _NEXT_TICKET_PRUNE_AT == 0.0 or expires_at < _NEXT_TICKET_PRUNE_AT:
+            _NEXT_TICKET_PRUNE_AT = expires_at
 
     return {
         "ticket": ticket,
@@ -217,13 +261,13 @@ def verify_and_consume_ticket(ticket: Optional[str], path: str = "") -> bool:
     now = time.time()
 
     with _TICKET_LOCK:
-        _prune_expired_tickets_locked(now)
         record = _TICKETS.get(cleaned)
         if not record:
             return False
 
         if record["expiresAt"] <= now:
             _TICKETS.pop(cleaned, None)
+            _prune_expired_tickets_locked(now)
             return False
 
         scope = record["scope"]
@@ -239,16 +283,18 @@ def verify_and_consume_ticket(ticket: Optional[str], path: str = "") -> bool:
 
 def clear_all_tickets() -> int:
     """清空所有未过期的短时效 Ticket（用于用户退出登录时一并失效）"""
+    global _NEXT_TICKET_PRUNE_AT
     with _TICKET_LOCK:
         count = len(_TICKETS)
         _TICKETS.clear()
+        _NEXT_TICKET_PRUNE_AT = 0.0
         return count
 
 
 def get_active_ticket_count() -> int:
     """返回当前活跃票据数量（便于监控与测试）"""
     with _TICKET_LOCK:
-        _prune_expired_tickets_locked()
+        _prune_expired_tickets_locked(force=True)
         return len(_TICKETS)
 
 
@@ -292,7 +338,7 @@ def is_exempt_path(path: str) -> bool:
     normalized = path.rstrip("/") or "/"
     if normalized in EXEMPT_PATHS:
         return True
-    if any(normalized.startswith(prefix) for prefix in ("/docs", "/redoc", "/openapi.json")):
+    if normalized.startswith(("/docs", "/redoc", "/openapi.json")):
         return True
     return False
 
@@ -309,33 +355,94 @@ async def require_auth_token(request: Request) -> str:
     return token  # type: ignore
 
 
-class SecurityAuthMiddleware(BaseHTTPMiddleware):
-    """全局安全鉴权中间件"""
+def _extract_scope_header_token(headers: list[Tuple[bytes, bytes]]) -> Tuple[Optional[str], str]:
+    """直接从原始 ASGI headers 字节对中提取主 Token 与 Origin，零 Request/Headers 对象分配"""
+    x_token: Optional[str] = None
+    auth_val: Optional[str] = None
+    origin = ""
+    for k, v in headers:
+        kl = k.lower()
+        if kl == b"x-auth-token":
+            x_token = v.decode("latin-1").strip()
+        elif kl == b"authorization":
+            auth_val = v.decode("latin-1").strip()
+        elif kl == b"origin":
+            origin = v.decode("latin-1")
 
-    async def dispatch(self, request: Request, call_next):
+    if x_token:
+        return x_token, origin
+    if auth_val:
+        parts = auth_val.split(None, 1)
+        if len(parts) == 2 and parts[0].lower() == "bearer":
+            return parts[1].strip(), origin
+        if len(parts) == 1:
+            return parts[0].strip(), origin
+    return None, origin
+
+
+def _extract_scope_query_token(query_bytes: bytes) -> Optional[str]:
+    """仅当 query_string 中含 token 字样时才解析，避免热路径无意义解析查询串"""
+    if not query_bytes or b"token" not in query_bytes:
+        return None
+    try:
+        qs = query_bytes.decode("latin-1")
+    except Exception:
+        return None
+    for k, v in parse_qsl(qs, keep_blank_values=False):
+        if k == "token" or k == "auth_token":
+            cleaned = v.strip()
+            if cleaned:
+                return cleaned
+    return None
+
+
+class SecurityAuthMiddleware:
+    """
+    纯 ASGI 全局安全鉴权中间件：
+    相比 BaseHTTPMiddleware，零 TaskGroup / 零请求体流包装 / 零 SSE 缓冲开销。
+    """
+
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
         # 1. 放行 CORS OPTIONS 预检请求
-        if request.method == "OPTIONS":
-            return await call_next(request)
+        method = scope.get("method", "")
+        if method == "OPTIONS":
+            await self.app(scope, receive, send)
+            return
 
-        # 2. 检查免鉴权白名单 (健康探针、Token 引导端与交互式文档)
-        if is_exempt_path(request.url.path):
-            return await call_next(request)
+        # 2. 检查免鉴权白名单
+        path = scope.get("path", "/")
+        if is_exempt_path(path):
+            await self.app(scope, receive, send)
+            return
 
         # 3. 优先校验请求头主 Token
-        header_token = extract_header_token(request)
+        header_token, origin = _extract_scope_header_token(scope.get("headers") or [])
         if header_token:
             if verify_token(header_token):
-                return await call_next(request)
+                await self.app(scope, receive, send)
+                return
         else:
             # 4. Query 参数通道：同时兼容短时效 Ticket 与原有主 Token
-            query_token = extract_query_token(request)
+            query_token = _extract_scope_query_token(scope.get("query_string") or b"")
             if query_token:
-                if verify_token(query_token) or verify_and_consume_ticket(query_token, path=request.url.path):
-                    return await call_next(request)
+                if verify_token(query_token) or verify_and_consume_ticket(query_token, path=path):
+                    await self.app(scope, receive, send)
+                    return
 
-        origin = request.headers.get("origin", "")
-        print(f"[AuthSecurity] 401 拦截: {request.method} {request.url.path} (origin={origin!r})", flush=True)
-        return JSONResponse(
-            status_code=401,
-            content={"detail": "Unauthorized: 缺少有效认证令牌 (Missing or invalid X-Auth-Token / Bearer token)"},
-        )
+        print(f"[AuthSecurity] 401 拦截: {method} {path} (origin={origin!r})", flush=True)
+        await send({
+            "type": "http.response.start",
+            "status": 401,
+            "headers": _UNAUTHORIZED_HEADERS,
+        })
+        await send({
+            "type": "http.response.body",
+            "body": _UNAUTHORIZED_BODY,
+        })
