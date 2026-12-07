@@ -60,7 +60,16 @@ class TestSecurityRemediations(unittest.TestCase):
 
         r_status = self.client.get("/api/status")
         self.assertEqual(r_status.status_code, 200)
-        self.assertEqual(r_status.json().get("status"), "online")
+        status_anon = r_status.json()
+        self.assertEqual(status_anon.get("status"), "online")
+        self.assertFalse(status_anon.get("authenticated"))
+        self.assertNotIn("username", status_anon)
+        self.assertNotIn("studentName", status_anon)
+
+        # 携带有效主令牌时 /api/status 返回完整状态
+        r_status_auth = self.client.get("/api/status", headers=self.headers_x_token)
+        self.assertEqual(r_status_auth.status_code, 200)
+        self.assertTrue(r_status_auth.json().get("authenticated"))
 
         r_health = self.client.get("/api/health")
         self.assertEqual(r_health.status_code, 200)
@@ -154,27 +163,64 @@ class TestSecurityRemediations(unittest.TestCase):
         self.assertIn("学号或密码不能为空", r_empty.json().get("detail", ""))
 
     def test_06_auth_token_origin_isolation(self):
-        """测试 6: /api/auth/token 来源防护（阻断外部网站与 sandbox Origin: null）"""
-        r_evil = self.client.get("/api/auth/token", headers={"Origin": "https://malicious-attacker-site.com"})
-        self.assertEqual(r_evil.status_code, 403, "严重安全漏洞：外部恶意网站竟能读取本地 Secret Token！")
+        """测试 6: 通用令牌接口停用 + 受信客户端绑定令牌交付（彻底阻断其他本机进程获取通用凭据）"""
+        # 1. 无论外部恶意网站、Origin: null、本地网站还是无 Origin 的其他本机进程，均无法通过 GET /api/auth/token 获取通用凭据
+        for hdrs in (
+            {"Origin": "https://malicious-attacker-site.com"},
+            {"Origin": "null"},
+            {"Origin": "http://localhost.evil.com"},
+            {"Origin": "http://localhost:3000"},
+            {},
+        ):
+            r = self.client.get("/api/auth/token", headers=hdrs)
+            self.assertEqual(r.status_code, 403, f"GET /api/auth/token 必须拦截未绑定请求: {hdrs}")
+            self.assertNotIn(self.valid_token, r.text)
 
-        # 防御 sandbox iframe 跨站窃取：Origin: null 必须返回 403
-        r_null = self.client.get("/api/auth/token", headers={"Origin": "null"})
-        self.assertEqual(r_null.status_code, 403, "严重安全漏洞：Origin: null 未被阻断！")
+        # 2. 其他本机进程直接调用 POST /api/auth/client-token（无主密钥）必须被 401 拦截
+        r_unauth_issue = self.client.post(
+            "/api/auth/client-token",
+            json={"clientId": "rogue_process_01", "origin": "http://localhost:3000"},
+        )
+        self.assertEqual(r_unauth_issue.status_code, 401)
 
-        # 防御前缀欺骗绕过
-        r_spoof = self.client.get("/api/auth/token", headers={"Origin": "http://localhost.evil.com"})
-        self.assertEqual(r_spoof.status_code, 403)
+        # 3. 受信宿主持主密钥为受信客户端签发绑定 (clientId, origin) 的短期 cli_* 令牌
+        r_issue = self.client.post(
+            "/api/auth/client-token",
+            json={"clientId": "dsh_trusted_ui_01", "origin": "http://localhost:3000"},
+            headers=self.headers_x_token,
+        )
+        self.assertEqual(r_issue.status_code, 200)
+        cli_tok = r_issue.json().get("token", "")
+        self.assertTrue(cli_tok.startswith("cli_"))
+        self.assertNotEqual(cli_tok, self.valid_token)
 
-        # 本地可信回环请求
-        r_local = self.client.get("/api/auth/token", headers={"Origin": "http://localhost:3000"})
-        self.assertEqual(r_local.status_code, 200)
-        self.assertEqual(r_local.json().get("token"), self.valid_token)
+        # 4. 绑定客户端在匹配 Origin + X-Client-Id 下正常访问业务接口
+        r_ok = self.client.get(
+            "/api/auth/saved-credentials",
+            headers={
+                "X-Auth-Token": cli_tok,
+                "X-Client-Id": "dsh_trusted_ui_01",
+                "Origin": "http://localhost:3000",
+            },
+        )
+        self.assertEqual(r_ok.status_code, 200)
 
-        # 无 Origin 的本地客户端 (如 Node.js / CLI 脚本 / TestClient)
-        r_no_origin = self.client.get("/api/auth/token")
-        self.assertEqual(r_no_origin.status_code, 200)
-        self.assertEqual(r_no_origin.json().get("token"), self.valid_token)
+        # 5. 其他本机进程（无 Origin）或不同 Origin 即使拿到 cli_* 令牌也无法复用
+        r_stolen_no_origin = self.client.get(
+            "/api/auth/saved-credentials",
+            headers={"X-Auth-Token": cli_tok, "X-Client-Id": "dsh_trusted_ui_01"},
+        )
+        self.assertEqual(r_stolen_no_origin.status_code, 401)
+
+        r_stolen_diff_origin = self.client.get(
+            "/api/auth/saved-credentials",
+            headers={
+                "X-Auth-Token": cli_tok,
+                "X-Client-Id": "dsh_trusted_ui_01",
+                "Origin": "http://localhost:8888",
+            },
+        )
+        self.assertEqual(r_stolen_diff_origin.status_code, 401)
 
     def test_07_cors_options_preflight(self):
         """测试 7: CORS OPTIONS 预检仅放行可信源且不返回 allow_credentials=true"""

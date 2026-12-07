@@ -1,28 +1,178 @@
 export const SERVICE_URL = 'http://127.0.0.1:48080'
 
+const CLIENT_ID_STORAGE_KEY = 'scu_urp_trusted_client_id'
+let dshClientCtx = null
+let cachedClientId = ''
 let cachedToken = ''
+let cachedTokenExpiresAt = 0
 let tokenPromise = null
 const inflightGetMap = new Map()
 
+/**
+ * 绑定 DSH 客户端上下文（供受信宿主信道签发绑定客户端令牌使用）
+ */
+export function bindDshClientContext(ctx) {
+  dshClientCtx = ctx || null
+}
+
+/**
+ * 获取或生成当前受信前端实例唯一标识 (clientId)
+ */
+export function getClientId() {
+  if (cachedClientId) return cachedClientId
+  try {
+    const existing = window.sessionStorage?.getItem(CLIENT_ID_STORAGE_KEY)
+    if (existing && /^[a-zA-Z0-9._\-:]{4,128}$/.test(existing)) {
+      cachedClientId = existing
+      return cachedClientId
+    }
+  } catch {}
+
+  let rand = ''
+  try {
+    if (window.crypto?.getRandomValues) {
+      const buf = new Uint8Array(12)
+      window.crypto.getRandomValues(buf)
+      rand = Array.from(buf, (b) => b.toString(16).padStart(2, '0')).join('')
+    }
+  } catch {}
+  if (!rand) {
+    rand = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}`
+  }
+  cachedClientId = `dsh_cli_${rand}`
+  try {
+    window.sessionStorage?.setItem(CLIENT_ID_STORAGE_KEY, cachedClientId)
+  } catch {}
+  return cachedClientId
+}
+
+export function clearAuthTokenCache() {
+  cachedToken = ''
+  cachedTokenExpiresAt = 0
+}
+
+function getCurrentOrigin() {
+  try {
+    const orig = window?.location?.origin
+    if (orig && orig !== 'null') return orig
+  } catch {}
+  return ''
+}
+
+function storeClientToken(token, expiresInSec = 1800, expiresAtSec = 0) {
+  if (!token) return ''
+  cachedToken = token
+  const nowMs = Date.now()
+  if (expiresAtSec > 0) {
+    cachedTokenExpiresAt = expiresAtSec * 1000
+  } else {
+    cachedTokenExpiresAt = nowMs + Math.max(60, Number(expiresInSec) || 1800) * 1000
+  }
+  return cachedToken
+}
+
+async function requestTokenViaDshRemote(clientId, origin) {
+  const remote = dshClientCtx?.get?.('remote') || dshClientCtx?.remote
+  const exec = remote?.commands?.execute
+  if (typeof exec !== 'function') return ''
+  try {
+    const res = await exec.call(remote.commands, 'scu-urp.issueClientToken', {
+      clientId,
+      origin,
+    })
+    if (res?.success && res?.token) {
+      return storeClientToken(res.token, res.expiresIn, res.expiresAt)
+    }
+  } catch (e) {
+    console.warn('[SCU-URP] 经 DSH Remote Command 申请客户端绑定令牌失败:', e?.message || e)
+  }
+  return ''
+}
+
+async function requestTokenViaSameOriginHost(clientId, origin) {
+  if (!origin || !/^https?:\/\//i.test(origin)) return ''
+  try {
+    const res = await window.fetch(`${origin}/api/scu-urp/client-token`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-DSH-Plugin': 'dsh-plugin-scu-urp',
+        'X-Client-Id': clientId,
+      },
+      body: JSON.stringify({ clientId, origin }),
+    })
+    if (res.ok) {
+      const d = await res.json().catch(() => null)
+      if (d?.success && d?.token) {
+        return storeClientToken(d.token, d.expiresIn, d.expiresAt)
+      }
+    }
+  } catch (_) {}
+  return ''
+}
+
+async function requestTokenViaBootstrapGrant(clientId) {
+  let grant = ''
+  try {
+    grant = typeof window !== 'undefined' ? String(window.__SCU_URP_BOOTSTRAP_GRANT__ || '').trim() : ''
+    if (grant && typeof window !== 'undefined') {
+      delete window.__SCU_URP_BOOTSTRAP_GRANT__
+    }
+  } catch {}
+  if (!grant) return ''
+  try {
+    const res = await window.fetch(`${SERVICE_URL}/api/auth/token/exchange`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Client-Id': clientId,
+      },
+      body: JSON.stringify({ grant, clientId }),
+    })
+    if (res.ok) {
+      const d = await res.json().catch(() => null)
+      if (d?.success && d?.token) {
+        return storeClientToken(d.token, d.expiresIn, d.expiresAt)
+      }
+    }
+  } catch (_) {}
+  return ''
+}
+
+/**
+ * 仅通过受信宿主信道获取绑定到当前 (clientId, origin) 的短期客户端会话令牌 (`cli_*`)
+ * 彻底移除无鉴权拉取本地通用主密钥的逻辑，防止其他本机进程窃取凭据
+ */
 export async function getAuthToken(forceRefresh = false) {
-  if (cachedToken && !forceRefresh) return cachedToken
+  const now = Date.now()
+  // 距离过期 > 60 秒时直接复用内存绑定令牌
+  if (cachedToken && !forceRefresh && (cachedTokenExpiresAt === 0 || now < cachedTokenExpiresAt - 60000)) {
+    return cachedToken
+  }
   if (tokenPromise && !forceRefresh) return tokenPromise
 
   tokenPromise = (async () => {
+    const clientId = getClientId()
+    const origin = getCurrentOrigin()
+    if (!origin) {
+      console.warn('[SCU-URP] 当前页面缺少受信任 Origin，拒绝申请绑定客户端令牌')
+      return ''
+    }
+
     for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const res = await window.fetch(`${SERVICE_URL}/api/auth/token`)
-        if (res.ok) {
-          const d = await res.json()
-          if (d?.token) {
-            cachedToken = d.token
-            return cachedToken
-          }
-        } else if (res.status === 403) {
-          console.warn('[SCU-URP] 获取鉴权令牌被拒绝 (403)，Origin:', window?.location?.origin)
-          break
-        }
-      } catch (_) {}
+      // 信道 1：DSH Cordis Remote Command（宿主认证 RPC 信道）
+      const viaRemote = await requestTokenViaDshRemote(clientId, origin)
+      if (viaRemote) return viaRemote
+
+      // 信道 2：DSH 宿主同源 WebServer 代理端点
+      const viaHostHttp = await requestTokenViaSameOriginHost(clientId, origin)
+      if (viaHostHttp) return viaHostHttp
+
+      // 信道 3：宿主预注入的一次性引导码兑换（用后即焚）
+      const viaGrant = await requestTokenViaBootstrapGrant(clientId)
+      if (viaGrant) return viaGrant
+
       if (attempt === 0) await new Promise((r) => setTimeout(r, 250))
     }
     return ''
@@ -36,10 +186,10 @@ export async function getAuthToken(forceRefresh = false) {
 export async function apiFetch(path, options = {}) {
   const url = path.startsWith('http') ? path : `${SERVICE_URL}${path}`
   const method = (options.method || 'GET').toUpperCase()
-  const isTokenEndpoint = url.includes('/api/auth/token') || url.includes('/api/health')
+  const isPublicEndpoint = url.includes('/api/health') || url.includes('/api/auth/token/exchange')
 
   // 对无自定义 AbortSignal 的幂等 GET 请求做并发去重，防止多视图/组件同时打重复 HTTP 请求
-  const canDedupe = method === 'GET' && !options.signal && !options._noDedupe && !isTokenEndpoint
+  const canDedupe = method === 'GET' && !options.signal && !options._noDedupe && !isPublicEndpoint
   if (canDedupe && inflightGetMap.has(url)) {
     const sharedResp = await inflightGetMap.get(url)
     return sharedResp.clone()
@@ -47,7 +197,9 @@ export async function apiFetch(path, options = {}) {
 
   const doRequest = async () => {
     const headers = new Headers(options.headers || {})
-    if (!isTokenEndpoint) {
+    if (!isPublicEndpoint) {
+      const clientId = getClientId()
+      headers.set('X-Client-Id', clientId)
       const token = await getAuthToken()
       if (token) {
         headers.set('X-Auth-Token', token)
@@ -57,12 +209,14 @@ export async function apiFetch(path, options = {}) {
 
     let resp = await window.fetch(url, { ...options, headers })
 
-    // 如果本地服务重启导致密钥轮换，自动重新拉取一次 token 并重试
-    if (resp.status === 401 && !isTokenEndpoint && !options._retried) {
+    // 如果客户端绑定令牌过期或本地服务重启，自动通过受信宿主重新签发并重试一次
+    if (resp.status === 401 && !isPublicEndpoint && !options._retried) {
       const bodyClone = await resp.clone().json().catch(() => null)
       if (bodyClone?.detail?.includes('Token') || bodyClone?.detail?.includes('Unauthorized')) {
+        clearAuthTokenCache()
         const freshToken = await getAuthToken(true)
         if (freshToken) {
+          headers.set('X-Client-Id', getClientId())
           headers.set('X-Auth-Token', freshToken)
           headers.set('Authorization', `Bearer ${freshToken}`)
           resp = await window.fetch(url, { ...options, headers, _retried: true })
@@ -86,8 +240,8 @@ export async function apiFetch(path, options = {}) {
 }
 
 /**
- * 申请短时效作用域票据（供 SSE / 支付收银台 / 下载等 URL 参数场景使用）
- * 若后端尚未启用票据接口或请求失败，自动安全回退到主 Token
+ * 申请短时效一次性作用域票据（供 SSE / 支付收银台 / 下载等 URL 参数场景使用）
+ * 安全加固：严禁在失败时回退返回长期会话令牌，避免令牌进入 URL
  */
 export async function getAuthTicket(scope = 'download') {
   try {
@@ -98,11 +252,11 @@ export async function getAuthTicket(scope = 'download') {
     })
     if (resp.ok) {
       const data = await resp.json().catch(() => null)
-      const ticket = data?.ticket || data?.token
+      const ticket = data?.ticket
       if (ticket) return ticket
     }
   } catch {}
-  return getAuthToken()
+  return ''
 }
 
 export async function apiJson(path, options = {}) {

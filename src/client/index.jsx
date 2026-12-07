@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react'
-import { apiFetch, SCU_CACHE } from './api.js'
+import { apiFetch, bindDshClientContext, clearAuthTokenCache, SCU_CACHE } from './api.js'
 import { SCU_CSS_TEXT } from './styles.js'
 import { ErrorBoundary, ToastProvider } from './components/UiPrimitives.jsx'
 import {
@@ -161,6 +161,7 @@ function ScuWorkspace() {
 
   const handleLogoutSuccess = useCallback(() => {
     SCU_CACHE.clearAll()
+    clearAuthTokenCache()
     setIsLoggedIn(false)
     setHasCreds(false)
     setStudentName('')
@@ -365,6 +366,11 @@ function ScuMainView() {
 export default {
   inject: ['slots'],
   apply(ctx) {
+    bindDshClientContext(ctx)
+    if (typeof ctx.effect === 'function') {
+      ctx.effect(() => () => bindDshClientContext(null))
+    }
+
     ctx.slots.inject('main', () =>
       ctx.slots.register(
         {

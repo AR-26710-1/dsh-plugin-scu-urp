@@ -12,7 +12,7 @@ from typing import Any, Callable, Dict, List, Optional
 from fastapi import HTTPException
 
 from auth_hub import auth_hub
-from auth_security import clear_all_tickets
+from auth_security import clear_all_client_tokens, clear_all_tickets
 from course_grabber import grabber_manager
 from crypto_store import CredentialStore
 from ele_client import ele_client
@@ -440,4 +440,5 @@ def logout_all_sessions() -> None:
         wfw_client.clear_state()
         clear_recharge_orders()
         clear_all_tickets()
+        clear_all_client_tokens()
         _last_ele_auth_at = 0.0

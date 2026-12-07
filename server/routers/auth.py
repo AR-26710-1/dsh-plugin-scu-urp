@@ -11,11 +11,14 @@ from pydantic import BaseModel
 
 import state
 from auth_security import (
+    exchange_client_grant,
     extract_header_token,
     extract_query_token,
-    get_secret_token,
-    is_trusted_origin,
+    issue_client_grant,
+    issue_client_token,
     issue_ticket,
+    verify_client_token,
+    verify_request_session,
     verify_token,
 )
 
@@ -33,6 +36,18 @@ class LoginRequest(BaseModel):
 
 class TicketRequest(BaseModel):
     scope: str = "download"  # "download" | "sse" | "pay"
+    ttlSeconds: Optional[int] = None
+
+
+class ClientTokenRequest(BaseModel):
+    clientId: str
+    origin: str
+    ttlSeconds: Optional[int] = None
+
+
+class ClientGrantExchangeRequest(BaseModel):
+    grant: str
+    clientId: Optional[str] = None
     ttlSeconds: Optional[int] = None
 
 
@@ -60,26 +75,95 @@ def shutdown_service():
 
 
 @router.get("/api/auth/token")
-async def get_auth_token_endpoint(request: Request):
+async def get_auth_token_endpoint():
     """
-    本地客户端鉴权 Token 引导获取端点 (免鉴权，严格来源隔离)：
-    - 无 Origin 头的同机本地进程 (Node/CLI/TestClient) 放行
-    - 有 Origin 头时严格校验受信任本地/桌面 Webview 白名单，坚决拦截 'null' 与第三方网站跨站窃取
+    通用主令牌免鉴权引导端点已彻底下线（防同机其他进程窃取通用凭据）：
+    - 宿主主密钥 (Master Token) 仅通过父子进程环境变量或受保护磁盘密钥由 Host 持有，绝不通过 HTTP 公开下发
+    - 受信前端须由宿主通过 POST /api/auth/client-token 或一次性引导码 POST /api/auth/token/exchange 获取绑定 (clientId, origin) 的短期客户端令牌
     """
-    client_host = request.client.host if request.client else ""
+    raise HTTPException(
+        status_code=403,
+        detail="Forbidden: 通用主令牌引导接口已停用，请通过受信宿主签发绑定客户端会话令牌 (POST /api/auth/client-token)",
+    )
+
+
+@router.post("/api/auth/client-token")
+async def issue_client_token_endpoint(
+    request: Request,
+    payload: ClientTokenRequest,
+):
+    """
+    签发绑定到特定受信客户端 (clientId + origin) 的短期会话令牌 (`cli_*`)。
+    安全门禁：仅允许持有有效宿主主密钥 (Master Token) 的受信 Host 进程调用，禁止 cli_* 或未鉴权进程调用。
+    """
+    header_token = extract_header_token(request)
+    if not verify_token(header_token):
+        raise HTTPException(
+            status_code=401,
+            detail="Unauthorized: 仅允许受信宿主使用主密钥签发客户端绑定令牌",
+        )
+    try:
+        info = issue_client_token(
+            client_id=payload.clientId,
+            origin=payload.origin,
+            ttl_seconds=payload.ttlSeconds,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+
+    return {"success": True, **info}
+
+
+@router.post("/api/auth/client-grant")
+async def issue_client_grant_endpoint(
+    request: Request,
+    payload: ClientTokenRequest,
+):
+    """
+    由受信宿主预签发绑定 (clientId + origin) 的 60s 一次性客户端引导码 (`gnt_*`)。
+    仅接受有效宿主主密钥 (Master Token)。
+    """
+    header_token = extract_header_token(request)
+    if not verify_token(header_token):
+        raise HTTPException(
+            status_code=401,
+            detail="Unauthorized: 仅允许受信宿主使用主密钥签发客户端引导码",
+        )
+    try:
+        info = issue_client_grant(
+            client_id=payload.clientId,
+            origin=payload.origin,
+            ttl_seconds=payload.ttlSeconds,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+
+    return {"success": True, **info}
+
+
+@router.post("/api/auth/token/exchange")
+async def exchange_client_grant_endpoint(
+    request: Request,
+    payload: ClientGrantExchangeRequest,
+):
+    """
+    受信客户端凭宿主颁发的一次性引导码 (`gnt_*`)、精确 Origin 与 X-Client-Id 兑换绑定客户端会话令牌 (`cli_*`)。
+    无 Origin 的本机进程、错误 Origin、错误 clientId 或重放引导码一律拒绝。
+    """
     origin = request.headers.get("origin")
-
-    if origin is not None and origin != "":
-        if not is_trusted_origin(origin):
-            raise HTTPException(
-                status_code=403,
-                detail=f"Forbidden: 仅允许本地可信源请求此接口 (origin={origin})",
-            )
-
-    if client_host and client_host not in ("127.0.0.1", "::1", "localhost", "testclient"):
-        raise HTTPException(status_code=403, detail="Forbidden: 仅允许本地回环地址请求此接口")
-
-    return {"token": get_secret_token()}
+    client_id = (request.headers.get("x-client-id") or payload.clientId or "").strip()
+    exchanged = exchange_client_grant(
+        grant=payload.grant,
+        client_id=client_id,
+        origin=origin,
+        ttl_seconds=payload.ttlSeconds,
+    )
+    if not exchanged:
+        raise HTTPException(
+            status_code=403,
+            detail="Forbidden: 一次性引导码无效、已过期，或与当前客户端标识/Origin 不匹配",
+        )
+    return {"success": True, **exchanged}
 
 
 @router.post("/api/auth/ticket")
@@ -88,15 +172,29 @@ async def issue_auth_ticket_endpoint(
     payload: Optional[TicketRequest] = Body(default=None),
 ):
     """
-    短时效一次性 Ticket 签发端点（仅接受有效主 Token 鉴权，禁止用 Ticket 续签 Ticket）：
-    - scope="download" | "pay": 默认 60 秒有效
-    - scope="sse": 默认 120 秒有效
+    短时效一次性 Ticket 签发端点：
+    - 接受有效主 Token（Host）或有效绑定客户端令牌 `cli_*`（须同时校验 X-Client-Id 与 Origin）
+    - 严禁用 Ticket 续签 Ticket
     """
-    token = extract_header_token(request) or extract_query_token(request)
-    if not verify_token(token):
+    header_token = extract_header_token(request)
+    query_token = extract_query_token(request)
+    authorized = False
+    if header_token:
+        if verify_token(header_token):
+            authorized = True
+        elif header_token.startswith("cli_") and verify_client_token(
+            header_token,
+            client_id=request.headers.get("x-client-id"),
+            origin=request.headers.get("origin"),
+        ):
+            authorized = True
+    elif query_token and verify_token(query_token):
+        authorized = True
+
+    if not authorized:
         raise HTTPException(
             status_code=401,
-            detail="Unauthorized: 签发短时效 Ticket 必须提供有效主 Token",
+            detail="Unauthorized: 签发短时效 Ticket 必须提供有效主 Token 或已绑定客户端令牌",
         )
 
     req = payload or TicketRequest()
@@ -112,8 +210,20 @@ async def issue_auth_ticket_endpoint(
 
 
 @router.get("/api/status")
-async def get_status():
-    """获取当前服务与各子系统登录状态（命中内存凭据缓存，零磁盘解密与零线程池调度）"""
+async def get_status(request: Request):
+    """
+    获取当前服务与各子系统登录状态：
+    - 未鉴权调用仅返回最小公共健康态 (status / version)，严禁向陌生本机进程泄露学号与姓名
+    - 携带有效主 Token 或已绑定客户端令牌时返回完整登录态与用户身份
+    """
+    authed, auth_kind = verify_request_session(request)
+    if not authed:
+        return {
+            "status": "online",
+            "version": state.APP_VERSION,
+            "authenticated": False,
+        }
+
     creds = state.cred_store.load_credentials()
     has_saved_creds = bool(creds and (creds.get("username") or creds.get("cookies")))
     auth_type = creds.get("authType", "unified_sso") if creds else "unified_sso"
@@ -121,6 +231,8 @@ async def get_status():
     return {
         "status": "online",
         "version": state.APP_VERSION,
+        "authenticated": True,
+        "authMode": auth_kind,
         "hasCredentials": has_saved_creds,
         "authType": auth_type,
         "username": state.client.username if has_saved_creds else "",

@@ -41,6 +41,7 @@ import ele_history
 import state
 from auth_security import (
     clear_all_tickets,
+    get_active_client_token_count,
     get_active_ticket_count,
     get_secret_token,
     is_trusted_origin,
@@ -114,7 +115,7 @@ class TestBackendOptimizations(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.json().get("version"), "2.2.0")
 
-    # ================== 2. CORS 与 Origin: null 隔离 ==================
+    # ================== 2. CORS、通用令牌端点下线与受信客户端绑定令牌交付 ==================
     def test_02_cors_and_trusted_origins(self):
         trusted_origins = [
             "http://localhost",
@@ -131,11 +132,27 @@ class TestBackendOptimizations(unittest.TestCase):
             "electron://renderer",
             "chrome-extension://abcdefghijklmnop",
         ]
-        for orig in trusted_origins:
-            self.assertTrue(is_trusted_origin(orig), f"应允许受信任来源: {orig}")
-            r_tok = self.client.get("/api/auth/token", headers={"Origin": orig})
-            self.assertEqual(r_tok.status_code, 200, f"受信任来源 {orig} 获取 token 失败")
+        # 1. GET /api/auth/token 必须对所有无鉴权请求（含无 Origin 本机进程与任意可信/不可信 Origin）一律返回 403，绝不泄露主令牌
+        for orig in [None, "", "null", "https://evil.com", "http://localhost:3000", "dsh://app"]:
+            hdrs = {"Origin": orig} if orig is not None else {}
+            r_legacy = self.client.get("/api/auth/token", headers=hdrs)
+            self.assertEqual(r_legacy.status_code, 403, f"通用令牌接口必须拒绝直接领取 (origin={orig!r})")
+            self.assertNotIn(self.master_token, r_legacy.text)
 
+        # 2. 受信任来源可由受信宿主 (持 Master Token) 签发绑定 (clientId, origin) 的短期 cli_* 令牌
+        for idx, orig in enumerate(trusted_origins):
+            self.assertTrue(is_trusted_origin(orig), f"应允许受信任来源: {orig}")
+            r_cli = self.client.post(
+                "/api/auth/client-token",
+                json={"clientId": f"dsh_cli_test_{idx}", "origin": orig},
+                headers=self.auth_headers,
+            )
+            self.assertEqual(r_cli.status_code, 200, f"宿主为受信任来源 {orig} 签发绑定令牌失败")
+            cli_data = r_cli.json()
+            self.assertTrue(cli_data["token"].startswith("cli_"))
+            self.assertNotEqual(cli_data["token"], self.master_token)
+
+        # 3. 非受信任来源即便由宿主请求签发也必须被 403 拦截
         untrusted_origins = [
             "null",
             "NULL",
@@ -147,15 +164,106 @@ class TestBackendOptimizations(unittest.TestCase):
         ]
         for orig in untrusted_origins:
             self.assertFalse(is_trusted_origin(orig), f"不应允许非可信来源: {orig}")
-            r_tok = self.client.get("/api/auth/token", headers={"Origin": orig})
-            self.assertEqual(r_tok.status_code, 403, f"非可信来源 {orig} 必须返回 403")
+            r_bad = self.client.post(
+                "/api/auth/client-token",
+                json={"clientId": "dsh_cli_bad_orig", "origin": orig},
+                headers=self.auth_headers,
+            )
+            self.assertEqual(r_bad.status_code, 403, f"非可信来源 {orig} 签发客户端令牌必须返回 403")
+
+        # 4. 验证绑定客户端令牌的严格四重边界（Origin / X-Client-Id / 不可用于 Host-Only / 不可经 Query 传递）
+        r_bound = self.client.post(
+            "/api/auth/client-token",
+            json={"clientId": "dsh_cli_bound_01", "origin": "dsh://app", "ttlSeconds": 600},
+            headers=self.auth_headers,
+        )
+        self.assertEqual(r_bound.status_code, 200)
+        cli_tok = r_bound.json()["token"]
+
+        # 合法绑定客户端可访问普通业务接口与签发 Ticket
+        valid_cli_hdrs = {"X-Auth-Token": cli_tok, "X-Client-Id": "dsh_cli_bound_01", "Origin": "dsh://app"}
+        self.assertEqual(self.client.get("/api/todos", headers=valid_cli_hdrs).status_code, 200)
+        self.assertEqual(self.client.post("/api/auth/ticket", json={"scope": "sse"}, headers=valid_cli_hdrs).status_code, 200)
+
+        # 模拟其他本机进程（无 Origin）盗用 cli_* -> 必须 401
+        self.assertEqual(
+            self.client.get("/api/todos", headers={"X-Auth-Token": cli_tok, "X-Client-Id": "dsh_cli_bound_01"}).status_code,
+            401,
+        )
+        # 模拟其他本地网页（不同 Origin）盗用 cli_* -> 必须 401
+        self.assertEqual(
+            self.client.get("/api/todos", headers={"X-Auth-Token": cli_tok, "X-Client-Id": "dsh_cli_bound_01", "Origin": "http://localhost:9999"}).status_code,
+            401,
+        )
+        # 错误或缺失 X-Client-Id -> 必须 401
+        self.assertEqual(
+            self.client.get("/api/todos", headers={"X-Auth-Token": cli_tok, "X-Client-Id": "other_client", "Origin": "dsh://app"}).status_code,
+            401,
+        )
+        # 通过 URL query 传 cli_* -> 必须 401
+        self.assertEqual(self.client.get(f"/api/todos?token={cli_tok}", headers={"Origin": "dsh://app"}).status_code, 401)
+        # 越权访问 Host-Only 接口 -> 必须 403
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/client-token",
+                json={"clientId": "dsh_cli_evil", "origin": "dsh://app"},
+                headers=valid_cli_hdrs,
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/client-grant",
+                json={"clientId": "dsh_cli_evil", "origin": "dsh://app"},
+                headers=valid_cli_hdrs,
+            ).status_code,
+            403,
+        )
+
+        # 5. 验证一次性引导码 (POST /api/auth/client-grant -> POST /api/auth/token/exchange)
+        r_grant = self.client.post(
+            "/api/auth/client-grant",
+            json={"clientId": "dsh_cli_grant_01", "origin": "http://localhost:5173"},
+            headers=self.auth_headers,
+        )
+        self.assertEqual(r_grant.status_code, 200)
+        grant_code = r_grant.json()["grant"]
+        self.assertTrue(grant_code.startswith("gnt_"))
+
+        # 无 Origin 或错误 Origin 兑换失败且不泄露令牌
+        self.assertEqual(
+            self.client.post("/api/auth/token/exchange", json={"grant": grant_code, "clientId": "dsh_cli_grant_01"}).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/token/exchange",
+                json={"grant": grant_code, "clientId": "dsh_cli_grant_01"},
+                headers={"Origin": "http://localhost:9999", "X-Client-Id": "dsh_cli_grant_01"},
+            ).status_code,
+            403,
+        )
+        # 匹配 (grant, clientId, Origin) 首次成功，重放被拒
+        r_ex = self.client.post(
+            "/api/auth/token/exchange",
+            json={"grant": grant_code, "clientId": "dsh_cli_grant_01"},
+            headers={"Origin": "http://localhost:5173", "X-Client-Id": "dsh_cli_grant_01"},
+        )
+        self.assertEqual(r_ex.status_code, 200)
+        self.assertTrue(r_ex.json()["token"].startswith("cli_"))
+        r_ex_replay = self.client.post(
+            "/api/auth/token/exchange",
+            json={"grant": grant_code, "clientId": "dsh_cli_grant_01"},
+            headers={"Origin": "http://localhost:5173", "X-Client-Id": "dsh_cli_grant_01"},
+        )
+        self.assertEqual(r_ex_replay.status_code, 403)
 
         r_pre = self.client.options(
             "/api/todos",
             headers={
                 "Origin": "dsh://app",
                 "Access-Control-Request-Method": "GET",
-                "Access-Control-Request-Headers": "x-auth-token",
+                "Access-Control-Request-Headers": "x-auth-token, x-client-id",
             },
         )
         self.assertEqual(r_pre.status_code, 200)
@@ -371,7 +479,14 @@ class TestBackendOptimizations(unittest.TestCase):
 
         state.save_recharge_order("ORD_LOGOUT", {"orderNo": "ORD_LOGOUT"})
         issue_ticket(scope="pay")
+        r_cli = self.client.post(
+            "/api/auth/client-token",
+            json={"clientId": "dsh_cli_logout", "origin": "dsh://app"},
+            headers=self.auth_headers,
+        )
+        self.assertEqual(r_cli.status_code, 200)
         self.assertGreater(get_active_ticket_count(), 0)
+        self.assertGreater(get_active_client_token_count(), 0)
 
         r = self.client.post("/api/logout", headers=self.auth_headers)
         self.assertEqual(r.status_code, 200)
@@ -388,6 +503,7 @@ class TestBackendOptimizations(unittest.TestCase):
         self.assertEqual(state.wfw_client._last_verified_at, 0.0)
         self.assertEqual(len(state.RECHARGE_ORDERS), 0)
         self.assertEqual(get_active_ticket_count(), 0)
+        self.assertEqual(get_active_client_token_count(), 0)
 
     # ================== 7. 日历动态提醒、RFC 5545 转义与自定义排课合并导出 ==================
     def test_07_calendar_exporter_and_post_custom_export(self):

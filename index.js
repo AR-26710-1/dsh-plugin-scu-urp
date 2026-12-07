@@ -5,11 +5,14 @@
  */
 
 import { spawn } from 'node:child_process'
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const TRUSTED_CLIENT_ORIGIN_RE = /^(https?:\/\/(localhost|127\.0\.0\.1|\[::1\]|tauri\.localhost)(:\d{1,5})?|(tauri|dsh|dsh-app|cordis|vscode-webview|app|electron|chrome-extension):\/\/[a-zA-Z0-9._\-:]*)$/i
+const VALID_CLIENT_ID_RE = /^[a-zA-Z0-9._\-:]{4,128}$/
 
 // 标准通用工具输出 Schema
 const STD_OUTPUT_SCHEMA = {
@@ -27,6 +30,8 @@ export function apply(ctx, config) {
   const serviceUrl = config?.serviceUrl || 'http://127.0.0.1:48080'
   const autoStart = config?.autoStartServer !== false
 
+  // 托管启动后端时生成的运行期动态主密钥（仅在 Host 内存与子进程环境变量间传递，不落盘）
+  let runtimeMasterToken = ''
   const tokenPaths = [
     path.resolve(__dirname, 'server', '.auth_secret'),
     path.resolve(__dirname, '.auth_secret'),
@@ -38,6 +43,7 @@ export function apply(ctx, config) {
   const TOKEN_STAT_COALESCE_MS = 250
 
   function getAuthToken(forceRefresh = false) {
+    if (runtimeMasterToken) return runtimeMasterToken
     const now = Date.now()
     if (!forceRefresh && cachedAuthToken && (now - cachedAuthCheckedAt) <= TOKEN_STAT_COALESCE_MS) {
       return cachedAuthToken
@@ -85,6 +91,56 @@ export function apply(ctx, config) {
       }
     }
     return resp
+  }
+
+  /**
+   * 为受信的 DSH Web Client 签发绑定 (clientId, origin) 的短期客户端会话令牌 (`cli_*`)
+   * 仅允许由受信 Host 持有主密钥调用 Python 后端 /api/auth/client-token，绝不向前端暴露主密钥
+   */
+  async function issueBoundClientToken({ clientId, origin, ttlSeconds = 1800 } = {}) {
+    const cid = typeof clientId === 'string' ? clientId.trim() : ''
+    const orig = typeof origin === 'string' ? origin.trim() : ''
+    if (!VALID_CLIENT_ID_RE.test(cid)) {
+      return { success: false, error: '无效的客户端标识 clientId' }
+    }
+    if (!orig || orig.toLowerCase() === 'null' || !TRUSTED_CLIENT_ORIGIN_RE.test(orig)) {
+      return { success: false, error: '非受信任的客户端来源 Origin' }
+    }
+    if (!(await isServiceAlive()) && autoStart) {
+      await ensureBackendRunning(true)
+    }
+    const res = await callBackend('/api/auth/client-token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clientId: cid, origin: orig, ttlSeconds }),
+    }, '无法从本地教务后端签发客户端绑定令牌')
+    if (!res.success) return res
+    return {
+      success: true,
+      token: res.data?.token || '',
+      tokenType: res.data?.tokenType || 'client_bound',
+      clientId: res.data?.clientId || cid,
+      origin: res.data?.origin || orig,
+      expiresIn: res.data?.expiresIn || ttlSeconds,
+      expiresAt: res.data?.expiresAt || 0,
+    }
+  }
+
+  /**
+   * 申请短时效一次性下载 Ticket，避免在工具渲染结果中暴露主 Token
+   */
+  async function issueDownloadTicket() {
+    try {
+      const res = await callBackend('/api/auth/ticket', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scope: 'download' }),
+      })
+      if (res.success && res.data?.ticket) {
+        return res.data.ticket
+      }
+    } catch (_) {}
+    return ''
   }
 
   async function isServiceAlive() {
@@ -158,6 +214,9 @@ export function apply(ctx, config) {
       let outFd = null
       try {
         outFd = openRotatedLogFd(logFile)
+        // 为本次托管启动生成纯内存高熵主密钥并通过进程环境变量注入（不落盘，彻底隔离本机其他进程）
+        const spawnedMasterToken = runtimeMasterToken || crypto.randomBytes(32).toString('hex')
+        runtimeMasterToken = spawnedMasterToken
         const child = spawn(bin, args, {
           cwd: serverDir,
           detached: true,
@@ -165,6 +224,7 @@ export function apply(ctx, config) {
           windowsHide: true,
           env: {
             ...process.env,
+            SCU_AUTH_TOKEN: spawnedMasterToken,
             PYTHONIOENCODING: 'utf-8',
             PYTHONUNBUFFERED: '1',
           },
@@ -235,6 +295,131 @@ export function apply(ctx, config) {
       return { success: false, error: `${errPrefix}: ${e.message}` }
     }
   }
+
+  // 0a. 注册 DSH 宿主受信命令信道：供本插件 Web Client 经 Cordis Remote RPC 申请绑定 (clientId, origin) 的短期客户端令牌
+  // 注意：仅注册为内部命令，绝不注册到 ctx.tools，AI 模型与本机其他进程均无法调用
+  ctx.inject(['commands'], (ctx) => {
+    try {
+      const registerCmd = ctx.commands?.register
+      if (typeof registerCmd === 'function') {
+        ctx.effect(() => registerCmd.call(ctx.commands, {
+          name: 'scu-urp.issueClientToken',
+          description: '为受信 DSH 前端面板签发绑定客户端实例与来源的短期会话令牌',
+          hidden: true,
+          async execute(args = {}) {
+            return issueBoundClientToken({
+              clientId: args?.clientId,
+              origin: args?.origin,
+              ttlSeconds: args?.ttlSeconds,
+            })
+          },
+        }))
+      }
+    } catch (e) {
+      console.warn('[SCU-URP] 注册内部受信命令信道失败（将自动使用同源 WebServer 信道）:', e?.message || e)
+    }
+  })
+
+  // 0b. 注册 DSH 同源 WebServer 受控令牌代理端点：仅接受同源浏览器 + 插件声明头，签发绑定 (clientId, origin) 的 cli_* 令牌
+  ctx.inject(['webServer'], (ctx) => {
+    const readJsonBody = async (req) => {
+      if (req?.body && typeof req.body === 'object') return req.body
+      if (typeof req?.json === 'function') return req.json().catch(() => ({}))
+      if (req && typeof req[Symbol.asyncIterator] === 'function') {
+        let raw = ''
+        for await (const chunk of req) raw += chunk.toString('utf-8')
+        try { return raw ? JSON.parse(raw) : {} } catch { return {} }
+      }
+      return {}
+    }
+
+    const getHeader = (req, name) => {
+      const lower = name.toLowerCase()
+      if (req?.headers && typeof req.headers.get === 'function') {
+        return req.headers.get(name) || req.headers.get(lower) || ''
+      }
+      if (req?.headers && typeof req.headers === 'object') {
+        return req.headers[lower] || req.headers[name] || ''
+      }
+      return ''
+    }
+
+    const handleClientTokenRequest = async (req, res) => {
+      const sendJson = (status, body) => {
+        if (res && typeof res.writeHead === 'function') {
+          const text = JSON.stringify(body)
+          res.writeHead(status, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+          })
+          res.end(text)
+          return
+        }
+        if (typeof Response !== 'undefined') {
+          return new Response(JSON.stringify(body), {
+            status,
+            headers: {
+              'Content-Type': 'application/json; charset=utf-8',
+              'Cache-Control': 'no-store',
+            },
+          })
+        }
+        return body
+      }
+
+      const method = String(req?.method || 'POST').toUpperCase()
+      if (method !== 'POST') {
+        return sendJson(405, { success: false, error: 'Method Not Allowed' })
+      }
+
+      // 防跨站与陌生进程探测：必须携带插件声明头且通过 Fetch Metadata 同源校验
+      const pluginHeader = String(getHeader(req, 'x-dsh-plugin') || '').trim()
+      if (pluginHeader !== 'dsh-plugin-scu-urp') {
+        return sendJson(403, { success: false, error: 'Forbidden: 缺少受信插件标识头' })
+      }
+      const fetchSite = String(getHeader(req, 'sec-fetch-site') || '').trim().toLowerCase()
+      if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') {
+        return sendJson(403, { success: false, error: `Forbidden: 拒绝跨站来源 (sec-fetch-site=${fetchSite})` })
+      }
+
+      const originHeader = String(getHeader(req, 'origin') || '').trim()
+      if (!originHeader || originHeader.toLowerCase() === 'null' || !TRUSTED_CLIENT_ORIGIN_RE.test(originHeader)) {
+        return sendJson(403, { success: false, error: 'Forbidden: 仅允许受信客户端浏览器来源申请会话令牌' })
+      }
+
+      const payload = await readJsonBody(req)
+      const clientId = String(getHeader(req, 'x-client-id') || payload?.clientId || '').trim()
+      const issued = await issueBoundClientToken({
+        clientId,
+        origin: originHeader,
+        ttlSeconds: payload?.ttlSeconds,
+      })
+      return sendJson(issued.success ? 200 : 403, issued)
+    }
+
+    try {
+      const registerRoute = ctx.webServer?.register
+      if (typeof registerRoute === 'function') {
+        ctx.effect(() => {
+          try {
+            return registerRoute.call(ctx.webServer, '/api/scu-urp/client-token', handleClientTokenRequest)
+          } catch (_) {
+            try {
+              return registerRoute.call(ctx.webServer, {
+                path: '/api/scu-urp/client-token',
+                method: 'POST',
+                handler: handleClientTokenRequest,
+              })
+            } catch (_) {
+              return undefined
+            }
+          }
+        })
+      }
+    } catch (e) {
+      console.warn('[SCU-URP] 注册同源 WebServer 令牌端点失败:', e?.message || e)
+    }
+  })
 
   // 1. 当宿主环境激活 tools 服务时注册学业与微服务查询工具
   ctx.inject(['tools'], (ctx) => {
@@ -309,16 +494,18 @@ export function apply(ctx, config) {
         if (!value.success) return [{ type: 'text', text: `查询成绩失败: ${value.error}` }]
         const d = value.data
         if (d.term) return [{ type: 'text', text: `**学期 ${d.term}** 共有 ${d.totalCourses} 门成绩记录。` }]
-        const tokenParam = getAuthToken() ? `&token=${encodeURIComponent(getAuthToken())}` : ''
+        const downloadLine = d.downloadTicket
+          ? `\n\n• 成绩单导出: [下载标准 Excel/CSV 成绩单表格 (一次性短效链接)](${serviceUrl}/api/grades/export-csv?download=true&token=${encodeURIComponent(d.downloadTicket)})`
+          : '\n\n• 成绩单导出: 请在左侧「川大教务 → 成绩」面板中点击「导出 CSV」下载。'
         return [{
           type: 'text',
-          text: `**川大成绩与 GPA 统计分析**:\n• **必修课加权绩点 (保研/评奖标准)**: **${d.requiredGpa}** (${d.requiredCourses} 门必修 · ${d.requiredCredit} 学分)\n• 全科综合加权 GPA: **${d.overallGpa}** (总修读 ${d.totalCourses} 门 · ${d.totalCredit} 学分)\n• 综合加权平均分: **${d.overallAvgScore} 分**\n\n• 成绩单导出: [下载标准 Excel/CSV 成绩单表格](${serviceUrl}/api/grades/export-csv?download=true${tokenParam})`,
+          text: `**川大成绩与 GPA 统计分析**:\n• **必修课加权绩点 (保研/评奖标准)**: **${d.requiredGpa}** (${d.requiredCourses} 门必修 · ${d.requiredCredit} 学分)\n• 全科综合加权 GPA: **${d.overallGpa}** (总修读 ${d.totalCourses} 门 · ${d.totalCredit} 学分)\n• 综合加权平均分: **${d.overallAvgScore} 分**${downloadLine}`,
         }]
       },
       async execute(args = {}) {
         const res = await callBackend('/api/grades')
         if (!res.success) return res
-        const data = res.data
+        const data = { ...res.data }
         if (args.onlyRequired) {
           data.grades = (data.grades || []).filter(g => g.isRequired)
           data.totalCourses = data.requiredCourses
@@ -328,6 +515,8 @@ export function apply(ctx, config) {
           const filtered = (data.grades || []).filter(g => g.term === args.term)
           return { success: true, data: { term: args.term, totalCourses: filtered.length, grades: filtered } }
         }
+        const downloadTicket = await issueDownloadTicket()
+        if (downloadTicket) data.downloadTicket = downloadTicket
         return { success: true, data }
       },
     })
@@ -371,10 +560,12 @@ export function apply(ctx, config) {
       },
       render(_args, value) {
         if (!value.success) return [{ type: 'text', text: `导出日历失败: ${value.error}` }]
-        const tokenParam = getAuthToken() ? `&token=${encodeURIComponent(getAuthToken())}` : ''
+        const downloadLine = value.downloadTicket
+          ? `• **下载链接**: [点击下载 .ics 日历文件 (一次性短效链接)](${serviceUrl}${value.downloadUrl}&token=${encodeURIComponent(value.downloadTicket)})`
+          : '• **下载方式**: 请在左侧「川大教务 → 课表」面板中点击「导出日历 (.ics)」直接下载。'
         return [{
           type: 'text',
-          text: `**课表日历已成功生成**\n• 共生成 **${value.eventCount}** 个上课日程事件\n• 开学第一周周一: ${value.startDate}\n• 提前提醒: 课前 ${value.alarmMinutes ?? 15} 分钟\n• **下载链接**: [点击下载 .ics 日历文件](${serviceUrl}${value.downloadUrl}${tokenParam})\n\n**系统导入指引**:\n• **iPhone / Mac**: 点击下载后用系统自带“日历”打开，或发送给手机点击即可全量订阅/添加到日历；\n• **Android / Windows**: 打开系统“日历”应用 -> 账户与设置 -> 从本地 .ics 文件导入。`,
+          text: `**课表日历已成功生成**\n• 共生成 **${value.eventCount}** 个上课日程事件\n• 开学第一周周一: ${value.startDate}\n• 提前提醒: 课前 ${value.alarmMinutes ?? 15} 分钟\n${downloadLine}\n\n**系统导入指引**:\n• **iPhone / Mac**: 点击下载后用系统自带“日历”打开，或发送给手机点击即可全量订阅/添加到日历；\n• **Android / Windows**: 打开系统“日历”应用 -> 账户与设置 -> 从本地 .ics 文件导入。`,
         }]
       },
       async execute(args = {}) {
@@ -382,7 +573,9 @@ export function apply(ctx, config) {
         if (args.startDate) query.set('startDate', args.startDate)
         if (typeof args.alarmMinutes === 'number') query.set('alarmMinutes', args.alarmMinutes.toString())
         const res = await callBackend(`/api/schedule/export-ics?${query.toString()}`)
-        return res.success ? res.data : res
+        if (!res.success) return res
+        const downloadTicket = await issueDownloadTicket()
+        return downloadTicket ? { ...res.data, downloadTicket } : res.data
       },
     })
 

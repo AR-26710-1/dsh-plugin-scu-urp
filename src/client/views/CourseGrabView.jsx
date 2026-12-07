@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react'
-import { apiFetch, getAuthTicket, getAuthToken, SERVICE_URL } from '../api.js'
+import { apiFetch, getAuthTicket, SERVICE_URL } from '../api.js'
 import {
   SearchIcon,
   PlusIcon,
@@ -218,8 +218,12 @@ export function CourseGrabView({ onRequireLogin }) {
         return
       }
       try {
-        const ticket = (await getAuthTicket('sse')) || (await getAuthToken())
+        const ticket = await getAuthTicket('sse')
         if (unmounted) return
+        if (!ticket) {
+          scheduleFallbackPoll()
+          return
+        }
         const qs = ticket ? `?token=${encodeURIComponent(ticket)}` : ''
         es = new EventSource(`${SERVICE_URL}/api/grab/logs/stream${qs}`)
         es.onopen = () => {
