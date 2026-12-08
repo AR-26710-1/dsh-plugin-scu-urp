@@ -2,81 +2,148 @@
 
 [![DeepSeek Harness](https://img.shields.io/badge/DeepSeek_Harness-Plugin-blue.svg)](https://github.com/deepseek-ai)
 [![Cordis](https://img.shields.io/badge/Cordis-Compatible-green.svg)](https://cordis.moe)
-[![AI-Crafted](https://img.shields.io/badge/Crafted_with-Antigravity_+_Gemini_3.8_Flash-4285F4.svg)](https://github.com/AR-26710-1/dsh-plugin-scu-urp)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-> 💡 **AI 原生创作声明**：本项目由人类开发者与 **Google Antigravity + Gemini 3.8 Flash** 结对协同深度创作（Co-created with AI），全方位覆盖底层协议逆向、国密算法实现、全栈自愈容灾、SWR 高性能前端架构与独立免安装程序构建。
+基于 **DeepSeek Harness (DSH)** 插件体系与四川大学综合教务系统（URP）及校园微服务协议打造，集成**全阶段智能抢课引擎**、**左侧抽屉可视化看板**与**对话 Agent 工具双模联动**，为川大学生提供一站式智慧教务体验。
 
-基于 **DeepSeek Harness (DSH)** 官方插件体系与四川大学综合教务系统（URP）逆向协议打造。为川大学生提供**左侧二级抽屉可视化看板**与**对话 Agent 双模联动**的高颜值智慧教务体验。
+---
+
+## 🚀 快速开始
+
+### 方式一：AI 一句话自动安装（推荐）
+
+直接打开 **DeepSeek Harness**，将下面这段提示词发送给 AI，即可自动完成仓库克隆、Python 虚拟环境依赖配置以及插件安装：
+
+```text
+请帮我安装四川大学教务插件：先将仓库 https://github.com/AR-26710-1/dsh-plugin-scu-urp.git 克隆到本地，然后在仓库的 server 目录下创建 .venv 虚拟环境（Python 3.11 或 3.12）并安装 server/requirements.txt 中的依赖，最后调用 plugin_manager 的 install_bundle 工具安装该插件目录并确认生效。
+```
+
+> 如果你已经手动下载或克隆了本仓库，也可以直接向 AI 发送：
+> ```text
+> 请帮我为 <插件本地绝对路径> 配置 server/.venv 虚拟环境并安装 server/requirements.txt 依赖，然后调用 plugin_manager 的 install_bundle 安装该插件并验证生效。
+> ```
+
+### 方式二：手动安装与启动
+
+**环境要求**：已安装 DeepSeek Harness、Git 与 Python 3.11 / 3.12。
+
+1. **克隆仓库**
+   ```bash
+   git clone https://github.com/AR-26710-1/dsh-plugin-scu-urp.git
+   cd dsh-plugin-scu-urp
+   ```
+
+2. **安装 Python 后端依赖（推荐在 `server/.venv` 中安装）**
+   - Windows (PowerShell)：
+     ```powershell
+     cd server
+     py -3.12 -m venv .venv
+     .\.venv\Scripts\pip install -r requirements.txt
+     ```
+   - macOS / Linux：
+     ```bash
+     cd server
+     python3 -m venv .venv
+     ./.venv/bin/pip install -r requirements.txt
+     ```
+
+3. **安装插件到 DeepSeek Harness**
+   - 在 DeepSeek Harness 中让助手通过 `plugin_manager` 的 `install_bundle` 工具安装本仓库目录的绝对路径（请勿手动修改 profile 下的配置文件）。
+
+4. **本地后端运行说明（默认自动托管，无需手启）**
+   - 插件激活后会自动在后台探测 `server/.venv` 或系统 Python 环境并异步拉起本地服务（`http://127.0.0.1:48080`），也支持通过环境变量 `SCU_PYTHON_BIN` 指定自定义 Python 可执行文件路径。
+   - 如需手动启动或排查日志，可在项目根目录双击运行 `start.bat`（Windows）或执行 `python server/app.py`（运行日志位于 `server/data/daemon.log`）。
+
+### 首次登录与使用
+
+- **抽屉看板**：点击 DeepSeek Harness 左侧栏的**川大教务处**图标即可展开面板；前往【账号与凭据】，支持**微信扫码一键登录**（对接竹云统一身份认证，免输密码）或**学号密码登录**，勾选记住凭据即可实现本地加密持久化与后台心跳保活。
+- **智能抢课**：切换到抽屉中的【智能抢课】选项卡，按选课阶段搜索课程或直接输入课程号/课序号入队，支持设置优先级、互斥备选组与定时开抢，一键启动后即可后台自动轮询并实时查看 SSE 抢课日志。
+- **对话唤醒**：在主对话框直接用自然语言提问即可唤醒对应工具，例如：
+  - “帮我查一下今天的课表，顺便导出本学期日历”
+  - “看看我目前的保研必修均分和培养方案还缺多少学分”
+  - “查一下望江校区今天下午 5-6 节哪里有空闲自习室”
+  - “看看宿舍空调还剩多少电费，以及校园网现在连了几台设备”
 
 ---
 
 ## 🌟 核心功能一览
 
-### 1. 📅 现代化高颜值课表 & 手机日历同步
-- **日历网格 / 日程清单双模**：周次切换（1~20周或全学期），今日课程自动高亮。
-- **川大官方作息时间对齐**：区分**望江/华西校区**与**江安校区**双校区作息表，显示分钟级精确起止时间。
-- **系统日历一键导出 (.ics)**：支持导出 RFC 5545 标准日历文件，适配 iOS、小米、华为、OPPO、vivo、Google Calendar 等，内置课前 15 分钟提醒。
-- **线上修读专区**：未排固定教室的线上网课单独归集，避免遗漏。
+### 1. 🎯 全阶段智能抢课引擎（核心亮点）
+- **全阶段覆盖与精准添课**：完整支持川大 URP **自由选课（补退选）**、**培养方案选课**、**院系课程**与**校级公选课**四大阶段；支持关键词检索添加，也可直接输入课程号 + 课序号快速入队。
+- **定时开抢与倒计时拉起**：支持精确到秒的定时抢课任务（`HH:MM:SS` 或 `YYYY-MM-DD HH:MM:SS`），实时倒计时，到点自动唤醒引擎开抢。
+- **优先级队列与互斥备选组（Group ID）**：支持队列上下调序与状态监控（待抢 / 轮询中 / 已抢中 / 已熔断 / 已取消）；为同类备选课程设置相同分组号后，**同组任意一门抢课成功其余自动取消**，避免重复占课。
+- **离线验证码识别 & 动态 Token**：自动解析动态安全 Token 与专业方案号，配合本地 `ddddocr` 离线识别选课验证码，全程无需人工值守。
+- **二次核实防误报 + 限流与熔断保护**：
+  - 提交选课后自动执行**真实已选课二次核实**（`verify_enrollment`），彻底杜绝假成功误报；
+  - 内置可调基础轮询间隔 + 随机抖动（Sleep + Jitter）防高频风控；
+  - 具备**连续失败安全熔断机制**，防止异常死循环导致账号风险。
+- **后台守护与 SSE 实时日志流**：独立后台守护线程持续轮询，前端通过 SSE 实时流式推送抢课日志（断线自动降级轮询），实时统计耗时、尝试次数与成功数，任务队列本地持久化。
 
-### 2. 📝 课程随堂备忘与作业待办系统
-- **课程卡片动态角标**：有未完成待办事项的课程，卡片右上角直观展示徽章提示（如 `1待办`）。
-- **课程内独立管理**：点击课程卡片直接添加作业要求或备忘笔记，支持一键勾选完成（打勾划线）与删除。
-- **全学期作业总览抽屉**：顶部常驻【作业待办】入口，一键汇总全学期所有课程任务，支持按“全部/待完成/已完成”筛选与统一打理。
-- **双重本地持久化**：`localStorage` 与后端 `data/todos.json` 双向同步，数据永不丢失。
+### 2. 📅 高颜值课表 & 手机日历同步
+- **日历网格 / 日程清单双模**：支持 1~20 周及全学期切换，今日课程自动高亮。
+- **双校区作息对齐**：区分**望江/华西校区**与**江安校区**作息表，显示分钟级精确起止时间。
+- **系统日历一键导出 (.ics)**：支持导出 RFC 5545 标准日历文件，适配 iOS、小米、华为、OPPO、vivo、Google Calendar 等，内置课前 15 分钟提醒；未排固定教室的线上课单独归集。
 
-### 3. 🎯 培养方案全景大纲与未来均分/GPA预测模拟器 (What-If Simulator)
-- **官方培养方案智能大纲**：自动逆向对齐学生所在院系、年级与专业培养方案大纲（如强基计划 165.0 毕业要求总学分），清晰展示当前毕业学分完成进度条。
-- **三态课程全景穿透**：
-  - **已修已出分课程**：基准均分与等级绩点清晰归档；支持勾选“假设刷分”模拟重修对分数的拉动效果。
-  - **在读修读中课程**：自动带入测算模型，支持滑块拖拽或输入框打字修改预期成绩。
-  - **方案待修读课程**：大三、大四待修课程一览无余，支持“+ 加入模拟测算”前瞻未来均分。
-- **双轨均分与 GPA 实时动态联动**：
-  - 实时联动计算**未来预期总加权均分**与**未来保研必修均分**；
-  - 自动呈现 $\pm\Delta$ 变动徽章，直观展示相比已修历史分数的拉升或下拉趋势；
-  - 提供 80/85/90/95 分一键批量预设、恢复默认与自选课程追加模拟。
+### 3. 📝 课程随堂备忘与作业待办
+- **课程卡片动态角标**：有未完成待办的课程会在右上角直观展示徽章提示（如 `1待办`）。
+- **课程内与总览双入口**：支持在课程卡片内管理作业/备忘，也可在顶部【作业待办】汇总全学期任务，支持按状态筛选。
+- **双向持久化与 Agent 联动**：`localStorage` 与后端 `data/todos.json` 双向同步，同时支持在对话中直接让 AI 查询、添加或更新待办。
 
-### 4. 📊 成绩绩点与保研必修加权分析
+### 4. 📊 培养方案全景大纲 & 均分/GPA 预测模拟器 (What-If)
+- **培养方案智能对齐**：自动对接所在院系、年级与专业培养方案大纲，展示当前毕业要求学分完成进度条。
+- **三态课程全景穿透**：归档**已修已出分课程**（支持勾选“假设刷分”模拟重修）、自动带入**在读修读中课程**（滑块拖拽/输入预期分数）、前瞻**方案待修读课程**（一键加入模拟测算）。
+- **双轨实时测算**：实时联动计算**未来预期总加权均分**与**未来保研必修均分**，呈现 $\pm\Delta$ 变动徽章，并支持 80/85/90/95 分一键批量预设。
+
+### 5. 📈 成绩分析与成绩单导出
 - **加权 GPA 与均分自动核算**：五级等级制（A/A-/B+...）与百分制双轨折算。
-- **保研口径一键切换**：自由在“全部修读”与“必修成绩（保研标准）”之间切换，实时刷新加权 GPA。
-- **成绩单 Excel/CSV 导出**：支持一键导出个人成绩单表格。
+- **保研口径一键切换**：在“全部修读”与“必修成绩（保研标准）”之间实时切换，支持一键导出个人成绩单表格（Excel/CSV）。
 
-### 5. 🏫 空闲教室与考研自习室查询
-- **双校区作息自适应联动**：望江（08:00起）与江安（08:15起）时刻表毫秒级自适应切换。
-- **图形化多维时序筛选**：
-  - 4 个大时段 Pill：全天 (1~12节)、上午 (1~4节)、下午 (5~9节)、晚上 (10~12节)；
-  - 12 个双行微型时间胶囊：上行第几节，下行时间点，高亮选中，并标记当前进行中节次。
-- **1~12 节全天占用矩阵条**：清晰查看连续空闲节数、总座位容量、是否配有空调或研讨桌。
+### 6. 🏫 空闲教室与自习室查询
+- **双校区作息自适应**：望江（08:00 起）与江安（08:15 起）时刻表毫秒级切换。
+- **多维图形化筛选**：支持全天/上午/下午/晚上 4 个大时段以及 1~12 节双行微型时间胶囊筛选，结合全天占用矩阵条查看连续空闲节次、座位容量及空调/研讨桌配置。
 
-### 6. 🕒 考试日程与考场指引
-- 期末与阶段性考试日程查询、倒计时天数提醒、具体考场校区、教学楼、考室号及个人座位号。
+### 7. 🕒 考试日程与考场指引
+- 期末与阶段性考试日程查询、倒计时天数提醒、具体校区、教学楼、考室号与个人座位号展示。
 
-### 7. 📱 直接在 Harness 内微信扫码登录 (无需输密码)
-- **Harness 原生微信扫码体验**：完整对接川大竹云 IDaaS `scdxwechat` 与微信开放平台 OAuth2 扫码协议，在面板内直接展示微信登录二维码，支持手机微信「扫一扫」一键免密授权（已绑定统一身份认证的微信号直接连通教务处与宿舍电费）。
-- **长效凭证持久化与心跳保活**：扫码或账密登录成功后，会话凭证基于本地硬件加密安全持久化，配合后台 10 分钟心跳保活协程，实现**长期免登录**，下次打开 Harness 直接 0ms 瞬开！
-- **双模登录自由切换**：同时支持“学号密码账号登录”与“统一认证官网外部改密通道”，满足各类使用习惯。
+### 8. 🏢 校园微服务一站式大厅
+- **宿舍电费监控与充值**：一次查询同时获取宿舍**空调电费**与**照明电费**实时剩余度数、历史用电趋势，支持跨校区/跨楼栋换房绑定及电费充值下单（技术协议详见 [ELECTRICITY_SPEC.md](ELECTRICITY_SPEC.md)）。
+- **校园一卡通**：查询实体卡实时余额、今日支出、消费流水明细及自动记账汇总。
+- **校园网终端管理**：查看在线终端设备列表、并发连接配额及 IP/MAC，支持远程下线指定设备以释放并发连接数。
+- **更多校园查询**：集成校车时刻表、校园失物招领、图书馆借阅信息以及微服应用广场查询。
 
-### 8. ⚡ 会话自动心跳保活与极速秒开缓存
-- **后台自动心跳保活 (Keep-Alive)**：后端每 10 分钟发送静默轻量探针，Session 超时自动重连，无需频繁输入密码登录。
-- **Stale-While-Revalidate 秒开快照**：打开或切换 Tab 时 **0 毫秒首屏秒开**，后台静默增量刷新；断网或教务维护时优雅展示离线快照。
+### 9. 🔐 微信扫码免密登录、心跳保活与极速缓存
+- **原生微信扫码登录**：完整对接川大竹云 IDaaS `scdxwechat` 与微信开放平台 OAuth2 扫码协议，在面板内直接扫码免密授权，同时支持学号密码登录。
+- **加密持久化与自动保活**：登录凭证基于本地硬件加密安全保存，配合后台每 10 分钟静默心跳探针与断线重连，长期免重复登录。
+- **SWR 毫秒级秒开**：采用 Stale-While-Revalidate 缓存策略，切换 Tab 0ms 首屏秒开并在后台静默增量刷新，断网或教务维护时自动展示离线快照。
 
-### 9. 🤖 对话 Agent 智能工具联动 (Cordis Tools)
-主对话框输入自然语言即可自主唤醒 10 大核心工具：
-- `scu_get_schedule`: 查课表与今日日程
-- `scu_get_grades`: 查成绩、各学期统计与保研 GPA
-- `scu_get_study_plan`: 查培养方案进度、毕业总学分与待修课程
-- `scu_get_exams`: 查考试安排与考室座位
-- `scu_get_free_classrooms`: 查指定校区、教学楼、时段空闲自习室
-- `scu_export_calendar`: 导出全学期课表为手机日历文件 (.ics)
-- `scu_get_electricity`: 查宿舍空调与照明实时剩余电费及房间位置
-- `scu_get_card_info`: 查校园一卡通实体卡实时余额、今日支出与档口流水明细
-- `scu_get_network_status`: 查校园网在线终端设备列表、并发连接配额与各设备 IP/MAC
-- `scu_offline_network_device`: 远程下线指定校园网在线设备，释放 3 台并发连接限制
+---
 
-### 10. ⚡ 宿舍电费实时查询与换房绑定 (Electricity Suite)
-- **双模电量实时感知**：一次查询同时获取宿舍的**【空调电费】**与**【照明电费】**实时剩余度数与单价。
-- **全自动国密 SM2 登录**：深度对接竹云 IDaaS 统一身份认证，内置 SM2 动态非对称加密与本地神经网络验证码全自动秒级识别。
-- **跨校区/跨楼栋换房支持**：支持交互式向导选择校区、楼栋、单元并切换任意宿舍电费。详细技术协议见 [ELECTRICITY_SPEC.md](ELECTRICITY_SPEC.md)。
+## 🤖 对话 Agent 工具清单 (Cordis Tools)
+
+插件在 DeepSeek Harness 中注册了以下 20 个核心工具，可在主对话框通过自然语言直接调用：
+
+| 分类 | 工具名称 | 功能说明 |
+| :--- | :--- | :--- |
+| **教务与学业** | `scu_get_schedule` | 查询个人课表与今日日程 |
+| | `scu_get_grades` | 查询成绩、各学期统计与保研 GPA |
+| | `scu_get_study_plan` | 查询培养方案进度、毕业总学分与待修课程 |
+| | `scu_get_exams` | 查询考试安排、考室与座位号 |
+| | `scu_get_free_classrooms` | 查询指定校区、教学楼与时段的空闲自习室 |
+| | `scu_export_calendar` | 导出全学期课表为手机日历文件（`.ics`） |
+| **待办管理** | `scu_get_todos` | 获取课程随堂备忘与作业待办列表 |
+| | `scu_add_todo` | 新增课程作业或备忘待办事项 |
+| | `scu_update_todo` | 更新待办完成状态或内容 |
+| **宿舍电费** | `scu_get_electricity` | 查询宿舍空调与照明实时剩余电费及房间信息 |
+| | `scu_get_electricity_history` | 查询宿舍历史电费与用电记录 |
+| | `scu_create_electricity_recharge` | 创建宿舍电费充值订单 |
+| **一卡通与校园网** | `scu_get_card_info` | 查询校园一卡通余额、今日支出与流水明细 |
+| | `scu_get_card_bookkeeping` | 查询一卡通消费分类记账与月度统计 |
+| | `scu_get_network_status` | 查询校园网在线终端列表、并发配额与 IP/MAC |
+| | `scu_offline_network_device` | 远程下线指定校园网在线设备 |
+| **校园生活** | `scu_get_shuttle_bus` | 查询各校区校车班次与发车时刻 |
+| | `scu_get_lost_cards` | 查询校园一卡通与物品招领信息 |
+| | `scu_get_library_info` | 查询图书馆借阅与馆藏服务信息 |
+| | `scu_get_app_square` | 查询川大微服务应用广场入口 |
 
 ---
 
@@ -87,95 +154,59 @@ flowchart TD
     subgraph DSH["DeepSeek Harness (宿主环境)"]
         subgraph UI["前端 UI 抽屉 (client.js)"]
             Sidebar["侧边栏图标 (icon.svg)"] --> Drawer["二级抽屉面板 (App)"]
-            Drawer --> TabSchedule["📅 课表看板 & 随堂待办"]
-            Drawer --> TabGrades["📊 成绩分析 & 保研GPA"]
-            Drawer --> TabPlan["🎯 培养方案 & 均分模拟"]
-            Drawer --> TabExams["📝 考试安排 & 倒计时"]
-            Drawer --> TabRooms["🏫 空闲教室 & 考研自习室"]
-            Drawer --> TabSettings["🔐 账号凭据 & 保活设置"]
+            Drawer --> TabGrab["智能抢课引擎 (定时/备选组/SSE日志)"]
+            Drawer --> TabSchedule["课表看板 & 随堂待办"]
+            Drawer --> TabGrades["成绩分析 & 保研GPA"]
+            Drawer --> TabPlan["培养方案 & 均分模拟"]
+            Drawer --> TabExams["考试安排 & 倒计时"]
+            Drawer --> TabRooms["空闲教室 & 自习室"]
+            Drawer --> TabServices["校园微服务大厅 (电费/一卡通/校园网)"]
+            Drawer --> TabSettings["账号凭据 & 保活设置"]
         end
-        subgraph Tools["Cordis 智能工具链 (index.js)"]
-            T1["scu_get_schedule"]
-            T2["scu_get_grades"]
-            T3["scu_get_study_plan"]
-            T4["scu_get_exams"]
-            T5["scu_get_free_classrooms"]
-            T6["scu_export_calendar"]
-            T7["scu_get_electricity"]
-            T8["scu_get_card_info"]
-            T9["scu_get_network_status"]
-            T10["scu_offline_network_device"]
+        subgraph Tools["Cordis 智能工具链 (index.js · 20 Tools)"]
+            T1["教务与学业 (6个)"]
+            T2["待办管理 (3个)"]
+            T3["宿舍电费 (3个)"]
+            T4["一卡通与校园网 (4个)"]
+            T5["校园生活微服务 (4个)"]
         end
     end
 
     subgraph Backend["本地 Python 桥接服务 (127.0.0.1:48080)"]
         FastAPI["FastAPI 接口服务 (server/app.py)"]
-        CORS["跨域预检中间件 (CORSMiddleware)"]
-        Client["URP 协议客户端 (server/urp_client.py)"]
+        Grabber["智能抢课引擎 (server/course_grabber.py)"]
+        Client["URP / WFW / 电费协议客户端"]
         OCR["ddddocr 验证码识别"]
-        Store["CryptoStore (本地硬件加盐对称加密)"]
-        ICS["RFC 5545 日历导出引擎 (server/calendar_exporter.py)"]
+        Store["CryptoStore (本地硬件加密凭据)"]
+        ICS["RFC 5545 日历导出 (server/calendar_exporter.py)"]
         Heartbeat["后台自动心跳保活协程"]
         Todos["待办持久化 (data/todos.json)"]
     end
 
-    subgraph Remote["四川大学综合教务处"]
-        URP["http://zhjw.scu.edu.cn"]
+    subgraph Remote["四川大学校内服务"]
+        URP["综合教务系统 (zhjw.scu.edu.cn)"]
+        IDaaS["竹云统一认证 & 微服务 (WFW / 电费)"]
     end
 
-    UI -->|HTTP Fetch / CORS| FastAPI
+    UI -->|HTTP Fetch / SSE| FastAPI
     Tools -->|HTTP Fetch| FastAPI
-    FastAPI --> CORS
     FastAPI --> Heartbeat
+    FastAPI --> Grabber
     FastAPI --> Client
     FastAPI --> Store
     FastAPI --> ICS
     FastAPI --> Todos
+    Grabber --> OCR
+    Grabber --> URP
     Client --> OCR
-    Client -->|Session 连接 / 绕过系统代理| URP
+    Client --> URP
+    Client --> IDaaS
 ```
 
 ---
 
-## 🚀 极速上手
+## 📜 声明与许可
 
-### 1. 启动本地服务
-在本项目根目录双击运行 `start.bat`，或在终端执行：
-```bash
-py -3.12 server/app.py
-```
-服务将在 `http://127.0.0.1:48080` 启动，并自动启动验证码 OCR 引擎与后台心跳保活机制。
-
-### 2. 在 DeepSeek Harness 中使用
-- 点击左侧常驻的**川大教务处**单色图标，即可展开现代化抽屉看板；
-- 首次使用前往【账号与凭据】输入学号与综合教务密码并勾选“记住凭据”，即可开启全自动登录与会话保活；
-- 点击【培养方案&均分测算】选项卡，即可实时滑动在读课程分数，前瞻毕业总均分与保研必修均分！
-
----
-
-## 📦 独立免安装程序 (Standalone Service)
-本项目支持一键编译为无需依赖任何 Python 环境的独立单文件服务：
-- 构建脚本：`server/build_binary.py`
-- 产物路径：`bin/scu-urp-service.exe`
-- 运行机制：插件启动时将优先静默调用 `bin/scu-urp-service.exe`，实现 0 配置开箱即用。
-
----
-
-## 🤖 AI 原生协同创作声明 (AI Co-Creation Statement)
-本项目（`dsh-plugin-scu-urp`）属于 **AI 原生结对协同创作（AI-Crafted Application）**：
-- **协同作者**：人类开发者（AR-26710-1）× Google Antigravity + Gemini 3.8 Flash 深度结对编程开发；
-- **全栈技术链覆盖**：
-  1. **协议逆向与国密安全**：深入川大竹云 IDaaS 统一身份认证与 URP 教务系统底层通信，实现动态国密 SM2/SM3 加密与离线验证码神经推理；
-  2. **高性能前端交互**：单文件构建具备 Stale-While-Revalidate（SWR）毫秒级首屏秒开的高颜值 React 抽屉面板；
-  3. **复杂学业算法模型**：首创针对培养方案的 What-If 动态均分/保研绩点测算引擎，支持双轨实时反馈；
-  4. **工程化独立交付与环境自愈**：利用 PyInstaller 将庞大 Python 运行时与 3 大 ONNX 识别模型整合成 154MB 免安装独立二进制服务，并设计了 Python 解释器环境自愈启动链；
-  5. **原创版权合规**：自主设计原创黑白简笔学术学位帽矢量图，遵循严格的 SPDX 开源规范。
-
----
-
-## 📜 开源许可与第三方软件声明 (License & Notices)
-- 本项目遵循 [MIT 许可证](LICENSE) 开源。
-- 本项目使用的第三方开源组件、SPDX 许可证标识与官方仓库链接详见 [第三方软件声明 (THIRD_PARTY_NOTICES.md)](THIRD_PARTY_NOTICES.md)。
-- **视觉图标说明**：为保障合规与知识产权尊重，开源发布版本已将官方校徽替换为完全原创的黑白简笔画学术学位帽矢量图标（`icon.svg` 与 UI 图标），不包含任何受保护的学校商标或专用标志。
-- **免责声明**：本项目为第三方非官方效率辅助工具，仅供个人学习、研究与教务日常辅助使用。
-
+- **协同开发声明**：本项目由人类开发者（AR-26710-1）与 **Google Antigravity + Gemini** 协同开发。
+- **开源许可**：本项目遵循 [MIT 许可证](LICENSE) 开源；所使用的第三方开源组件、SPDX 许可证标识与仓库链接详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+- **图标与免责声明**：开源版本已采用原创黑白简笔学术学位帽矢量图标（`icon.svg`），不含任何受保护的学校商标或专用标志；本项目为第三方非官方效率辅助工具，仅供个人学习、研究与日常教务辅助使用。使用抢课辅助功能时请合理配置轮询间隔并遵守学校选课管理规范。
