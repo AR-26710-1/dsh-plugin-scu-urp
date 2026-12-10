@@ -12,6 +12,7 @@
   并防止并发重连雪崩触发竹云 IDaaS 风控。
 """
 import datetime
+import os
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -21,6 +22,63 @@ from requests.adapters import HTTPAdapter
 
 from auth_hub import auth_hub
 from crypto_store import CredentialStore
+from storage_utils import read_json_file_cached, update_json_atomic
+
+try:
+    from path_utils import get_data_dir
+    DATA_DIR = get_data_dir()
+except Exception:
+    DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
+
+DEVICE_NAMES_FILE = os.path.join(DATA_DIR, "network_device_names.json")
+
+
+def normalize_mac_key(mac_or_id: str) -> str:
+    """将 MAC 地址或 deviceId 规范化为无分隔符大写字符串"""
+    if not mac_or_id or not isinstance(mac_or_id, str):
+        return ""
+    return mac_or_id.replace(":", "").replace("-", "").replace(" ", "").upper().strip()
+
+
+def format_mac_address(clean_mac: str) -> str:
+    """将 12 位十六进制 MAC 格式化为 XX:XX:XX:XX:XX:XX"""
+    norm = normalize_mac_key(clean_mac)
+    if len(norm) == 12:
+        return ":".join(norm[i:i + 2] for i in range(0, 12, 2))
+    return norm
+
+
+def load_network_device_names() -> Dict[str, str]:
+    """线程安全加载按 MAC 映射的自定义终端名称（命中 stat 缓存时零磁盘 I/O）"""
+    data = read_json_file_cached(DEVICE_NAMES_FILE, default={})
+    if not isinstance(data, dict):
+        return {}
+    return {str(k): str(v) for k, v in data.items() if k and v}
+
+
+def save_network_device_name(mac_or_id: str, name: str) -> Dict[str, Any]:
+    """线程安全原子保存或删除指定 MAC 地址的自定义设备名称"""
+    clean_mac = normalize_mac_key(mac_or_id)
+    if not clean_mac:
+        raise ValueError("设备 MAC 地址不能为空")
+    clean_name = (name or "").strip()[:40]
+
+    def _updater(aliases: Any) -> Dict[str, str]:
+        if not isinstance(aliases, dict):
+            aliases = {}
+        if not clean_name:
+            aliases.pop(clean_mac, None)
+        else:
+            aliases[clean_mac] = clean_name
+        return aliases
+
+    ok, _ = update_json_atomic(DEVICE_NAMES_FILE, dict, _updater)
+    return {
+        "success": ok,
+        "deviceId": clean_mac,
+        "mac": format_mac_address(clean_mac),
+        "name": clean_name,
+    }
 
 
 def _preparse_bus_times(times: Tuple[str, ...]) -> Tuple[Tuple[str, int], ...]:
@@ -406,15 +464,54 @@ class SCUMicroServiceClient:
         device_label = raw_name if raw_name else "校园网在线终端"
         return {"label": device_label, "icon": "hard-drive"}
 
+    def _apply_device_custom_names(self, net_result: Dict[str, Any]) -> Dict[str, Any]:
+        """将本地持久化的 MAC 自定义命名实时合并到校园网设备列表中"""
+        if not isinstance(net_result, dict) or not net_result.get("success"):
+            return net_result
+        aliases = load_network_device_names()
+        devices = net_result.get("devices") or []
+        merged_devices: List[Dict[str, Any]] = []
+        for dev in devices:
+            if not isinstance(dev, dict):
+                continue
+            mac_key = normalize_mac_key(dev.get("deviceId") or dev.get("mac") or "")
+            raw_name = str(dev.get("rawDeviceName") or dev.get("deviceName") or dev.get("deviceType") or "校园网在线终端")
+            custom_name = aliases.get(mac_key, "") if mac_key else ""
+            effective_name = custom_name or raw_name
+            merged_devices.append({
+                **dev,
+                "rawDeviceName": raw_name,
+                "customName": custom_name,
+                "hasCustomName": bool(custom_name),
+                "deviceType": effective_name,
+                "deviceName": effective_name,
+            })
+        return {
+            **net_result,
+            "devices": merged_devices,
+            "deviceAliases": dict(aliases),
+        }
+
+    def set_device_custom_name(self, mac_or_id: str, name: str) -> Dict[str, Any]:
+        """设置或清除指定 MAC 地址的校园网终端自定义名称"""
+        res = save_network_device_name(mac_or_id, name)
+        if res.get("success"):
+            res["message"] = f"已将终端 {res['mac']} 命名为「{res['name']}」" if res["name"] else f"已恢复终端 {res['mac']} 默认名称"
+        else:
+            res["message"] = "保存终端名称失败"
+        return res
+
     def get_network_status(self, force_refresh: bool = False) -> Dict[str, Any]:
         """
         获取校园网在线设备列表与状态：
         - 每个设备保留 deviceType 同时补充 deviceName (兼容前端与工具读取)
+        - 实时合并本地 MAC 自定义命名
         """
         now = time.time()
         with self._session_lock:
-            if not force_refresh and self.last_network_cache and (now - self.last_network_time < 120):
-                return self.last_network_cache
+            cached = self.last_network_cache if (not force_refresh and self.last_network_cache and (now - self.last_network_time < 120)) else None
+        if cached is not None:
+            return self._apply_device_custom_names(cached)
 
         try:
             res = self._request_json_with_retry(
@@ -432,19 +529,16 @@ class SCUMicroServiceClient:
 
             devices: List[Dict[str, Any]] = []
             for item in raw_list:
-                dev_id = str(item.get("device_id", "")).upper()
+                dev_id = normalize_mac_key(str(item.get("device_id", "")))
                 ip = item.get("ip", "")
-                formatted_mac = (
-                    ":".join([dev_id[i:i + 2] for i in range(0, len(dev_id), 2)])
-                    if len(dev_id) == 12
-                    else dev_id
-                )
+                formatted_mac = format_mac_address(dev_id)
                 info = self._parse_device_type(item, formatted_mac, ip)
 
                 devices.append({
                     "deviceId": dev_id,
                     "mac": formatted_mac,
                     "ip": ip,
+                    "rawDeviceName": info["label"],
                     "deviceType": info["label"],
                     "deviceName": info["label"],
                     "icon": info["icon"],
@@ -463,13 +557,14 @@ class SCUMicroServiceClient:
             with self._session_lock:
                 self.last_network_cache = result
                 self.last_network_time = now
-            return result
+            return self._apply_device_custom_names(result)
 
         except Exception as e:
             print(f"[WfwClient] 查询校园网状态异常: {e}")
             with self._session_lock:
-                if self.last_network_cache:
-                    return self.last_network_cache
+                fallback = self.last_network_cache
+            if fallback is not None:
+                return self._apply_device_custom_names(fallback)
             return {"success": False, "message": f"连接校园网微服务超时: {str(e)}"}
 
     def offline_device(self, device_id: str, ip: str = "") -> Dict[str, Any]:

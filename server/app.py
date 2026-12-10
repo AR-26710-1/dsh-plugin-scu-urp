@@ -15,6 +15,12 @@ import sys
 from contextlib import asynccontextmanager
 from typing import Optional
 
+# 兼容 pythonw.exe 无控制台窗口启动时 stdout/stderr 为 None 的场景，防止 print() 异常
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
 try:
     import uvicorn
     from fastapi import FastAPI

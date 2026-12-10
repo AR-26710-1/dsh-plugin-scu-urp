@@ -14,6 +14,7 @@ import {
   ShieldIcon,
   BookOpenIcon,
   GridIcon,
+  EditIcon,
   XIcon,
 } from '../../icons.jsx'
 import { ErrorBanner, SkeletonCards, EmptyState, useToast } from '../../components/UiPrimitives.jsx'
@@ -108,10 +109,13 @@ function normalizeRouteDepartures(route, currentTimeStr) {
 }
 
 // ================= 1. 校园网在线终端管理 =================
-export function NetworkPanel({ onBack, netData, loading, refreshing, errorMsg, onRefresh, onOfflineDevice }) {
+export function NetworkPanel({ onBack, netData, loading, refreshing, errorMsg, onRefresh, onOfflineDevice, onRenameDevice }) {
   const { toast } = useToast()
   const [offliningKey, setOffliningKey] = useState('')
   const [confirmKey, setConfirmKey] = useState('')
+  const [editingKey, setEditingKey] = useState('')
+  const [editingValue, setEditingValue] = useState('')
+  const [savingNameKey, setSavingNameKey] = useState('')
   const confirmTimerRef = useRef(null)
 
   const clearConfirm = useCallback(() => {
@@ -138,12 +142,39 @@ export function NetworkPanel({ onBack, netData, loading, refreshing, errorMsg, o
     setOffliningKey(devKey)
     try {
       await onOfflineDevice(dev.deviceId, dev.ip)
-      const label = dev.ip || dev.mac || dev.deviceId || '目标终端'
+      const label = dev.customName || dev.deviceName || dev.ip || dev.mac || dev.deviceId || '目标终端'
       toast.success(`设备 ${label} 已成功远程下线`)
     } catch (e) {
       toast.error(`下线失败：${e?.message || '请稍后重试'}`)
     } finally {
       setOffliningKey('')
+    }
+  }
+
+  const startRename = (dev, devKey) => {
+    clearConfirm()
+    setEditingKey(devKey)
+    setEditingValue(dev.customName || '')
+  }
+
+  const cancelRename = () => {
+    setEditingKey('')
+    setEditingValue('')
+  }
+
+  const handleSaveRename = async (dev, devKey) => {
+    if (!onRenameDevice) return
+    const nextName = editingValue.trim()
+    setSavingNameKey(devKey)
+    try {
+      await onRenameDevice(dev.deviceId, dev.mac, nextName)
+      toast.success(nextName ? `已将终端 ${dev.mac || dev.deviceId} 命名为「${nextName}」` : `已恢复终端 ${dev.mac || dev.deviceId} 默认名称`)
+      setEditingKey('')
+      setEditingValue('')
+    } catch (e) {
+      toast.error(`命名失败：${e?.message || '请稍后重试'}`)
+    } finally {
+      setSavingNameKey('')
     }
   }
 
@@ -209,16 +240,18 @@ export function NetworkPanel({ onBack, netData, loading, refreshing, errorMsg, o
               <span>已连接终端列表</span>
             </div>
             <span style={{ fontSize: 12, color: 'var(--dsw-alias-label-secondary, var(--scu-text-sub))' }}>
-              {isQuotaFull ? '在线名额已满，可下线闲置设备释放名额' : '点击“远程下线”后需二次确认以防误触'}
+              {isQuotaFull ? '在线名额已满，可下线闲置设备 · 支持按 MAC 命名备注' : '支持按 MAC 自定义设备名 · 下线需二次确认'}
             </span>
           </div>
 
           <div className="scu-list">
             {devices.map((dev, idx) => {
               const devKey = `${dev.deviceId || 'dev'}-${dev.ip || idx}`
-              const deviceName = dev.deviceType || dev.deviceName || dev.type || '联网设备'
+              const deviceName = dev.customName || dev.deviceName || dev.deviceType || dev.type || '联网设备'
               const isBusy = offliningKey === devKey
               const isConfirming = confirmKey === devKey
+              const isEditing = editingKey === devKey
+              const isSavingName = savingNameKey === devKey
 
               return (
                 <div
@@ -233,7 +266,7 @@ export function NetworkPanel({ onBack, netData, loading, refreshing, errorMsg, o
                     padding: '14px 18px',
                   }}
                 >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0, flex: 1 }}>
                     <div
                       style={{
                         width: 36,
@@ -249,22 +282,85 @@ export function NetworkPanel({ onBack, netData, loading, refreshing, errorMsg, o
                     >
                       <WifiIcon size={16} />
                     </div>
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                        <span style={{ fontWeight: 600, fontSize: 14 }}>{deviceName}</span>
-                        <span className="scu-badge scu-badge--green" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                          <span
-                            style={{
-                              width: 6,
-                              height: 6,
-                              borderRadius: '50%',
-                              cornerShape: 'round',
-                              background: 'var(--dsw-alias-state-success-primary, var(--scu-green))',
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      {isEditing ? (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          <input
+                            type="text"
+                            className="scu-input"
+                            style={{ width: 210, padding: '4px 8px', fontSize: 13 }}
+                            maxLength={40}
+                            autoFocus
+                            placeholder="输入设备备注名，留空恢复默认"
+                            value={editingValue}
+                            disabled={isSavingName}
+                            onChange={(e) => setEditingValue(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault()
+                                handleSaveRename(dev, devKey)
+                              } else if (e.key === 'Escape') {
+                                e.preventDefault()
+                                cancelRename()
+                              }
                             }}
+                            aria-label="设备自定义名称"
                           />
-                          {dev.status || '在线'}
-                        </span>
-                      </div>
+                          <button
+                            type="button"
+                            className="scu-btn scu-btn--primary scu-btn--sm"
+                            disabled={isSavingName}
+                            onClick={() => handleSaveRename(dev, devKey)}
+                          >
+                            {isSavingName ? '保存中...' : '保存'}
+                          </button>
+                          <button
+                            type="button"
+                            className="scu-btn scu-btn--ghost scu-btn--sm"
+                            disabled={isSavingName}
+                            onClick={cancelRename}
+                          >
+                            取消
+                          </button>
+                        </div>
+                      ) : (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                          <span style={{ fontWeight: 600, fontSize: 14 }}>{deviceName}</span>
+                          {dev.hasCustomName && (
+                            <span
+                              className="scu-badge scu-badge--blue"
+                              style={{ fontSize: 10.5 }}
+                              title={`绑定 MAC: ${dev.mac || dev.deviceId}（原名称: ${dev.rawDeviceName || '校园网在线终端'}）`}
+                            >
+                              已命名
+                            </span>
+                          )}
+                          <span className="scu-badge scu-badge--green" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                            <span
+                              style={{
+                                width: 6,
+                                height: 6,
+                                borderRadius: '50%',
+                                cornerShape: 'round',
+                                background: 'var(--dsw-alias-state-success-primary, var(--scu-green))',
+                              }}
+                            />
+                            {dev.status || '在线'}
+                          </span>
+                          {onRenameDevice && (
+                            <button
+                              type="button"
+                              className="scu-btn scu-btn--ghost scu-btn--sm"
+                              style={{ padding: '2px 6px' }}
+                              title="根据 MAC 地址自定义设备名称"
+                              aria-label={`重命名设备 ${dev.mac || dev.deviceId}`}
+                              onClick={() => startRename(dev, devKey)}
+                            >
+                              <EditIcon size={12} /> 命名
+                            </button>
+                          )}
+                        </div>
+                      )}
                       <div
                         className="scu-num"
                         style={{

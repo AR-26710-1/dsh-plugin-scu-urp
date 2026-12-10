@@ -226,7 +226,30 @@ export async function apiFetch(path, options = {}) {
       return undefined
     }
 
-    let resp = await window.fetch(url, { ...fetchOpts, headers, signal: makeSignal() })
+    let resp
+    try {
+      resp = await window.fetch(url, { ...fetchOpts, headers, signal: makeSignal() })
+    } catch (fetchErr) {
+      const externallyAborted = Boolean(fetchOpts.signal?.aborted)
+      const isReconnectable =
+        !isPublicEndpoint &&
+        !_retried &&
+        !externallyAborted &&
+        (fetchErr?.name === 'TypeError' ||
+          fetchErr?.name === 'TimeoutError' ||
+          /fetch|network|refused|reset|timeout|failed/i.test(String(fetchErr?.message || '')))
+
+      if (!isReconnectable) throw fetchErr
+
+      // 本地后端掉线或重启中：清空本地令牌缓存，经由 DSH Host 受信代理自动唤醒后端并重签令牌后重试一次
+      clearAuthTokenCache()
+      const freshToken = await getAuthToken(true)
+      if (!freshToken) throw fetchErr
+      headers.set('X-Client-Id', getClientId())
+      headers.set('X-Auth-Token', freshToken)
+      headers.set('Authorization', `Bearer ${freshToken}`)
+      resp = await window.fetch(url, { ...fetchOpts, headers, signal: makeSignal() })
+    }
 
     // 如果客户端绑定令牌过期或本地服务重启，自动通过受信宿主重新签发并重试一次
     if (resp.status === 401 && !isPublicEndpoint && !_retried) {

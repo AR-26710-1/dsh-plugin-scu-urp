@@ -475,7 +475,33 @@ export function GradesView({ onRequireLogin }) {
     let scoreCreditSum = 0
     let scoreWeighted = 0
 
-    filtered.forEach((g) => {
+    // 全期搜索跳过已被重修覆盖的历史挂科记录；单学期筛选按课程去重择优
+    const effectiveList = []
+    if (selectedTerm === 'ALL') {
+      filtered.forEach((g) => {
+        if (!g.isRetakeReplaced) effectiveList.push(g)
+      })
+    } else {
+      const byCourse = new Map()
+      filtered.forEach((g) => {
+        const key = g.courseNumber || g.name || g.code
+        const prev = byCourse.get(key)
+        if (!prev) {
+          byCourse.set(key, g)
+          return
+        }
+        const prevPass = isGradePassed(prev) ? 1 : 0
+        const curPass = isGradePassed(g) ? 1 : 0
+        const prevGpa = parseFloat(prev.gpa) || 0
+        const curGpa = parseFloat(g.gpa) || 0
+        if (curPass > prevPass || (curPass === prevPass && (curGpa > prevGpa || (curGpa === prevGpa && getSortableScore(g) > getSortableScore(prev))))) {
+          byCourse.set(key, g)
+        }
+      })
+      byCourse.forEach((v) => effectiveList.push(v))
+    }
+
+    effectiveList.forEach((g) => {
       const cred = parseFloat(g.credit) || 0
       const gpaVal = parseFloat(g.gpa)
       if (cred > 0) {
@@ -506,7 +532,7 @@ export function GradesView({ onRequireLogin }) {
       gpa: curGpaNum !== null ? curGpaNum.toFixed(2) : '--',
       score: curScoreStr,
       credit: creditSum.toFixed(1),
-      count: filtered.length,
+      count: effectiveList.length,
       title: `${termLabel} · ${scopeLabel}加权`,
       baselineNote: deltaText,
     }
@@ -748,11 +774,23 @@ export function GradesView({ onRequireLogin }) {
                 <tbody>
                   {sortedGrades.map((g, i) => {
                     const pass = isGradePassed(g)
+                    const replaced = Boolean(g.isRetakeReplaced)
                     const showLevelSuffix = g.gradeLevel && String(g.gradeLevel).trim() !== String(g.score).trim()
                     return (
-                      <tr key={`${g.code || i}_${g.term || ''}_${i}`}>
+                      <tr key={`${g.code || i}_${g.term || ''}_${i}`} style={replaced ? { opacity: 0.65 } : undefined}>
                         <td>
-                          <div style={{ fontWeight: 600, fontSize: 13 }}>{g.name}</div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                            <span style={{ fontWeight: 600, fontSize: 13 }}>{g.name}</span>
+                            {replaced && (
+                              <span
+                                className="scu-badge"
+                                style={{ fontSize: 10.5 }}
+                                title="同课程已有更高有效成绩，本条历史记录不重复计入 GPA 与总学分"
+                              >
+                                已重修覆盖
+                              </span>
+                            )}
+                          </div>
                           <div style={{ fontSize: 11.5, color: 'var(--scu-text-sub)' }} className="scu-num">
                             {g.code}
                           </div>

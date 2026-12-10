@@ -54,7 +54,37 @@ _RE_SCORE_TOKEN = re.compile(r'/scoreQuery/([^/]+)/allTermScores/data')
 _RE_COLLEGE = re.compile(r'学院[：:]\s*([^\s<]+)')
 _RE_MAJOR = re.compile(r'专业[：:]\s*([^\s<]+)')
 _RE_HTML_TAG = re.compile(r'<[^>]+>')
-_RE_COURSE_PROP_TAIL = re.compile(r'\s*(必修|选修|限选|任选).*$')
+_RE_COURSE_PROP_TAIL = re.compile(r'\s*(?:必修|选修|限选|任选)(?:[\s（(].*)?$')
+_RE_COURSE_CODE_PREFIX = re.compile(r'^(?:\[[^\]]+\]|\([^)]*\d{5,}[^)]*\))\s*')
+_RE_CREDIT_IN_TEXT = re.compile(r'(\d+(?:\.\d+)?)\s*学分')
+_RE_PARENS_CREDIT = re.compile(r'\s*[（(]\s*\d+(?:\.\d+)?\s*学分\s*[）)]')
+_RE_EMPTY_PARENS = re.compile(r'\s*(?:[（(]\s*[）)]|\[\s*\])')
+_RE_GROUP_MIN_CREDITS = re.compile(r'(?:最低|要求|需修|至少|应修)[^0-9]{0,8}(\d+(?:\.\d+)?)\s*学分')
+_RE_GROUP_MIN_COUNT = re.compile(r'(?:(\d+)\s*选\s*(\d+)|(?:任选|至少选|需选|限选)\s*(\d+)\s*门)')
+_RE_PARENS_TAIL = re.compile(r'\s*\([^)]*\)')
+_RE_PE_NORMALIZE = re.compile(r'^(?:大学)?体育(?:[\s\-]*(?:\((\d+)\)|(\d+)))?$')
+_RE_PE_PREFIX = re.compile(r'^(?:大学)?体育(?:[\s\-\(]|$)')
+_RE_ROMAN_SUFFIX = re.compile(r'(?:^|(?<=[\s\-(\[]))(IV|III|II|I|VI|V)(?=$|[\s)\]])')
+
+_ROMAN_UNICODE_MAP = str.maketrans({
+    'Ⅰ': '1', 'Ⅱ': '2', 'Ⅲ': '3', 'Ⅳ': '4', 'Ⅴ': '5', 'Ⅵ': '6',
+    '（': '(', '）': ')', '－': '-', '—': '-', '–': '-', '　': ' ',
+})
+_ROMAN_ASCII_MAP = {'I': '1', 'II': '2', 'III': '3', 'IV': '4', 'V': '5', 'VI': '6'}
+
+_FAIL_LEVELS = frozenset({
+    "F", "不及格", "不合格", "未通过", "缺考", "旷考", "缓考", "取消资格", "NP", "FAIL",
+})
+_PASS_LEVELS = frozenset({
+    "A+", "A", "A-", "B+", "B", "B-", "C+", "C", "C-", "D+", "D", "D-",
+    "优秀", "优", "良好", "良", "中等", "中", "及格", "合格", "通过", "P", "PASS",
+})
+_FIVE_HISTORIES_KEYWORDS = (
+    "党史", "中国共产党史", "中国共产党历史",
+    "新中国史", "中华人民共和国史",
+    "改革开放史", "社会主义发展史", "中华民族发展史",
+    "四史", "五史",
+)
 
 _DAY_CHAR_MAP = {
     "一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "日": 7, "天": 7,
@@ -926,8 +956,101 @@ class SCUUrpClient:
         except (ValueError, TypeError):
             return 0.0
 
+    @staticmethod
+    def _normalize_course_name(name: str) -> str:
+        """规范化课程名称（统一全半角括号/连字符、罗马数字、体育课编号）"""
+        if not name:
+            return ""
+        s = str(name).translate(_ROMAN_UNICODE_MAP).strip()
+        # 常见全角字母数字转为半角
+        normalized_chars = []
+        for ch in s:
+            code = ord(ch)
+            if 0xFF01 <= code <= 0xFF5E:
+                normalized_chars.append(chr(code - 0xFEE0))
+            else:
+                normalized_chars.append(ch)
+        s = "".join(normalized_chars)
+        s = _RE_ROMAN_SUFFIX.sub(lambda m: _ROMAN_ASCII_MAP.get(m.group(1), m.group(1)), s)
+        s = _RE_WHITESPACE.sub(" ", s).strip()
+        # 规范化括号内多余空格
+        s = re.sub(r'\s*\(\s*', '(', s)
+        s = re.sub(r'\s*\)\s*', ')', s)
+        s = re.sub(r'\s*-\s*', '-', s)
+        # 统一体育课写法：大学体育-2 / 体育(2) / 体育2 -> 体育-2
+        m_pe = _RE_PE_NORMALIZE.match(s)
+        if m_pe:
+            num = m_pe.group(1) or m_pe.group(2)
+            return f"体育-{num}" if num else "体育"
+        if s.startswith("大学体育"):
+            s = "体育" + s[len("大学体育"):]
+        return s
+
+    @classmethod
+    def _extract_course_base_name(cls, name: str) -> str:
+        """提取去除括号细分方向后的主干课程名，如 '体育-2(羽毛球)' -> '体育-2'"""
+        norm = cls._normalize_course_name(name)
+        if not norm:
+            return ""
+        stripped = _RE_PARENS_TAIL.sub("", norm).strip()
+        return cls._normalize_course_name(stripped or norm)
+
+    @classmethod
+    def _is_pe_course(cls, name: str) -> bool:
+        """判断是否为公共体育课程（排除体育管理/体育经济等专业课）"""
+        base = cls._extract_course_base_name(name)
+        if not base:
+            return False
+        if base == "体育" or re.match(r'^体育-[1-6]$', base):
+            return True
+        return bool(_RE_PE_PREFIX.match(base)) and not any(
+            kw in base for kw in ("管理", "经济", "产业", "理论", "教学法", "解剖", "心理", "保健")
+        )
+
+    @staticmethod
+    def _is_five_histories_course(name: str, group_name: str = "") -> bool:
+        """判断课程是否属于四史/五史多选一专题"""
+        combined = f"{name} {group_name}"
+        return any(kw in combined for kw in _FIVE_HISTORIES_KEYWORDS)
+
+    @staticmethod
+    def _is_grade_passed(score_str: str, grade_level: str = "", gpa: float = 0.0, unpass_reason: str = "") -> bool:
+        """精准判断单条成绩是否通过（未通过则不可计入已修学分，也不能掩盖培养方案待修）"""
+        lvl = (grade_level or "").strip().upper()
+        if lvl in _FAIL_LEVELS:
+            return False
+        if lvl in _PASS_LEVELS:
+            return True
+        s_clean = (score_str or "").strip().upper()
+        if s_clean in _FAIL_LEVELS:
+            return False
+        if s_clean in _PASS_LEVELS:
+            return True
+        try:
+            return float(score_str) >= 60.0
+        except (ValueError, TypeError):
+            pass
+        if unpass_reason and any(k in unpass_reason for k in ("不及格", "未通过", "缺考", "旷考", "取消")) and gpa <= 0:
+            return False
+        return gpa > 0.0
+
+    @staticmethod
+    def _grade_rank_key(item: Dict[str, Any]) -> Tuple[int, float, float, str]:
+        """同一课程多次修读记录的择优键：已通过优先 > 高 GPA > 高原始分 > 新学期"""
+        passed_flag = 1 if item.get("isPassed") else 0
+        try:
+            gpa_val = float(item.get("gpa") or 0.0)
+        except (ValueError, TypeError):
+            gpa_val = 0.0
+        raw_s = item.get("rawScore") if item.get("rawScore") not in (None, "") else item.get("score")
+        try:
+            score_val = float(raw_s)
+        except (ValueError, TypeError):
+            score_val = -1.0
+        return (passed_flag, gpa_val, score_val, str(item.get("term") or ""))
+
     def get_grades(self) -> Dict[str, Any]:
-        """获取全量成绩并计算加权绩点与均分"""
+        """获取全量成绩并计算加权绩点与均分（按课程号自动去重，杜绝挂科重修重复计入）"""
         page = self.request("GET", "/student/integratedQuery/scoreQuery/allTermScores/index").text
         token_match = _RE_SCORE_TOKEN.search(page)
         if not token_match:
@@ -952,45 +1075,36 @@ class SCUUrpClient:
         elif isinstance(raw_data, list):
             raw_list = raw_data
 
-        formatted_grades = []
-        total_credit = 0.0
-        weighted_gpa_sum = 0.0
-        weighted_score_sum = 0.0
-        score_credit_sum = 0.0
-
-        # 必修课程专用统计 (保研与评奖指标)
-        req_credit = 0.0
-        req_gpa_sum = 0.0
-        req_score_sum = 0.0
-        req_score_credit = 0.0
-        req_course_count = 0
-
-        # 按学期分组统计容器
+        formatted_grades: List[Dict[str, Any]] = []
+        dedup_groups: Dict[str, List[Dict[str, Any]]] = {}
         term_groups: Dict[str, List[Dict[str, Any]]] = {}
 
         for g in raw_list:
             if not isinstance(g, dict):
                 continue
-            kcm = g.get("KCM") or ""
-            kch = g.get("KCH") or ""
-            kxh = g.get("KXH") or ""
+            kcm = str(g.get("KCM") or "").strip()
+            kch = str(g.get("KCH") or "").strip()
+            kxh = str(g.get("KXH") or "").strip()
             try:
                 credit = float(g.get("XF") or 0.0)
             except (ValueError, TypeError):
                 credit = 0.0
 
             score = str(g.get("KCCJ") or "")
-            djm = g.get("DJM") or ""
-            term = g.get("ZXJXJHM") or ""
-            prop = g.get("KCSXMC") or ""
-            unpass_reason = g.get("WTGYYSM") or ""
+            djm = str(g.get("DJM") or "")
+            term = str(g.get("ZXJXJHM") or "")
+            prop = str(g.get("KCSXMC") or "")
+            unpass_reason = str(g.get("WTGYYSM") or "")
 
             # 若录入方式为等级制 (002)，优先展示等级名称
             display_score = djm if g.get("CJLRFSDM") == "002" and djm else (score or djm)
             gpa = self.calculate_gpa(score, djm)
+            is_passed = self._is_grade_passed(score, djm, gpa, unpass_reason)
+            dedup_key = kch if kch else self._normalize_course_name(kcm)
 
             item = {
                 "name": kcm,
+                "courseNumber": kch,
                 "code": f"{kch}_{kxh}" if kxh else kch,
                 "term": term,
                 "credit": credit,
@@ -1001,11 +1115,53 @@ class SCUUrpClient:
                 "isRequired": (prop == "必修"),
                 "gpa": gpa,
                 "unpassReason": unpass_reason,
+                "isPassed": is_passed,
+                "isEffective": True,
+                "isRetakeReplaced": False,
+                "attemptCount": 1,
+                "_dedupKey": dedup_key,
             }
             formatted_grades.append(item)
-
+            dedup_groups.setdefault(dedup_key, []).append(item)
             if term:
                 term_groups.setdefault(term, []).append(item)
+
+        # 按课程号去重择优：挂科后重修通过只计入有效最高记录，避免总学分翻倍及拉低 GPA
+        for group in dedup_groups.values():
+            count = len(group)
+            if count > 1:
+                best = max(group, key=self._grade_rank_key)
+                for it in group:
+                    it["attemptCount"] = count
+                    if it is best:
+                        it["isEffective"] = True
+                        it["isRetakeReplaced"] = False
+                    else:
+                        it["isEffective"] = False
+                        it["isRetakeReplaced"] = True
+
+        total_credit = 0.0
+        weighted_gpa_sum = 0.0
+        weighted_score_sum = 0.0
+        score_credit_sum = 0.0
+        effective_course_count = 0
+
+        # 必修课程专用统计 (保研与评奖指标)
+        req_credit = 0.0
+        req_gpa_sum = 0.0
+        req_score_sum = 0.0
+        req_score_credit = 0.0
+        req_course_count = 0
+
+        for item in formatted_grades:
+            dedup_key = item.pop("_dedupKey", "")
+            if not item["isEffective"]:
+                continue
+            effective_course_count += 1
+            credit = item["credit"]
+            gpa = item["gpa"]
+            score = item["rawScore"]
+            is_req = item["isRequired"]
 
             if credit > 0:
                 total_credit += credit
@@ -1017,8 +1173,7 @@ class SCUUrpClient:
                 except (ValueError, TypeError):
                     pass
 
-                # 必修课加权累计
-                if prop == "必修":
+                if is_req:
                     req_course_count += 1
                     req_credit += credit
                     req_gpa_sum += gpa * credit
@@ -1035,11 +1190,18 @@ class SCUUrpClient:
         required_gpa = round(req_gpa_sum / req_credit, 2) if req_credit > 0 else 0.0
         required_avg_score = round(req_score_sum / req_score_credit, 2) if req_score_credit > 0 else 0.0
 
-        # 学期统计按时间正序排序
+        # 学期统计按时间正序排序，同学期若存在补考/重考记录亦去重择优
         sorted_terms = sorted(list(term_groups.keys()))
         term_stats = []
         for t in sorted_terms:
-            t_items = term_groups[t]
+            by_course: Dict[str, Dict[str, Any]] = {}
+            for x in term_groups[t]:
+                dk = x.get("courseNumber") or self._normalize_course_name(x.get("name", ""))
+                prev = by_course.get(dk)
+                if prev is None or self._grade_rank_key(x) > self._grade_rank_key(prev):
+                    by_course[dk] = x
+
+            t_items = list(by_course.values())
             t_credit = sum(x["credit"] for x in t_items)
             t_gpa_sum = sum(x["gpa"] * x["credit"] for x in t_items)
             t_score_credit = 0.0
@@ -1061,7 +1223,8 @@ class SCUUrpClient:
             })
 
         return {
-            "totalCourses": len(formatted_grades),
+            "totalCourses": effective_course_count,
+            "rawRecordCount": len(formatted_grades),
             "totalCredit": round(total_credit, 1),
             "overallGpa": avg_gpa,
             "overallAvgScore": avg_score,
@@ -1505,6 +1668,189 @@ class SCUUrpClient:
             return 1.0
         return 0.0
 
+    @staticmethod
+    def _infer_default_course_credit(course_name: str, is_required: bool = True) -> float:
+        """在培养方案树节点未提供学分时，按川大常见通识/体育课程规律推断默认学分"""
+        norm = SCUUrpClient._normalize_course_name(course_name)
+        if SCUUrpClient._is_pe_course(norm):
+            return 1.0
+        if "形势与政策" in norm:
+            return 0.5
+        if any(k in norm for k in _FIVE_HISTORIES_KEYWORDS):
+            return 1.0
+        return 2.0 if not is_required else 2.0
+
+    def _fetch_course_credit_from_info2(self, fajhh: str, course_code: str) -> Optional[float]:
+        """按需从培养方案详情页 info2 提取单门课程真实学分（异常时静默返回 None）"""
+        if not fajhh or not course_code:
+            return None
+        try:
+            resp = self.session.get(
+                f"{self.BASE_URL}/student/comprehensiveQuery/search/trainProgram/info2/{fajhh}@{course_code}",
+                headers=self.headers,
+                timeout=4,
+            )
+            if resp.status_code != 200:
+                return None
+            ct = (resp.headers.get("Content-Type") or "").lower()
+            if "json" in ct:
+                payload = resp.json()
+                jhkc = payload.get("jhkc") if isinstance(payload, dict) else None
+                for container in (jhkc, payload):
+                    if isinstance(container, dict):
+                        for k in ("xf", "XF", "credit", "unit"):
+                            val = container.get(k)
+                            if val not in (None, ""):
+                                return float(val)
+            m_xf = _RE_CREDIT_IN_TEXT.search(resp.text or "")
+            if m_xf:
+                return float(m_xf.group(1))
+        except Exception:
+            pass
+        return None
+
+    def _score_program_record(self, rec: Dict[str, Any], major: str, college: str) -> int:
+        """为培养方案候选记录打分择优，优先本专业主方案、避免误匹配辅修/拔尖/合作办学"""
+        famc = str(rec.get("FAMC") or "")
+        zym = str(rec.get("ZYM") or "")
+        xsm = str(rec.get("XSM") or rec.get("XYMC") or "")
+        if major not in famc and major not in zym:
+            return -999
+        score = 0
+        if zym.strip() == major:
+            score += 100
+        elif major in zym:
+            score += 60
+        if major in famc:
+            score += 50
+        if college and (college in xsm or college in famc):
+            score += 30
+        for special_kw in ("辅修", "双学位", "拔尖", "强基", "中外", "合作", "微专业", "实验班"):
+            if special_kw in famc and special_kw not in major:
+                score -= 40
+        return score
+
+    @classmethod
+    def _parse_program_tree(cls, tree: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, Any]]]:
+        """完整解析培养方案树：提取课程号、真实学分、多级分组及其最低修读学分/门数约束"""
+        nodes_by_id: Dict[str, Dict[str, Any]] = {}
+        for node in tree:
+            if not isinstance(node, dict):
+                continue
+            nid = node.get("id")
+            if nid is not None:
+                nodes_by_id[str(nid)] = node
+
+        group_meta: Dict[str, Dict[str, Any]] = {}
+        for nid, node in nodes_by_id.items():
+            raw_g_name = _RE_HTML_TAG.sub("", str(node.get("name") or "")).strip()
+            min_credits = 0.0
+            for k in ("yqzxf", "zdyqzxf", "minCredit", "xf", "XF"):
+                val = node.get(k)
+                if val not in (None, ""):
+                    try:
+                        min_credits = max(min_credits, float(val))
+                    except (ValueError, TypeError):
+                        pass
+            if min_credits <= 0:
+                m_cred = _RE_GROUP_MIN_CREDITS.search(raw_g_name)
+                if m_cred:
+                    try:
+                        min_credits = float(m_cred.group(1))
+                    except (ValueError, TypeError):
+                        pass
+
+            min_count = 0
+            m_cnt = _RE_GROUP_MIN_COUNT.search(raw_g_name)
+            if m_cnt:
+                cnt_str = m_cnt.group(2) or m_cnt.group(3)
+                if cnt_str and cnt_str.isdigit():
+                    min_count = int(cnt_str)
+
+            group_meta[nid] = {
+                "id": nid,
+                "name": raw_g_name,
+                "minCredits": min_credits,
+                "minCount": min_count,
+                "isElectiveGroup": any(kw in raw_g_name for kw in ("选修", "限选", "任选", "选一", "五史", "四史")),
+                "isFiveHistoriesGroup": any(kw in raw_g_name for kw in ("五史", "四史")),
+            }
+
+        def _find_root_category(start_pid: Any) -> str:
+            cur_id = str(start_pid) if start_pid is not None else ""
+            visited = set()
+            last_name = "专业课程"
+            while cur_id and cur_id != "-1" and cur_id not in visited:
+                visited.add(cur_id)
+                cur_node = nodes_by_id.get(cur_id)
+                if not cur_node:
+                    break
+                last_name = _RE_HTML_TAG.sub("", str(cur_node.get("name") or "")).strip() or last_name
+                next_pid = cur_node.get("pId")
+                if next_pid in (-1, "-1", None, ""):
+                    return last_name
+                cur_id = str(next_pid)
+            return last_name
+
+        tree_courses: List[Dict[str, Any]] = []
+        for node in tree:
+            if not isinstance(node, dict):
+                continue
+            url_path = str(node.get("urlPath") or "")
+            if "@" not in url_path:
+                continue
+
+            raw_name = _RE_HTML_TAG.sub("", str(node.get("name") or "")).strip()
+            course_code = url_path.split("@", 1)[1].split("?", 1)[0].strip()
+
+            # 解析学分（优先节点字段 -> 文本提取 -> 暂留 None 待后续补全/推断）
+            parsed_credit: Optional[float] = None
+            for k in ("xf", "XF", "credit", "unit"):
+                val = node.get(k)
+                if val not in (None, ""):
+                    try:
+                        parsed_credit = float(val)
+                        break
+                    except (ValueError, TypeError):
+                        pass
+            if parsed_credit is None:
+                m_c = _RE_CREDIT_IN_TEXT.search(raw_name)
+                if m_c:
+                    try:
+                        parsed_credit = float(m_c.group(1))
+                    except (ValueError, TypeError):
+                        pass
+
+            c_name = _RE_COURSE_CODE_PREFIX.sub("", raw_name)
+            c_name = _RE_COURSE_PROP_TAIL.sub("", c_name)
+            c_name = _RE_PARENS_CREDIT.sub("", c_name)
+            c_name = _RE_CREDIT_IN_TEXT.sub("", c_name)
+            c_name = _RE_EMPTY_PARENS.sub("", c_name).strip(" \t\r\n-")
+            if not c_name:
+                continue
+
+            p_id = node.get("pId")
+            group_id = str(p_id) if p_id is not None else ""
+            g_info = group_meta.get(group_id, {})
+            group_name = g_info.get("name", "")
+            category = _find_root_category(p_id)
+            is_req = ("必修" in raw_name) and not ("限选" in raw_name or "任选" in raw_name)
+
+            tree_courses.append({
+                "name": c_name,
+                "normName": cls._normalize_course_name(c_name),
+                "baseName": cls._extract_course_base_name(c_name),
+                "courseCode": course_code,
+                "credit": parsed_credit,
+                "isRequired": is_req,
+                "category": category,
+                "groupId": group_id,
+                "groupName": group_name,
+                "isFiveHistories": cls._is_five_histories_course(c_name, group_name),
+            })
+
+        return tree_courses, group_meta
+
     def get_study_plan(
         self,
         grades_data: Optional[Dict[str, Any]] = None,
@@ -1537,21 +1883,59 @@ class SCUUrpClient:
                 except Exception:
                     sched_res = None
 
-        all_grades = grades_res.get("grades", [])
+        raw_grades = grades_res.get("grades", [])
+
+        # 若外部传入的数据未带 isRetakeReplaced 标记，先在本地按课程号/规范化名择优去重，确保基准统计一致性
+        effective_grade_records: List[Dict[str, Any]] = []
+        if raw_grades and all("isRetakeReplaced" in g for g in raw_grades if isinstance(g, dict)):
+            effective_grade_records = [g for g in raw_grades if isinstance(g, dict) and not g.get("isRetakeReplaced")]
+        else:
+            grouped: Dict[str, List[Dict[str, Any]]] = {}
+            for g in raw_grades:
+                if not isinstance(g, dict):
+                    continue
+                cno = str(g.get("courseNumber") or "").strip()
+                if not cno:
+                    raw_code = str(g.get("code") or "").strip()
+                    cno = raw_code.split("_", 1)[0].strip() if raw_code else ""
+                dk = cno if cno else self._normalize_course_name(g.get("name", ""))
+                score_str = str(g.get("rawScore") or g.get("score") or "")
+                djm = str(g.get("gradeLevel") or "")
+                gpa_tmp = float(g["gpa"]) if g.get("gpa") is not None else self.calculate_gpa(score_str, djm)
+                enriched = {
+                    **g,
+                    "courseNumber": cno,
+                    "gpa": gpa_tmp,
+                    "isPassed": g["isPassed"] if "isPassed" in g else self._is_grade_passed(score_str, djm, gpa_tmp, str(g.get("unpassReason") or "")),
+                }
+                grouped.setdefault(dk, []).append(enriched)
+            for grp in grouped.values():
+                effective_grade_records.append(max(grp, key=self._grade_rank_key))
 
         total_weighted_score = 0.0
         total_credit = 0.0
+        passed_credit = 0.0
         req_weighted_score = 0.0
         req_credit = 0.0
         total_weighted_gpa = 0.0
         req_weighted_gpa = 0.0
 
         completed_courses = []
-        completed_names = set()
+        completed_codes = set()
+        completed_norm_names = set()
+        completed_base_names = set()
+        pe_taken_records: List[Tuple[str, str]] = []  # (key, norm_name)
+        has_taken_five_histories = False
 
-        for g in all_grades:
-            name = g.get("name", "").strip()
-            completed_names.add(name)
+        for g in effective_grade_records:
+            name = str(g.get("name") or "").strip()
+            norm_name = self._normalize_course_name(name)
+            base_name = self._extract_course_base_name(name)
+            cno = str(g.get("courseNumber") or "").strip()
+            if not cno:
+                raw_code = str(g.get("code") or "").strip()
+                cno = raw_code.split("_", 1)[0].strip() if raw_code else ""
+
             credit = float(g.get("credit", 0.0))
             is_req = bool(g.get("isRequired"))
 
@@ -1561,6 +1945,12 @@ class SCUUrpClient:
                 score_val = 75.0
 
             gpa_val = float(g["gpa"]) if g.get("gpa") is not None else self.score_to_gpa(score_val)
+            is_passed = g["isPassed"] if "isPassed" in g else self._is_grade_passed(
+                str(g.get("rawScore") or g.get("score") or ""),
+                str(g.get("gradeLevel") or ""),
+                gpa_val,
+                str(g.get("unpassReason") or ""),
+            )
 
             total_weighted_score += score_val * credit
             total_credit += credit
@@ -1570,15 +1960,30 @@ class SCUUrpClient:
                 req_credit += credit
                 req_weighted_gpa += gpa_val * credit
 
+            if is_passed:
+                passed_credit += credit
+                if cno:
+                    completed_codes.add(cno)
+                if norm_name:
+                    completed_norm_names.add(norm_name)
+                if base_name:
+                    completed_base_names.add(base_name)
+                if self._is_pe_course(name):
+                    pe_taken_records.append((f"grade:{cno or norm_name}:{g.get('term', '')}", base_name))
+                if self._is_five_histories_course(name):
+                    has_taken_five_histories = True
+
             completed_courses.append({
                 "id": f"comp-{len(completed_courses)}",
                 "name": name,
+                "courseNumber": cno,
                 "credit": credit,
                 "score": score_val,
                 "gradeLevel": g.get("gradeLevel", ""),
                 "property": g.get("property", "必修" if is_req else "选修"),
                 "isRequired": is_req,
-                "status": "COMPLETED",
+                "isPassed": bool(is_passed),
+                "status": "COMPLETED" if is_passed else "FAILED",
                 "term": g.get("term", ""),
                 "gpa": gpa_val,
             })
@@ -1590,18 +1995,42 @@ class SCUUrpClient:
 
         # 2. 整理当前进行中修读课程（课表）
         in_progress_courses = []
-        in_progress_names = set()
+        in_progress_codes = set()
+        in_progress_norm_names = set()
+        in_progress_base_names = set()
         if sched_res:
             for c in sched_res.get("courses", []):
-                c_name = c.get("name", "").strip()
-                if c_name not in completed_names:
+                c_name = str(c.get("name") or "").strip()
+                c_num = str(c.get("courseNumber") or "").strip()
+                c_norm = self._normalize_course_name(c_name)
+                c_base = self._extract_course_base_name(c_name)
+
+                # 仅当课程号相同、完整规范化名相同，或（非泛化“体育”且课表无子项括号时）主干名相同时，才视为同一门已通过课程；
+                # 避免《大学体育(游泳)》已修导致在读的《体育(羽毛球)》被误吞并
+                already_passed = bool(
+                    (c_num and c_num in completed_codes)
+                    or (c_norm and c_norm in completed_norm_names)
+                    or (c_base and c_base != "体育" and "(" not in c_norm and c_base in completed_base_names)
+                )
+                if not already_passed:
                     credit = float(c.get("credit", 2.0))
                     prop = c.get("property", "必修")
                     is_req = ("必修" in prop)
-                    in_progress_names.add(c_name)
+                    if c_num:
+                        in_progress_codes.add(c_num)
+                    if c_norm:
+                        in_progress_norm_names.add(c_norm)
+                    if c_base:
+                        in_progress_base_names.add(c_base)
+                    if self._is_pe_course(c_name):
+                        pe_taken_records.append((f"prog:{c_num or c_norm}", c_base))
+                    if self._is_five_histories_course(c_name):
+                        has_taken_five_histories = True
+
                     in_progress_courses.append({
                         "id": f"prog-{len(in_progress_courses)}",
                         "name": c_name,
+                        "courseNumber": c_num,
                         "credit": credit,
                         "score": 85.0,
                         "gradeLevel": "B+",
@@ -1611,6 +2040,33 @@ class SCUUrpClient:
                         "term": "当前在读学期",
                         "gpa": self.score_to_gpa(85.0),
                     })
+
+        # 构建体育课编号精确命中集合与无编号泛体育课计数兜底
+        matched_pe_numbers = set()
+        unnumbered_pe_count = 0
+        seen_pe_keys = set()
+        for pe_key, pe_base in pe_taken_records:
+            if pe_key in seen_pe_keys:
+                continue
+            seen_pe_keys.add(pe_key)
+            m_pe = _RE_PE_NORMALIZE.match(pe_base)
+            pe_num = (m_pe.group(1) or m_pe.group(2)) if m_pe else None
+            if pe_num and pe_num.isdigit():
+                matched_pe_numbers.add(int(pe_num))
+            else:
+                unnumbered_pe_count += 1
+
+        # 无编号泛体育课依次填补未匹配的 1..4 体育槽位
+        for slot in (1, 2, 3, 4):
+            if unnumbered_pe_count <= 0:
+                break
+            if slot not in matched_pe_numbers:
+                matched_pe_numbers.add(slot)
+                unnumbered_pe_count -= 1
+
+        taken_codes = completed_codes | in_progress_codes
+        taken_norm_names = completed_norm_names | in_progress_norm_names
+        taken_base_names = completed_base_names | in_progress_base_names
 
         # 3. 提取方案大纲与待修读课程（优先复用 get_schedule 已解析的学院/专业，避免重复请求 weekLySchedule）
         with self._cache_lock:
@@ -1645,8 +2101,13 @@ class SCUUrpClient:
                     if ent is not None and (time.monotonic() - ent[0]) <= 1800.0:
                         prog_cached = ent[1]
 
+                matched_fajhh = ""
+                group_meta: Dict[str, Dict[str, Any]] = {}
                 if prog_cached is not None:
-                    required_total_credit, program_name, tree_courses = prog_cached
+                    if len(prog_cached) >= 5:
+                        required_total_credit, program_name, tree_courses, matched_fajhh, group_meta = prog_cached[:5]
+                    else:
+                        required_total_credit, program_name, tree_courses = prog_cached[:3]
                 else:
                     resp_load = self.session.post(
                         f"{self.BASE_URL}/student/comprehensiveQuery/search/trainProgram/load",
@@ -1656,14 +2117,13 @@ class SCUUrpClient:
                     ).json()
 
                     records = resp_load.get("data", {}).get("records", [])
-                    matched_fajhh = ""
+                    best_score = -1
                     for rec in records:
-                        famc = rec.get("FAMC", "")
-                        zym = rec.get("ZYM", "")
-                        if major in famc or major in zym:
-                            matched_fajhh = rec.get("FAJHH")
-                            program_name = famc
-                            break
+                        sc = self._score_program_record(rec, major, college)
+                        if sc > best_score:
+                            best_score = sc
+                            matched_fajhh = rec.get("FAJHH") or ""
+                            program_name = rec.get("FAMC") or program_name
 
                     tree_courses = []
                     if matched_fajhh:
@@ -1677,51 +2137,126 @@ class SCUUrpClient:
                         jh = resp_detail.get("jhFajhb", {})
                         required_total_credit = float(jh.get("yqzxf", 165.0))
                         tree = resp_detail.get("treeList", [])
-
-                        category_map = {}
-                        for node in tree:
-                            p_id = node.get("pId")
-                            n_id = node.get("id")
-                            raw_name = _RE_HTML_TAG.sub('', node.get("name", "")).strip()
-                            if p_id == -1 or p_id == "-1":
-                                category_map[n_id] = raw_name
-                            elif node.get("urlPath") and "@" in node.get("urlPath"):
-                                c_name = _RE_COURSE_PROP_TAIL.sub('', raw_name).strip()
-                                tree_courses.append({
-                                    "name": c_name,
-                                    "isRequired": "必修" in raw_name,
-                                    "category": category_map.get(p_id, "专业课程"),
-                                })
+                        tree_courses, group_meta = self._parse_program_tree(tree)
 
                         with self._cache_lock:
                             self._program_cache[prog_key] = (
                                 time.monotonic(),
-                                (required_total_credit, program_name, tree_courses),
+                                (required_total_credit, program_name, tree_courses, matched_fajhh, group_meta),
                             )
 
-                # O(1) 集合差集过滤待修读课程（消除原 O(N*M) 线性扫描）
-                default_gpa_85 = self.score_to_gpa(85.0)
+                # 第一轮遍历：精确判定每门培养方案课程是否已通过/在读，并聚合课程组完成情况
+                def _is_tree_course_taken(tc: Dict[str, Any]) -> bool:
+                    c_code = tc.get("courseCode") or ""
+                    if c_code and c_code in taken_codes:
+                        return True
+                    c_norm = tc.get("normName") or self._normalize_course_name(tc.get("name", ""))
+                    c_base = tc.get("baseName") or self._extract_course_base_name(tc.get("name", ""))
+                    if c_norm and c_norm in taken_norm_names:
+                        return True
+                    if c_base and c_base in taken_base_names:
+                        return True
+                    if self._is_pe_course(c_base):
+                        m_pe = _RE_PE_NORMALIZE.match(c_base)
+                        if m_pe:
+                            pe_n = m_pe.group(1) or m_pe.group(2)
+                            if pe_n and int(pe_n) in matched_pe_numbers:
+                                return True
+                    return False
+
+                group_taken_stats: Dict[str, Dict[str, Any]] = {}
+                group_five_hist_counts: Dict[str, int] = {}
+                taken_flags: List[bool] = []
+
                 for tc in tree_courses:
+                    is_taken = _is_tree_course_taken(tc)
+                    taken_flags.append(is_taken)
+                    gid = tc.get("groupId") or ""
+                    if gid:
+                        if tc.get("isFiveHistories"):
+                            group_five_hist_counts[gid] = group_five_hist_counts.get(gid, 0) + 1
+                        if is_taken:
+                            st = group_taken_stats.setdefault(gid, {"count": 0, "credits": 0.0})
+                            st["count"] += 1
+                            st["credits"] += float(
+                                tc.get("credit")
+                                if tc.get("credit") is not None
+                                else self._infer_default_course_credit(tc["name"], tc["isRequired"])
+                            )
+
+                # 识别未达标的五史及限选组，仅在确有必要时为缺省学分的待修课按需补充 info2 学分
+                default_gpa_85 = self.score_to_gpa(85.0)
+                info2_fetch_budget = 12
+                for tc, is_taken in zip(tree_courses, taken_flags):
+                    if is_taken:
+                        continue
                     c_name = tc["name"]
-                    if c_name not in completed_names and c_name not in in_progress_names:
-                        is_req = tc["isRequired"]
-                        pending_courses.append({
-                            "id": f"pend-{len(pending_courses)}",
-                            "name": c_name,
-                            "credit": 3.0,
-                            "score": 85.0,
-                            "gradeLevel": "待修",
-                            "property": "必修" if is_req else "选修",
-                            "isRequired": is_req,
-                            "category": tc["category"],
-                            "status": "PENDING",
-                            "term": "后续学期",
-                            "gpa": default_gpa_85,
-                        })
+                    gid = tc.get("groupId") or ""
+                    g_meta = group_meta.get(gid, {})
+
+                    is_five_hist = bool(tc.get("isFiveHistories") or g_meta.get("isFiveHistoriesGroup"))
+                    if is_five_hist and has_taken_five_histories:
+                        continue
+
+                    # 检查选修/限选组是否已满足最低学分或最低门数要求
+                    is_group_elective = (
+                        not tc["isRequired"]
+                        or g_meta.get("isElectiveGroup")
+                        or group_five_hist_counts.get(gid, 0) >= 2
+                    )
+                    if is_group_elective and gid:
+                        taken_st = group_taken_stats.get(gid, {"count": 0, "credits": 0.0})
+                        min_cred = float(g_meta.get("minCredits") or 0.0)
+                        min_cnt = int(g_meta.get("minCount") or 0)
+                        if min_cred > 0 and taken_st["credits"] >= min_cred:
+                            continue
+                        if min_cnt > 0 and taken_st["count"] >= min_cnt:
+                            continue
+
+                    course_credit = tc.get("credit")
+                    if course_credit is None and matched_fajhh and tc.get("courseCode") and info2_fetch_budget > 0:
+                        info2_fetch_budget -= 1
+                        fetched_cred = self._fetch_course_credit_from_info2(matched_fajhh, tc["courseCode"])
+                        if fetched_cred is not None:
+                            tc["credit"] = fetched_cred
+                            course_credit = fetched_cred
+
+                    if course_credit is None:
+                        course_credit = self._infer_default_course_credit(c_name, tc["isRequired"])
+
+                    group_note = ""
+                    if is_five_hist:
+                        group_note = "五史任选 1 门"
+                    elif is_group_elective and g_meta:
+                        min_cred = float(g_meta.get("minCredits") or 0.0)
+                        min_cnt = int(g_meta.get("minCount") or 0)
+                        if min_cnt > 0:
+                            group_note = f"{g_meta.get('name') or '限选组'}（需修 {min_cnt} 门）"
+                        elif min_cred > 0:
+                            group_note = f"{g_meta.get('name') or '限选组'}（需修 {min_cred:g} 学分）"
+
+                    is_req = tc["isRequired"]
+                    pending_courses.append({
+                        "id": f"pend-{len(pending_courses)}",
+                        "name": c_name,
+                        "courseCode": tc.get("courseCode", ""),
+                        "credit": float(course_credit),
+                        "score": 85.0,
+                        "gradeLevel": "待修",
+                        "property": "必修" if is_req else "选修",
+                        "isRequired": is_req,
+                        "category": tc["category"],
+                        "groupName": tc.get("groupName", ""),
+                        "groupNote": group_note,
+                        "status": "PENDING",
+                        "term": "后续学期",
+                        "gpa": default_gpa_85,
+                    })
         except Exception:
             pass
 
         in_progress_credits = sum(c["credit"] for c in in_progress_courses)
+        completed_credits_rounded = round(passed_credit, 1)
 
         return {
             "programName": program_name,
@@ -1729,16 +2264,16 @@ class SCUUrpClient:
             "major": major,
             "grade": f"{grade_year}级" if grade_year else "",
             "requiredTotalCredits": required_total_credit,
-            "completedCredits": total_credit,
+            "completedCredits": completed_credits_rounded,
             "inProgressCredits": in_progress_credits,
-            "pendingCredits": max(0.0, round(required_total_credit - total_credit - in_progress_credits, 1)),
+            "pendingCredits": max(0.0, round(required_total_credit - completed_credits_rounded - in_progress_credits, 1)),
             "baseStats": {
                 "overallAvgScore": base_overall_avg,
                 "overallGpa": base_overall_gpa,
                 "requiredAvgScore": base_req_avg,
                 "requiredGpa": base_req_gpa,
-                "totalCredit": total_credit,
-                "requiredCredit": req_credit,
+                "totalCredit": round(total_credit, 1),
+                "requiredCredit": round(req_credit, 1),
                 "totalCourses": len(completed_courses),
             },
             "completedCourses": completed_courses,

@@ -14,6 +14,37 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const TRUSTED_CLIENT_ORIGIN_RE = /^(https?:\/\/(localhost|127\.0\.0\.1|\[::1\]|tauri\.localhost)(:\d{1,5})?|(tauri|dsh|dsh-app|cordis|vscode-webview|app|electron|chrome-extension):\/\/[a-zA-Z0-9._\-:]*)$/i
 const VALID_CLIENT_ID_RE = /^[a-zA-Z0-9._\-:]{4,128}$/
 
+// 模块级生命周期状态：协调热重载无缝复用与插件真正卸载/退出时的进程回收
+let activePluginInstances = 0
+let pendingShutdownTimer = null
+let managedBackendPid = null
+let hasManagedBackend = false
+let lastShutdownFn = null
+let exitHookRegistered = false
+
+function registerProcessExitHook() {
+  if (exitHookRegistered) return
+  exitHookRegistered = true
+  const runCleanup = () => {
+    if (pendingShutdownTimer) {
+      clearTimeout(pendingShutdownTimer)
+      pendingShutdownTimer = null
+    }
+    if (hasManagedBackend && typeof lastShutdownFn === 'function') {
+      try {
+        lastShutdownFn()
+      } catch (_) {}
+    }
+  }
+  process.once('SIGTERM', runCleanup)
+  process.once('SIGINT', runCleanup)
+  process.once('beforeExit', () => {
+    if (activePluginInstances === 0 && hasManagedBackend && typeof lastShutdownFn === 'function') {
+      runCleanup()
+    }
+  })
+}
+
 // 标准通用工具输出 Schema
 const STD_OUTPUT_SCHEMA = {
   type: 'object',
@@ -30,10 +61,16 @@ export function apply(ctx, config) {
   const serviceUrl = config?.serviceUrl || 'http://127.0.0.1:48080'
   const autoStart = config?.autoStartServer !== false
 
-  // 托管启动后端时生成的运行期动态主密钥（仅在 Host 内存与子进程环境变量间传递，不落盘）
-  let runtimeMasterToken = ''
+  activePluginInstances += 1
+  if (pendingShutdownTimer) {
+    clearTimeout(pendingShutdownTimer)
+    pendingShutdownTimer = null
+  }
+
+  // 主密钥统一持久化在 server/.auth_secret，确保 DSH 热重载及重启后与常驻后端完全一致
+  const primaryTokenPath = path.resolve(__dirname, 'server', '.auth_secret')
   const tokenPaths = [
-    path.resolve(__dirname, 'server', '.auth_secret'),
+    primaryTokenPath,
     path.resolve(__dirname, '.auth_secret'),
   ]
   let cachedAuthToken = ''
@@ -70,12 +107,56 @@ export function apply(ctx, config) {
         }
       } catch (_) {}
     }
+    if (forceRefresh) {
+      cachedAuthToken = ''
+      cachedAuthPath = ''
+      cachedAuthMtimeMs = -1
+    }
     return cachedAuthToken || ''
   }
 
+  function writeFileAuthTokenAtomic(token) {
+    const dir = path.dirname(primaryTokenPath)
+    fs.mkdirSync(dir, { recursive: true })
+    const tmpPath = `${primaryTokenPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`
+    try {
+      const writeOpts = process.platform === 'win32'
+        ? { encoding: 'utf-8' }
+        : { encoding: 'utf-8', mode: 0o600 }
+      fs.writeFileSync(tmpPath, token, writeOpts)
+      fs.renameSync(tmpPath, primaryTokenPath)
+      if (process.platform !== 'win32') {
+        try { fs.chmodSync(primaryTokenPath, 0o600) } catch (_) {}
+      }
+      const st = fs.statSync(primaryTokenPath)
+      cachedAuthToken = token
+      cachedAuthPath = primaryTokenPath
+      cachedAuthMtimeMs = st.mtimeMs
+      cachedAuthCheckedAt = Date.now()
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath)
+      } catch (_) {}
+      throw err
+    }
+  }
+
+  function getOrCreateAuthToken() {
+    const existing = readFileAuthToken(true)
+    if (existing) return existing
+    const generated = crypto.randomBytes(32).toString('hex')
+    try {
+      writeFileAuthTokenAtomic(generated)
+    } catch (err) {
+      console.warn('[SCU-URP] 持久化主密钥失败，将使用运行期临时密钥:', err.message)
+      cachedAuthToken = generated
+      cachedAuthCheckedAt = Date.now()
+    }
+    return generated
+  }
+
   function getAuthToken(forceRefresh = false) {
-    if (runtimeMasterToken) return runtimeMasterToken
-    return readFileAuthToken(forceRefresh)
+    return readFileAuthToken(forceRefresh) || getOrCreateAuthToken()
   }
 
   async function authFetch(url, options = {}) {
@@ -87,16 +168,11 @@ export function apply(ctx, config) {
     }
     let resp = await fetch(url, { ...options, headers })
     if (resp.status === 401) {
-      // 若托管内存密钥与当前在线后端不匹配（例如用户手动用 start.bat 启动了后端），回退尝试读取磁盘 .auth_secret
       const fileToken = readFileAuthToken(true)
       if (fileToken && fileToken !== token) {
         headers['X-Auth-Token'] = fileToken
         headers['Authorization'] = `Bearer ${fileToken}`
-        const retryResp = await fetch(url, { ...options, headers })
-        if (retryResp.status !== 401) {
-          runtimeMasterToken = ''
-        }
-        return retryResp
+        return await fetch(url, { ...options, headers })
       }
     }
     return resp
@@ -115,7 +191,6 @@ export function apply(ctx, config) {
     for (let i = 0; i < 12; i++) {
       await new Promise((r) => setTimeout(r, 200))
       if (!(await isServiceAlive())) {
-        runtimeMasterToken = ''
         return true
       }
     }
@@ -144,15 +219,26 @@ export function apply(ctx, config) {
       body: JSON.stringify({ clientId: cid, origin: orig, ttlSeconds }),
     }, '无法从本地教务后端签发客户端绑定令牌')
 
-    // 若端口上运行着旧版后端（缺少 /api/auth/client-token 返回 404），尝试平滑重启为新版后端后再签发一次
-    if (!res.success && autoStart && String(res.error || '').includes('404')) {
-      const stopped = await tryRestartLegacyBackend()
-      if (stopped && await ensureBackendRunning(true)) {
-        res = await callBackend('/api/auth/client-token', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ clientId: cid, origin: orig, ttlSeconds }),
-        }, '无法从本地教务后端签发客户端绑定令牌')
+    // 若端口上运行着旧版后端（404）或主密钥失配/掉线（401 / 连接异常），尝试自动重启或唤醒后再签发一次
+    if (!res.success && autoStart) {
+      const errStr = String(res.error || '')
+      if (errStr.includes('404')) {
+        const stopped = await tryRestartLegacyBackend()
+        if (stopped && await ensureBackendRunning(true)) {
+          res = await callBackend('/api/auth/client-token', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ clientId: cid, origin: orig, ttlSeconds }),
+          }, '无法从本地教务后端签发客户端绑定令牌')
+        }
+      } else if (errStr.includes('401') || errStr.includes('Unauthorized') || errStr.includes('无法连接')) {
+        if (await ensureBackendRunning(true)) {
+          res = await callBackend('/api/auth/client-token', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ clientId: cid, origin: orig, ttlSeconds }),
+          }, '无法从本地教务后端签发客户端绑定令牌')
+        }
       }
     }
 
@@ -185,40 +271,113 @@ export function apply(ctx, config) {
     return ''
   }
 
-  async function isServiceAlive() {
+  async function getServiceHealthInfo() {
     try {
-      const res = await fetch(`${serviceUrl}/api/health`, { signal: AbortSignal.timeout(500) })
-      return res.ok
+      const res = await fetch(`${serviceUrl}/api/health`, { signal: AbortSignal.timeout(1200) })
+      if (!res.ok) return null
+      return await res.json().catch(() => ({ status: 'ok' }))
+    } catch (_) {
+      return null
+    }
+  }
+
+  async function isServiceAlive() {
+    return Boolean(await getServiceHealthInfo())
+  }
+
+  async function isServiceAuthorized() {
+    try {
+      const res = await authFetch(`${serviceUrl}/api/status`, {
+        signal: AbortSignal.timeout(1200),
+      })
+      if (!res.ok) return false
+      const data = await res.json().catch(() => null)
+      return Boolean(data && data.authenticated === true)
     } catch (_) {
       return false
     }
   }
 
-  function resolvePythonRuntime(serverDir, serverScript) {
-    if (process.env.SCU_PYTHON_BIN && fs.existsSync(process.env.SCU_PYTHON_BIN)) {
-      return { bin: process.env.SCU_PYTHON_BIN, args: [serverScript] }
+  function readPidFile(serverDir) {
+    try {
+      const pidFile = path.resolve(serverDir, 'data', 'service.pid')
+      if (fs.existsSync(pidFile)) {
+        const raw = fs.readFileSync(pidFile, 'utf-8').trim()
+        const pid = Number(raw)
+        if (Number.isInteger(pid) && pid > 0) return pid
+      }
+    } catch (_) {}
+    return null
+  }
+
+  /**
+   * 当端口上存活着主密钥失配的旧版僵尸后端（例如旧版本仅用内存密钥启动）时，
+   * 通过健康检查/PID 文件定位并终止旧进程，打破热重载 401 死锁。
+   */
+  async function terminateStaleBackendIfUnauthorized(serverDir, healthInfo) {
+    if (await isServiceAuthorized()) return true
+
+    const candidatePids = []
+    const healthPid = Number(healthInfo?.pid)
+    if (Number.isInteger(healthPid) && healthPid > 0) candidatePids.push(healthPid)
+    const filePid = readPidFile(serverDir)
+    if (filePid && !candidatePids.includes(filePid)) candidatePids.push(filePid)
+
+    let killed = false
+    for (const pid of candidatePids) {
+      try {
+        process.kill(pid, 'SIGTERM')
+        killed = true
+      } catch (_) {}
+    }
+
+    if (!killed) return false
+    for (let i = 0; i < 12; i++) {
+      await new Promise((r) => setTimeout(r, 200))
+      if (!(await isServiceAlive())) {
+        return true
+      }
+    }
+    return false
+  }
+
+  function resolvePythonRuntime(serverDir) {
+    const customBin = process.env.SCU_PYTHON_BIN
+    if (customBin && fs.existsSync(customBin)) {
+      return { bin: customBin, prefixArgs: [] }
     }
 
     if (process.platform === 'win32') {
       const localAppData = process.env.LOCALAPPDATA || (process.env.USERPROFILE ? path.join(process.env.USERPROFILE, 'AppData', 'Local') : '')
       const candidates = [
+        path.join(serverDir, '.venv', 'Scripts', 'pythonw.exe'),
+        path.join(__dirname, '.venv', 'Scripts', 'pythonw.exe'),
         path.join(serverDir, '.venv', 'Scripts', 'python.exe'),
         path.join(__dirname, '.venv', 'Scripts', 'python.exe'),
+        localAppData && path.join(localAppData, 'Programs', 'Python', 'Python313', 'pythonw.exe'),
+        localAppData && path.join(localAppData, 'Programs', 'Python', 'Python312', 'pythonw.exe'),
+        localAppData && path.join(localAppData, 'Programs', 'Python', 'Python311', 'pythonw.exe'),
+        localAppData && path.join(localAppData, 'Programs', 'Python', 'Python313', 'python.exe'),
         localAppData && path.join(localAppData, 'Programs', 'Python', 'Python312', 'python.exe'),
         localAppData && path.join(localAppData, 'Programs', 'Python', 'Python311', 'python.exe'),
       ].filter(Boolean)
 
       for (const cand of candidates) {
         try {
-          if (fs.existsSync(cand)) return { bin: cand, args: [serverScript] }
+          if (fs.existsSync(cand)) return { bin: cand, prefixArgs: [] }
         } catch (_) {}
       }
-      return { bin: 'py', args: ['-3.12', serverScript] }
+      const winDir = process.env.WINDIR || 'C:\\Windows'
+      const pywLauncher = path.join(winDir, 'pyw.exe')
+      if (fs.existsSync(pywLauncher)) {
+        return { bin: pywLauncher, prefixArgs: ['-3.12'] }
+      }
+      return { bin: 'py', prefixArgs: ['-3.12'] }
     }
 
     const unixVenv = path.join(serverDir, '.venv', 'bin', 'python')
-    if (fs.existsSync(unixVenv)) return { bin: unixVenv, args: [serverScript] }
-    return { bin: 'python3', args: [serverScript] }
+    if (fs.existsSync(unixVenv)) return { bin: unixVenv, prefixArgs: [] }
+    return { bin: 'python3', prefixArgs: [] }
   }
 
   function openRotatedLogFd(logFile) {
@@ -230,75 +389,176 @@ export function apply(ctx, config) {
     return fs.openSync(logFile, 'a')
   }
 
+  function spawnDirectDaemon(bin, prefixArgs, serverDir, serverScript, logFile, env) {
+    let outFd = null
+    try {
+      outFd = openRotatedLogFd(logFile)
+      const child = spawn(bin, [...prefixArgs, serverScript], {
+        cwd: serverDir,
+        detached: true,
+        stdio: ['ignore', outFd, outFd],
+        windowsHide: true,
+        env,
+      })
+      child.once('error', (err) => {
+        console.warn('[SCU-URP] 自动启动 Python 后端服务失败:', err.message)
+      })
+      if (child.pid) managedBackendPid = child.pid
+      child.unref()
+      return child
+    } finally {
+      if (outFd !== null) {
+        try { fs.closeSync(outFd) } catch (_) {}
+      }
+    }
+  }
+
+  function spawnViaWindowsLauncher(bin, prefixArgs, serverDir, serverScript, spawnDaemonScript, logFile, env) {
+    return new Promise((resolve) => {
+      let host = '127.0.0.1'
+      let port = '48080'
+      try {
+        const parsed = new URL(serviceUrl)
+        host = parsed.hostname || host
+        port = String(parsed.port || (parsed.protocol === 'https:' ? 443 : 80))
+      } catch (_) {}
+
+      const launcherArgs = [
+        ...prefixArgs,
+        spawnDaemonScript,
+        '--app', serverScript,
+        '--log', logFile,
+        '--host', host,
+        '--port', port,
+      ]
+      let stdoutBuf = ''
+      let stderrBuf = ''
+      let settled = false
+      let fallbackTimer = null
+      const finish = (ok, pid = null) => {
+        if (settled) return
+        settled = true
+        if (fallbackTimer) {
+          clearTimeout(fallbackTimer)
+          fallbackTimer = null
+        }
+        if (pid) managedBackendPid = pid
+        resolve(ok)
+      }
+
+      const fallbackToDirect = (reason) => {
+        if (settled) return
+        if (reason) console.warn('[SCU-URP] spawn_daemon 回退直接启动:', reason)
+        try {
+          spawnDirectDaemon(bin, prefixArgs, serverDir, serverScript, logFile, env)
+          finish(true)
+        } catch (_) {
+          finish(false)
+        }
+      }
+
+      const launcher = spawn(bin, launcherArgs, {
+        cwd: serverDir,
+        detached: false,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env,
+      })
+
+      fallbackTimer = setTimeout(() => {
+        fallbackToDirect('启动器 6s 未退出超时')
+      }, 6000)
+
+      launcher.stdout?.on('data', (chunk) => {
+        stdoutBuf += chunk.toString('utf-8')
+      })
+      launcher.stderr?.on('data', (chunk) => {
+        stderrBuf += chunk.toString('utf-8')
+      })
+
+      launcher.once('error', (err) => {
+        fallbackToDirect(err?.message || 'spawn error')
+      })
+
+      launcher.once('exit', (code) => {
+        if (code === 0) {
+          let pid = null
+          try {
+            const parsed = JSON.parse(stdoutBuf.trim())
+            if (Number.isInteger(Number(parsed?.pid))) pid = Number(parsed.pid)
+          } catch (_) {}
+          finish(true, pid)
+        } else {
+          fallbackToDirect(`exit code ${code}${stderrBuf.trim() ? `: ${stderrBuf.trim()}` : ''}`)
+        }
+      })
+    })
+  }
+
   let bootPromise = null
 
   /**
    * 轻量化唤醒本地 Python 后端服务：
-   * - 启动阶段传入 waitForReady=false，仅异步拉起进程，避免启动期轮询阻塞 DSH
-   * - 工具调用断连时传入 waitForReady=true，等待端口就绪后自动重试
+   * - 主密钥始终持久化在 server/.auth_secret，确保宿主热重载后令牌一致不 401
+   * - Windows 下通过 spawn_daemon.py + pythonw.exe 无黑框拉起并尝试脱离宿主 Job Object
+   * - 启动阶段传入 waitForReady=false，避免阻塞 DSH；断连重试时传入 waitForReady=true
    */
   function ensureBackendRunning(waitForReady = false) {
     if (bootPromise) return bootPromise
 
     bootPromise = (async () => {
-      if (await isServiceAlive()) return true
-
       const serverDir = path.resolve(__dirname, 'server')
+      const healthInfo = await getServiceHealthInfo()
+      if (healthInfo) {
+        const authed = await isServiceAuthorized()
+        if (authed) {
+          hasManagedBackend = true
+          return true
+        }
+        // 端口存活但主密钥不匹配，清理旧版僵尸进程后再重启
+        const cleared = await terminateStaleBackendIfUnauthorized(serverDir, healthInfo)
+        if (!cleared && await isServiceAlive()) {
+          return false
+        }
+      }
+
       const serverScript = path.resolve(serverDir, 'app.py')
+      const spawnDaemonScript = path.resolve(serverDir, 'spawn_daemon.py')
       const logDir = path.resolve(serverDir, 'data')
       try {
         fs.mkdirSync(logDir, { recursive: true })
       } catch (_) {}
 
       const logFile = path.resolve(logDir, 'daemon.log')
-      const { bin, args } = resolvePythonRuntime(serverDir, serverScript)
+      const { bin, prefixArgs } = resolvePythonRuntime(serverDir)
+      const persistedMasterToken = getOrCreateAuthToken()
+      const childEnv = {
+        ...process.env,
+        SCU_AUTH_TOKEN: persistedMasterToken,
+        PYTHONIOENCODING: 'utf-8',
+        PYTHONUNBUFFERED: '1',
+      }
 
-      let outFd = null
       try {
-        outFd = openRotatedLogFd(logFile)
-        // 为本次托管启动生成纯内存高熵主密钥并通过进程环境变量注入（不落盘，彻底隔离本机其他进程）
-        const spawnedMasterToken = runtimeMasterToken || crypto.randomBytes(32).toString('hex')
-        runtimeMasterToken = spawnedMasterToken
-        const child = spawn(bin, args, {
-          cwd: serverDir,
-          detached: true,
-          stdio: ['ignore', outFd, outFd],
-          windowsHide: true,
-          env: {
-            ...process.env,
-            SCU_AUTH_TOKEN: spawnedMasterToken,
-            PYTHONIOENCODING: 'utf-8',
-            PYTHONUNBUFFERED: '1',
-          },
-        })
-        child.once('error', (err) => {
-          if (runtimeMasterToken === spawnedMasterToken) runtimeMasterToken = ''
-          console.warn('[SCU-URP] 自动启动 Python 后端服务失败:', err.message)
-        })
-        child.once('exit', (code) => {
-          // 若子进程异常退出（如端口冲突），立即清空内存密钥，防止污染后续鉴权
-          if (code !== 0 && runtimeMasterToken === spawnedMasterToken) {
-            runtimeMasterToken = ''
-          }
-        })
-        child.unref()
+        hasManagedBackend = true
+        if (process.platform === 'win32' && fs.existsSync(spawnDaemonScript)) {
+          await spawnViaWindowsLauncher(bin, prefixArgs, serverDir, serverScript, spawnDaemonScript, logFile, childEnv)
+        } else {
+          spawnDirectDaemon(bin, prefixArgs, serverDir, serverScript, logFile, childEnv)
+        }
 
         if (!waitForReady) return false
 
         for (let i = 0; i < 25; i++) {
           await new Promise((r) => setTimeout(r, i < 6 ? 250 : 400))
           if (await isServiceAlive()) {
-            console.log(`[SCU-URP] 后端服务已就绪 (PID: ${child.pid}, ${serviceUrl})`)
+            const pidLabel = managedBackendPid || readPidFile(serverDir) || 'unknown'
+            console.log(`[SCU-URP] 后端服务已就绪 (PID: ${pidLabel}, ${serviceUrl})`)
             return true
           }
         }
       } catch (e) {
-        runtimeMasterToken = ''
         console.warn('[SCU-URP] 启动子进程异常:', e.message)
-      } finally {
-        if (outFd !== null) {
-          try { fs.closeSync(outFd) } catch (_) {}
-        }
       }
       return false
     })().finally(() => {
@@ -308,13 +568,48 @@ export function apply(ctx, config) {
     return bootPromise
   }
 
-  // 延迟 1.2s 非阻塞拉起后端，避开 DSH 自身启动 I/O 高峰
+  function shutdownManagedBackend() {
+    if (!hasManagedBackend) return
+    hasManagedBackend = false
+    const token = readFileAuthToken(false)
+    const headers = {}
+    if (token) {
+      headers['X-Auth-Token'] = token
+      headers['Authorization'] = `Bearer ${token}`
+    }
+    fetch(`${serviceUrl}/api/system/shutdown`, {
+      method: 'POST',
+      headers,
+      signal: AbortSignal.timeout(1000),
+    }).catch(() => null)
+  }
+
+  // 延迟 1.2s 非阻塞拉起后端，并在插件彻底卸载/退出时自动回收后端进程
   if (autoStart) {
+    lastShutdownFn = shutdownManagedBackend
+    registerProcessExitHook()
     ctx.effect(() => {
       const timer = setTimeout(() => {
         ensureBackendRunning(false)
       }, 1200)
-      return () => clearTimeout(timer)
+      return () => {
+        clearTimeout(timer)
+        activePluginInstances = Math.max(0, activePluginInstances - 1)
+        if (activePluginInstances === 0 && hasManagedBackend) {
+          if (pendingShutdownTimer) clearTimeout(pendingShutdownTimer)
+          pendingShutdownTimer = setTimeout(() => {
+            pendingShutdownTimer = null
+            if (activePluginInstances === 0) {
+              shutdownManagedBackend()
+            }
+          }, 3000)
+          pendingShutdownTimer.unref?.()
+        }
+      }
+    })
+  } else if (typeof ctx.effect === 'function') {
+    ctx.effect(() => () => {
+      activePluginInstances = Math.max(0, activePluginInstances - 1)
     })
   }
 

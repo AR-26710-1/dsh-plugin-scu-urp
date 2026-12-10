@@ -267,7 +267,11 @@ export function CourseGrabView({ onRequireLogin }) {
   // 状态与队列同步定时器（根据运行状态动态调整刷新节奏）
   useEffect(() => {
     const timer = setInterval(refreshQueueAndStatus, isRunning ? 2000 : 6000)
-    return () => clearInterval(timer)
+    window.addEventListener('scu-grab-refresh', refreshQueueAndStatus)
+    return () => {
+      clearInterval(timer)
+      window.removeEventListener('scu-grab-refresh', refreshQueueAndStatus)
+    }
   }, [isRunning, refreshQueueAndStatus])
 
   useEffect(() => {

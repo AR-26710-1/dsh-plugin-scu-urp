@@ -230,6 +230,41 @@ export function ServicesView({ onRequireLogin }) {
           if (!resp.ok) throw new Error(res.detail || res.message || '下线失败')
           await fetchNet(true)
         }}
+        onRenameDevice={async (deviceId, mac, name) => {
+          const resp = await apiFetch('/api/wfw/network/device-name', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ deviceId, mac, name }),
+          })
+          const res = await resp.json().catch(() => ({}))
+          if (!resp.ok) throw new Error(res.detail || res.message || '保存终端名称失败')
+          const targetId = String(res.deviceId || deviceId || mac || '').replace(/[:\-\s]/g, '').toUpperCase()
+          const nextName = res.name || ''
+          setNetData((prev) => {
+            if (!prev || !Array.isArray(prev.devices)) return prev
+            const updatedDevices = prev.devices.map((dev) => {
+              const devNorm = String(dev.deviceId || dev.mac || '').replace(/[:\-\s]/g, '').toUpperCase()
+              if (devNorm !== targetId) return dev
+              const rawName = dev.rawDeviceName || '校园网在线终端'
+              const effectiveName = nextName || rawName
+              return {
+                ...dev,
+                rawDeviceName: rawName,
+                customName: nextName,
+                hasCustomName: Boolean(nextName),
+                deviceName: effectiveName,
+                deviceType: effectiveName,
+              }
+            })
+            const nextAliases = { ...(prev.deviceAliases || {}) }
+            if (nextName) nextAliases[targetId] = nextName
+            else delete nextAliases[targetId]
+            const nextNet = { ...prev, devices: updatedDevices, deviceAliases: nextAliases }
+            SCU_CACHE.set('wfw_network', nextNet)
+            return nextNet
+          })
+          return res
+        }}
       />
     )
   }

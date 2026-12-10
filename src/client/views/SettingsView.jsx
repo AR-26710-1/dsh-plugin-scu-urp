@@ -78,8 +78,13 @@ export function SettingsView({
     setMsg({ text: '', isError: false })
     try {
       const resp = await apiFetch('/api/auth/qrcode/new')
-      const data = await resp.json()
-      if (!resp.ok) throw new Error(data.detail || '获取微信二维码失败')
+      const data = await resp.json().catch(() => ({}))
+      if (!resp.ok) {
+        if (resp.status === 401) {
+          throw new Error('本地服务鉴权未就绪，请点击「刷新二维码」重试或重启插件')
+        }
+        throw new Error(data.detail || '获取微信二维码失败')
+      }
       setQrCodeData(data)
       setQrState('waiting')
       setQrStatusText('请使用手机微信「扫一扫」登录')

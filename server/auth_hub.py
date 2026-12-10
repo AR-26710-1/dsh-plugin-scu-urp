@@ -198,10 +198,10 @@ class SCUUnifiedAuthHub:
 
         raise RuntimeError("验证码连续识别未通过，请稍后重试。")
 
-    def _create_wx_session(self) -> requests.Session:
+    def _create_wx_session(self, use_env_proxy: bool = False) -> requests.Session:
         """创建请求微信开放平台专用的 HTTP 会话"""
         s = requests.Session()
-        s.trust_env = False
+        s.trust_env = bool(use_env_proxy)
         adapter = HTTPAdapter(pool_connections=8, pool_maxsize=16)
         s.mount("https://", adapter)
         s.mount("http://", adapter)
@@ -522,7 +522,8 @@ class SCUUnifiedAuthHub:
             state_token = data.get("state")
             enterprise_auth_id = data.get("enterpriseAuthId") or self.WECHAT_AUTH_ID
             if not app_id or not redirect_url or not state_token:
-                raise RuntimeError("获取四川大学微信扫码登录配置失败")
+                detail = d_init.get("message") or "返回配置缺失"
+                raise RuntimeError(f"获取四川大学微信扫码登录配置失败: {detail}")
 
             # 2. 动态读取 client_id 并请求微信开放平台 qrconnect 获取真实二维码 uuid
             client_id = self._get_idaas_client_id(id_session)
@@ -535,11 +536,28 @@ class SCUUnifiedAuthHub:
                 f"&state={urllib.parse.quote(str(state_token))}"
                 "&login_type=jssdk&self_redirect=default"
             )
-            r_wx = wx_session.get(
-                wx_qrconnect_url,
-                timeout=15,
-                headers={"Referer": f"{self.BASE_IDSCU}/"},
-            )
+            try:
+                r_wx = wx_session.get(
+                    wx_qrconnect_url,
+                    timeout=15,
+                    headers={"Referer": f"{self.BASE_IDSCU}/"},
+                )
+            except requests.RequestException:
+                # 若直连公网微信开放平台失败，自动尝试跟随系统代理重连一次
+                try:
+                    wx_session.close()
+                except Exception:
+                    pass
+                try:
+                    wx_session = self._create_wx_session(use_env_proxy=True)
+                except TypeError:
+                    # 兼容单元测试直接替换了零参 lambda 的场景
+                    wx_session = self._create_wx_session()
+                r_wx = wx_session.get(
+                    wx_qrconnect_url,
+                    timeout=15,
+                    headers={"Referer": f"{self.BASE_IDSCU}/"},
+                )
             r_wx.raise_for_status()
             m_uuid = _RE_WX_QR_UUID.search(r_wx.text)
             if not m_uuid:

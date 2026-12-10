@@ -266,7 +266,8 @@ export function StudyPlanView({ onRequireLogin }) {
     return list.filter((c) => {
       if (statusFilter !== 'ALL') {
         if (statusFilter === 'CUSTOM_SIM' && !c.isCustom) return false
-        if (statusFilter !== 'CUSTOM_SIM' && c.status !== statusFilter) return false
+        if (statusFilter === 'COMPLETED' && c.status !== 'COMPLETED' && c.status !== 'FAILED') return false
+        if (statusFilter !== 'CUSTOM_SIM' && statusFilter !== 'COMPLETED' && c.status !== statusFilter) return false
       }
       if (propertyFilter === 'REQUIRED' && !c.isRequired) return false
       if (propertyFilter === 'ELECTIVE' && c.isRequired) return false
@@ -544,11 +545,12 @@ export function StudyPlanView({ onRequireLogin }) {
             <tbody>
               {displayCourses.map((c) => {
                 const isInProg = c.status === 'IN_PROGRESS'
+                const isCompletedOrFailed = c.status === 'COMPLETED' || c.status === 'FAILED'
                 const editable =
                   isInProg ||
                   c.isCustom ||
                   (c.status === 'PENDING' && c.isIncludedInSim) ||
-                  (c.status === 'COMPLETED' && c.isRetake)
+                  (isCompletedOrFailed && c.isRetake)
 
                 const displayGpa = editable
                   ? scoreToScuGpa(c.currentSimScore)
@@ -559,7 +561,14 @@ export function StudyPlanView({ onRequireLogin }) {
                 return (
                   <tr key={c.id}>
                     <td>
-                      <div style={{ fontWeight: 600, fontSize: 13 }}>{c.name}</div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <span style={{ fontWeight: 600, fontSize: 13 }}>{c.name}</span>
+                        {c.groupNote && (
+                          <span className="scu-badge scu-badge--blue" style={{ fontSize: 10.5 }}>
+                            {c.groupNote}
+                          </span>
+                        )}
+                      </div>
                       {c.term && (
                         <div style={{ fontSize: 11.5, color: 'var(--scu-text-sub)' }} className="scu-num">
                           {c.term}
@@ -578,14 +587,24 @@ export function StudyPlanView({ onRequireLogin }) {
                           className={`scu-badge ${
                             c.status === 'COMPLETED'
                               ? 'scu-badge--green'
-                              : isInProg
-                                ? 'scu-badge--amber'
-                                : c.isCustom
-                                  ? 'scu-badge--blue'
-                                  : ''
+                              : c.status === 'FAILED'
+                                ? 'scu-badge--red'
+                                : isInProg
+                                  ? 'scu-badge--amber'
+                                  : c.isCustom
+                                    ? 'scu-badge--blue'
+                                    : ''
                           }`}
                         >
-                          {c.status === 'COMPLETED' ? '已修' : isInProg ? '在读' : c.isCustom ? '自选模拟' : '待修'}
+                          {c.status === 'COMPLETED'
+                            ? '已修'
+                            : c.status === 'FAILED'
+                              ? '未通过'
+                              : isInProg
+                                ? '在读'
+                                : c.isCustom
+                                  ? '自选模拟'
+                                  : '待修'}
                         </span>
                         {isInProg && !c.isIncludedInSim && (
                           <span style={{ fontSize: 11, color: 'var(--scu-text-sub)' }}>调分即计入</span>
@@ -641,7 +660,7 @@ export function StudyPlanView({ onRequireLogin }) {
                       ) : (
                         <div style={{ display: 'flex', alignItems: 'center', gap: 10 }} className="scu-num">
                           <span style={{ fontWeight: 600, fontSize: 13 }}>{c.score ?? '--'}</span>
-                          {c.status === 'COMPLETED' && (
+                          {isCompletedOrFailed && (
                             <span style={{ fontSize: 12, color: 'var(--scu-text-sub)' }}>
                               GPA {displayGpa.toFixed(1)}
                             </span>
@@ -676,7 +695,7 @@ export function StudyPlanView({ onRequireLogin }) {
                           {c.isIncludedInSim ? '移出测算' : '纳入测算'}
                         </button>
                       )}
-                      {c.status === 'COMPLETED' && (
+                      {isCompletedOrFailed && (
                         <button
                           type="button"
                           className={`scu-btn scu-btn--sm ${c.isRetake ? '' : 'scu-btn--ghost'}`}

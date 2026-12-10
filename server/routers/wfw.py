@@ -17,6 +17,12 @@ class DeviceOfflineRequest(BaseModel):
     ip: Optional[str] = ""
 
 
+class DeviceNameRequest(BaseModel):
+    mac: Optional[str] = ""
+    deviceId: Optional[str] = ""
+    name: str = ""
+
+
 class CardNoteRequest(BaseModel):
     recordId: str
     note: str
@@ -102,6 +108,25 @@ def offline_wfw_device_api(req: DeviceOfflineRequest):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"终端下线操作异常: {str(e)}")
+
+
+@router.post("/api/wfw/network/device-name")
+def set_wfw_device_name_api(req: DeviceNameRequest):
+    """按 MAC 地址保存或清除校园网在线终端自定义名称"""
+    target_mac = (req.mac or req.deviceId or "").strip()
+    if not target_mac:
+        raise HTTPException(status_code=400, detail="设备 MAC 地址不能为空")
+    try:
+        res = state.wfw_client.set_device_custom_name(target_mac, req.name or "")
+        if not res.get("success"):
+            raise HTTPException(status_code=500, detail=res.get("message", "保存终端名称失败"))
+        return res
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"保存终端名称异常: {str(e)}")
 
 
 @router.get("/api/wfw/apps/all")
