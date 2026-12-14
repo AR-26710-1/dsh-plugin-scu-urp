@@ -139,5 +139,22 @@ app.include_router(wfw.router)
 app.include_router(grab.router)
 
 
+DEFAULT_SERVER_PORT = 48080
+
+
+def get_server_port() -> int:
+    """读取并校验 SCU_PORT 环境变量，未设置或非法时回退至默认端口 48080"""
+    raw = os.environ.get("SCU_PORT", "").strip()
+    if not raw:
+        return DEFAULT_SERVER_PORT
+    try:
+        port = int(raw)
+    except ValueError:
+        return DEFAULT_SERVER_PORT
+    if 1 <= port <= 65535:
+        return port
+    return DEFAULT_SERVER_PORT
+
+
 if __name__ == "__main__":
-    uvicorn.run(app, host="127.0.0.1", port=48080, log_level="warning")
+    uvicorn.run(app, host="127.0.0.1", port=get_server_port(), log_level="warning")
