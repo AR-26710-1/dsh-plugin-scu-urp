@@ -339,7 +339,19 @@ export function ExamsView({ onRequireLogin }) {
       }}
     >
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10, marginBottom: 10 }}>
-        <div style={{ fontSize: 14.5, fontWeight: 650, lineHeight: 1.35 }}>{ex.courseName || '未命名课程'}</div>
+        <div style={{ minWidth: 0 }}>
+          <div style={{ fontSize: 14.5, fontWeight: 650, lineHeight: 1.35 }}>{ex.courseName || '未命名课程'}</div>
+          {(ex.courseCode || ex.examName) && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 4, flexWrap: 'wrap' }}>
+              {ex.examName && <span className="scu-badge" style={{ fontSize: 11 }}>{ex.examName}</span>}
+              {ex.courseCode && (
+                <span className="scu-num" style={{ fontSize: 11.5, color: 'var(--scu-text-tertiary)' }}>
+                  {ex.courseCode}{ex.unitNumber ? `-${ex.unitNumber}` : ''}
+                </span>
+              )}
+            </div>
+          )}
+        </div>
         <span className={`${ex._badge.cls} scu-num`}>{ex._badge.text}</span>
       </div>
       <div style={{ display: 'flex', flexDirection: 'column', gap: 7, fontSize: 12.5, color: 'var(--scu-text-sub)' }}>
@@ -354,6 +366,21 @@ export function ExamsView({ onRequireLogin }) {
           </span>
           <span className="scu-badge scu-num">座位 {ex.seatNumber || '现场公布'}</span>
         </div>
+        {ex.examTip && (
+          <div
+            style={{
+              marginTop: 2,
+              padding: '5px 8px',
+              borderRadius: 'var(--scu-radius-sm)',
+              background: 'var(--scu-amber-soft)',
+              color: 'var(--scu-amber-label)',
+              fontSize: 11.5,
+              lineHeight: 1.45,
+            }}
+          >
+            提示：{ex.examTip}
+          </div>
+        )}
       </div>
     </div>
   )

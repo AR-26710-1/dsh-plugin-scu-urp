@@ -1354,6 +1354,161 @@ class SCUUrpClient:
         m = _RE_TOKEN_1.search(html_text) or _RE_TOKEN_2.search(html_text)
         return m.group(1).strip() if m else ""
 
+    @staticmethod
+    def _parse_exams_from_index_html(html_text: str) -> List[Dict[str, Any]]:
+        """
+        直接解析 GET /student/examinationManagement/examPlan/index 页面中的 UTF-8 时间轴 (#timeline-1)。
+        避开教务处 /examPlan/detail 接口自身 ISO-8859-1 编码导致全部中文变成 '?' 且缺少座位号的问题。
+        """
+        if not html_text:
+            return []
+
+        # 剥离数字水印节点，避免时间戳混入正文
+        cleaned_html = re.sub(
+            r'<div[^>]*class=["\']watermark-text["\'][^>]*>[\s\S]*?</div>',
+            "",
+            html_text,
+            flags=re.IGNORECASE,
+        )
+
+        # 仅截取 #timeline-1 时间轴区域（若不存在 #timeline-2 则用全文兜底）
+        m_tl1 = re.search(r'<div[^>]*id=["\']timeline-1["\'][^>]*>([\s\S]*?)(?=<div[^>]*id=["\']timeline-2["\']|$)', cleaned_html, re.IGNORECASE)
+        section = m_tl1.group(1) if m_tl1 else cleaned_html
+
+        container_starts = [
+            m.start()
+            for m in re.finditer(r'<div[^>]*class=["\'][^"\']*\btimeline-container\b[^"\']*["\']', section, re.IGNORECASE)
+        ]
+        blocks: List[str] = []
+        if container_starts:
+            for idx, pos in enumerate(container_starts):
+                end_pos = container_starts[idx + 1] if idx + 1 < len(container_starts) else len(section)
+                blocks.append(section[pos:end_pos])
+        else:
+            blocks = [section]
+
+        results: List[Dict[str, Any]] = []
+        for block in blocks:
+            term_name = ""
+            m_term = re.search(
+                r'<div[^>]*class=["\'][^"\']*\btimeline-label\b[^"\']*["\'][^>]*>([\s\S]*?)</div>',
+                block,
+                re.IGNORECASE,
+            )
+            if m_term:
+                term_name = re.sub(
+                    r"\s+",
+                    " ",
+                    html.unescape(_RE_HTML_TAG.sub("", m_term.group(1))).replace("\xa0", " "),
+                ).strip()
+
+            item_starts = [
+                m.start()
+                for m in re.finditer(r'<div[^>]*class=["\'][^"\']*\btimeline-item\b[^"\']*["\']', block, re.IGNORECASE)
+            ]
+            for idx, pos in enumerate(item_starts):
+                end_pos = item_starts[idx + 1] if idx + 1 < len(item_starts) else len(block)
+                item_html = block[pos:end_pos]
+
+                # 左侧日期徽章兜底 (如 20270104 -> 2027-01-04)
+                info_date = ""
+                m_info = re.search(
+                    r'<div[^>]*class=["\'][^"\']*\btimeline-info\b[^"\']*["\'][^>]*>([\s\S]*?)</div>',
+                    item_html,
+                    re.IGNORECASE,
+                )
+                if m_info:
+                    m_ymd = re.search(r'(\d{4})(\d{2})(\d{2})', m_info.group(1))
+                    if m_ymd:
+                        info_date = f"{m_ymd.group(1)}-{m_ymd.group(2)}-{m_ymd.group(3)}"
+
+                # 课程标题（含课程号-课序号与课程名）
+                m_title = re.search(
+                    r'<h5[^>]*class=["\'][^"\']*\bwidget-title\b[^"\']*["\'][^>]*>([\s\S]*?)</h5>',
+                    item_html,
+                    re.IGNORECASE,
+                )
+                if not m_title:
+                    continue
+                raw_title = re.sub(
+                    r"\s+",
+                    " ",
+                    html.unescape(_RE_HTML_TAG.sub("", m_title.group(1))).replace("\xa0", " "),
+                ).strip()
+                if not raw_title:
+                    continue
+
+                course_code = ""
+                unit_number = ""
+                course_name = raw_title
+                m_code = re.match(r'^[（(]\s*([A-Za-z0-9]+)(?:\s*[-－]\s*([A-Za-z0-9]+))?\s*[）)]\s*(.+)$', raw_title)
+                if m_code:
+                    course_code = m_code.group(1).strip()
+                    unit_number = (m_code.group(2) or "").strip()
+                    course_name = m_code.group(3).strip()
+
+                # 正文明细区域（按 </br> / <br> 切分，避开内部 watermark-container 嵌套 div）
+                m_main = re.search(
+                    r'<div[^>]*class=["\'][^"\']*\bwidget-main\b[^"\']*["\'][^>]*>([\s\S]*)$',
+                    item_html,
+                    re.IGNORECASE,
+                )
+                body_html = m_main.group(1) if m_main else item_html
+                body_html = re.split(r'<h[1-6]\b', body_html, maxsplit=1, flags=re.IGNORECASE)[0]
+                raw_lines = re.split(r'</?br\s*/?>', body_html, flags=re.IGNORECASE)
+
+                exam_name = ""
+                exam_time = ""
+                location = ""
+                seat_number = ""
+                admission_number = ""
+                exam_tip = ""
+
+                for raw_line in raw_lines:
+                    line_txt = _RE_HTML_TAG.sub("", raw_line)
+                    line_txt = html.unescape(line_txt).replace("\xa0", " ")
+                    line_txt = re.sub(r"\s+", " ", line_txt).strip()
+                    if not line_txt:
+                        continue
+                    m_kv = re.match(r'^([^:：]{1,14})[:：]\s*(.*)$', line_txt)
+                    if not m_kv:
+                        continue
+                    k = re.sub(r"\s+", "", m_kv.group(1))
+                    v = m_kv.group(2).strip()
+                    if k == "考试名称":
+                        exam_name = v
+                    elif k == "考试时间":
+                        exam_time = v
+                    elif k in ("地点", "考试地点"):
+                        location = v
+                    elif k == "座位号":
+                        seat_number = v
+                    elif k == "准考证号":
+                        admission_number = v
+                    elif k in ("考试提示信息", "考试提示", "备注"):
+                        exam_tip = "" if v in ("无", "暂无", "-") else v
+
+                if exam_time and info_date and not re.search(r'\d{4}[-/年]\d{1,2}[-/月]\d{1,2}', exam_time):
+                    exam_time = f"{info_date} {exam_time}".strip()
+                elif not exam_time and info_date:
+                    exam_time = info_date
+
+                results.append({
+                    "courseName": course_name,
+                    "courseCode": course_code,
+                    "unitNumber": unit_number,
+                    "termName": term_name,
+                    "examName": exam_name,
+                    "examTime": exam_time,
+                    "location": location,
+                    "seatNumber": seat_number,
+                    "admissionNumber": admission_number,
+                    "examTip": exam_tip,
+                    "status": exam_name or "已排考",
+                })
+
+        return results
+
     def get_exams(self, force_new_quiz: bool = False) -> Dict[str, Any]:
         """获取近期考试日程安排；若教务处要求先完成考风考纪测试，则返回同步题目与规章提醒"""
         idx_resp = self.request("GET", "/student/examinationManagement/examPlan/index")
@@ -1436,34 +1591,38 @@ class SCUUrpClient:
         with self._exam_quiz_lock:
             self._exam_quiz_state = None
 
-        now = datetime.date.today()
-        start_date = (now - datetime.timedelta(days=30)).strftime("%Y-%m-%d")
-        end_date = (now + datetime.timedelta(days=120)).strftime("%Y-%m-%d")
+        # 优先解析 /examPlan/index 页面中的 UTF-8 时间轴 HTML（完整含课程名、地点、座位号与考务提示）
+        results = self._parse_exams_from_index_html(html_text)
+        has_timeline_markup = ("timeline-container" in html_text) or ("考试时间轴" in html_text)
 
-        url = f"/student/examinationManagement/examPlan/detail?start={start_date}&end={end_date}"
-        resp = self.request("GET", url)
-        data = resp.json()
+        if not results and not has_timeline_markup:
+            now = datetime.date.today()
+            start_date = (now - datetime.timedelta(days=30)).strftime("%Y-%m-%d")
+            end_date = (now + datetime.timedelta(days=120)).strftime("%Y-%m-%d")
 
-        raw_list = []
-        if isinstance(data, dict):
-            if isinstance(data.get("list"), list):
-                raw_list = data.get("list") or []
-            elif isinstance(data.get("data"), list):
-                raw_list = data.get("data") or []
-        elif isinstance(data, list):
-            raw_list = data
+            url = f"/student/examinationManagement/examPlan/detail?start={start_date}&end={end_date}"
+            resp = self.request("GET", url)
+            data = resp.json()
 
-        results = []
-        for e in raw_list:
-            if not isinstance(e, dict):
-                continue
-            results.append({
-                "courseName": e.get("kcm") or e.get("title") or "",
-                "examTime": e.get("kssj") or (f"{e.get('start', '')} ~ {e.get('end', '')}" if e.get("start") else ""),
-                "location": e.get("ksdd") or e.get("place") or "",
-                "seatNumber": e.get("zwh") or "",
-                "status": e.get("status") or "",
-            })
+            raw_list = []
+            if isinstance(data, dict):
+                if isinstance(data.get("list"), list):
+                    raw_list = data.get("list") or []
+                elif isinstance(data.get("data"), list):
+                    raw_list = data.get("data") or []
+            elif isinstance(data, list):
+                raw_list = data
+
+            for e in raw_list:
+                if not isinstance(e, dict):
+                    continue
+                results.append({
+                    "courseName": e.get("kcm") or e.get("title") or "",
+                    "examTime": e.get("kssj") or (f"{e.get('start', '')} ~ {e.get('end', '')}" if e.get("start") else ""),
+                    "location": e.get("ksdd") or e.get("place") or "",
+                    "seatNumber": e.get("zwh") or "",
+                    "status": e.get("status") or "",
+                })
 
         return {
             "quizRequired": False,

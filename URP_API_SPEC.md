@@ -248,9 +248,10 @@ flowchart TD
 * **提交考风考纪答案**：`POST /student/examinationManagement/examPlan/tijiao`
   * **表单载荷**：`das={按题号与选项顺序逗号拼接的选项字母}&tokenValue={页面tokenValue}`。
   * **返回 JSON**：`{"data": {"result": "ok" | "错误提示" | "/logout...", "token": "新token"}}`。
-* **日历查询**：`GET /student/examinationManagement/examPlan/detail?start={YYYY-MM-DD}&end={YYYY-MM-DD}`
-  * **要求**：必须带 `X-Requested-With: XMLHttpRequest`。
-  * **返回**：考试日程 JSON。若当前区间无考试，服务端返回 `{"status": "203"}`。
+* **考试时间轴解析（主数据源）**：`GET /student/examinationManagement/examPlan/index`
+  * 通过测试后，页面 `#timeline-1` 时间轴内以无损 UTF-8 HTML 渲染全部考试（含课程号-课序号、课程名、考试名称、周次/日期/星期/时段、校区与教室、座位号、准考证号、考试提示信息）。
+* **日历视图接口（不推荐单独依赖）**：`GET /student/examinationManagement/examPlan/detail?start={YYYY-MM-DD}&end={YYYY-MM-DD}`
+  * **已知上游缺陷**：服务端以 `text/plain; charset=iso-8859-1` 输出，中文字符在服务端输出前即损坏为 `?` 且缺失座位号字段，仅适合作为无时间轴兜底。若当前区间无考试，返回 `{"status": "203"}`。
 
 ---
 

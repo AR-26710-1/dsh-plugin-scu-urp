@@ -104,6 +104,48 @@ SAMPLE_QUIZ_JSON = {
 }
 
 SAMPLE_UNLOCKED_HTML = "<html><body><div>个人考试安排</div></body></html>"
+SAMPLE_TIMELINE_UNLOCKED_HTML = """
+<html><body>
+<div id="timeline-1">
+  <div class="timeline-container">
+    <div class="timeline-label"><span class="label"><b>2026-2027学年秋</b></span></div>
+    <div class="timeline-items">
+      <div class="timeline-item clearfix">
+        <div class="timeline-info"><font>20270104</font></div>
+        <div class="widget-box">
+          <div class="widget-header"><h5 class="widget-title smaller">（603196020-14）学术英语写作-1</h5></div>
+          <div class="widget-body"><div class="widget-main">
+            <div class="watermark-container"><div class="watermark-inner"><div class="watermark-text">20261214181843</div></div></div>
+            考试名称:&nbsp;期末考试</br>
+            考试时间:&nbsp; 19周&nbsp; 2027-01-04 &nbsp; 星期一 &nbsp;10:30-12:30 </br>
+            地点:&nbsp;江安&nbsp;综合楼C座&nbsp;C307</br>
+            座位号:&nbsp;126</br>
+            准考证号:&nbsp; </br>
+            <span style='color: red;'>考试提示信息：&nbsp;无</span>
+          </div></div>
+        </div>
+      </div>
+      <div class="timeline-item clearfix">
+        <div class="timeline-info"><font>20270108</font></div>
+        <div class="widget-box">
+          <div class="widget-header"><h5 class="widget-title smaller">（202566030-01）光学（强基班）</h5></div>
+          <div class="widget-body"><div class="widget-main">
+            考试名称:&nbsp;期末考试</br>
+            考试时间:&nbsp; 19周&nbsp; 2027-01-08 &nbsp; 星期五 &nbsp;16:30-18:30 </br>
+            地点:&nbsp;江安&nbsp;一教B座&nbsp;B105</br>
+            座位号:&nbsp;17</br>
+            准考证号:&nbsp;ZK2027001</br>
+            <span style='color: red;'>考试提示信息：&nbsp;可携带无编程功能计算器</span>
+          </div></div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <h4 class="header smaller lighter grey">未安排具体考试时间的课程，详见备注</h4>
+</div>
+<div id="timeline-2" class="hide"></div>
+</body></html>
+"""
 SAMPLE_EXAMS_DETAIL = {
     "list": [
         {
@@ -273,6 +315,43 @@ class TestExamQuizProtocol(unittest.TestCase):
             submit_res = client.submit_exam_discipline_quiz(auto_fill=True)
             self.assertTrue(submit_res["passed"])
             self.assertEqual(len(submit_res["exams"]), 2)
+
+    def test_parse_exams_from_timeline_html_and_prefer_over_detail(self):
+        """验证解锁后优先解析 /examPlan/index 的 UTF-8 #timeline-1 时间轴 HTML，绕过 /detail 问号乱码"""
+        client = SCUUrpClient("2024141400001", "dummy")
+
+        def fake_session_request(method, url, *, headers=None, timeout=None, **kwargs):
+            if "/examPlan/index" in url:
+                return _FakeResp(text=SAMPLE_TIMELINE_UNLOCKED_HTML)
+            raise AssertionError(f"命中时间轴 HTML 时不应再请求 /detail: {method} {url}")
+
+        with patch.object(client.session, "request", side_effect=fake_session_request):
+            res = client.get_exams()
+
+        self.assertFalse(res["quizRequired"])
+        self.assertEqual(res["totalExams"], 2)
+        ex0, ex1 = res["exams"]
+        self.assertEqual(ex0["courseName"], "学术英语写作-1")
+        self.assertEqual(ex0["courseCode"], "603196020")
+        self.assertEqual(ex0["unitNumber"], "14")
+        self.assertEqual(ex0["termName"], "2026-2027学年秋")
+        self.assertEqual(ex0["examName"], "期末考试")
+        self.assertEqual(ex0["examTime"], "19周 2027-01-04 星期一 10:30-12:30")
+        self.assertEqual(ex0["location"], "江安 综合楼C座 C307")
+        self.assertEqual(ex0["seatNumber"], "126")
+        self.assertEqual(ex0["examTip"], "")
+
+        self.assertEqual(ex1["courseName"], "光学（强基班）")
+        self.assertEqual(ex1["seatNumber"], "17")
+        self.assertEqual(ex1["admissionNumber"], "ZK2027001")
+        self.assertEqual(ex1["examTip"], "可携带无编程功能计算器")
+
+        # 确认生成 ICS 可正确解析时间并带上座位与提示
+        ics_text, cnt, skipped = generate_exams_ics(res["exams"], include_past=True)
+        self.assertEqual(cnt, 2)
+        self.assertEqual(skipped, 0)
+        self.assertIn("SUMMARY:【考试】学术英语写作-1（座号 126）", ics_text)
+        self.assertIn("可携带无编程功能计算器", ics_text)
 
 
 class TestExamCalendarExporter(unittest.TestCase):

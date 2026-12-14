@@ -489,15 +489,24 @@ def build_exam_vevent_lines(
         seat = str(exam.get("seatNumber") or "").strip()
         seat_valid = bool(seat and seat not in ("待公布", "现场公布", "见现场", "待定", "-"))
 
+        exam_name = str(exam.get("examName") or "").strip()
+        exam_tip = str(exam.get("examTip") or "").strip()
         summary = f"【考试】{course_name}（座号 {seat}）" if seat_valid else f"【考试】{course_name}"
         display_time = exam_time_raw or f"{start_dt:%Y-%m-%d %H:%M}~{end_dt:%H:%M}"
-        desc_text = (
-            f"考试科目: {course_name}\n"
-            f"考试时间: {display_time}\n"
-            f"考场地点: {location}\n"
-            f"座位号: {seat or '现场公布'}\n"
-            f"考前清单: 请携带身份证、学生证/一卡通及必要考试文具，提前到达考场。"
-        )
+        desc_parts = [
+            f"考试科目: {course_name}",
+        ]
+        if exam_name:
+            desc_parts.append(f"考试类别: {exam_name}")
+        desc_parts.extend([
+            f"考试时间: {display_time}",
+            f"考场地点: {location}",
+            f"座位号: {seat or '现场公布'}",
+        ])
+        if exam_tip and exam_tip not in ("无", "暂无", "-"):
+            desc_parts.append(f"考试提示: {exam_tip}")
+        desc_parts.append("考前清单: 请携带身份证、学生证/一卡通及必要考试文具，提前到达考场。")
+        desc_text = "\n".join(desc_parts)
 
         fingerprint = zlib.crc32(f"{course_name}|{start_dt:%Y%m%dT%H%M%S}|{location}".encode("utf-8")) & 0xFFFFFFFF
         uid = f"scu-exam-{start_dt:%Y%m%dT%H%M%S}-{fingerprint:08x}-{idx}@zhjw.scu.edu.cn"
