@@ -53,6 +53,42 @@ function buildGenericMcpJson(rawJson, fallbackCommand, serviceUrl, allowWrite) {
   return buildMcpConfigJson(fallbackCommand, serviceUrl, allowWrite, true)
 }
 
+function extractMcpDataDir(rawJson) {
+  if (!rawJson) return ''
+  try {
+    const parsed = JSON.parse(rawJson)
+    const dir = parsed?.mcpServers?.['scu-urp']?.env?.SCU_DATA_DIR
+    return typeof dir === 'string' ? dir.trim() : ''
+  } catch {
+    return ''
+  }
+}
+
+function buildAiImportPrompt({ binaryPath, serviceUrl, dataDir, allowWrite, mcpJson }) {
+  const allowWriteStr = allowWrite ? 'true' : 'false'
+  const lines = [
+    '请帮我将本机的「川大教务助手 (scu-urp)」MCP Server 导入并配置到你当前使用的 AI 客户端中：',
+    '',
+    '1. 基本连接参数：',
+    '- 服务名称：scu-urp',
+    '- 传输方式：stdio',
+    `- 可执行文件 (command)：${binaryPath}`,
+    '- 启动参数 (args)：[]',
+    `- SCU_SERVICE_URL：${serviceUrl}`,
+    ...(dataDir ? [`- SCU_DATA_DIR：${dataDir}`] : []),
+    `- SCU_MCP_ALLOW_WRITE：${allowWriteStr}（默认只读保护；若后续需要创建宿舍电费订单、下线校园网设备或增改课程待办，再改为 "true"）`,
+    '',
+    '2. 请自动定位当前客户端对应的 MCP 配置文件（例如 Claude Desktop 的 %APPDATA%\\Claude\\claude_desktop_config.json、Cursor 的 .cursor/mcp.json 或全局 mcp.json、Antigravity / Windsurf / Claude Code 等），以增量合并方式将以下配置写入 mcpServers["scu-urp"]，切勿覆盖或删除我原有的其他 MCP 服务：',
+    '',
+    '```json',
+    mcpJson,
+    '```',
+    '',
+    '3. 写入完成后请告知我实际修改的配置文件路径，并提醒我重载或重启客户端，确认 scu_* 系列（共 21 个）教务与校园微服务工具已成功加载。',
+  ]
+  return lines.join('\n')
+}
+
 async function copyTextCompat(text) {
   if (navigator?.clipboard?.writeText) {
     try {
@@ -108,12 +144,14 @@ export function SettingsView({
   const [qrState, setQrState] = useState('idle') // idle | waiting | scanned | success | cancelled | expired | error
   const pollTimerRef = useRef(null)
 
-  const [mcpTab, setMcpTab] = useState('claude') // claude | cursor | generic
+  const [mcpTab, setMcpTab] = useState('claude') // claude | cursor | generic | ai_prompt
   const [mcpConfig, setMcpConfig] = useState(null)
   const [mcpLoading, setMcpLoading] = useState(() => isTauriRuntime())
   const [mcpError, setMcpError] = useState('')
   const [mcpCopied, setMcpCopied] = useState(false)
+  const [mcpPromptCopied, setMcpPromptCopied] = useState(false)
   const mcpCopyTimerRef = useRef(null)
+  const mcpPromptCopyTimerRef = useRef(null)
 
   const inTauri = isTauriRuntime()
 
@@ -171,6 +209,10 @@ export function SettingsView({
       if (mcpCopyTimerRef.current) {
         clearTimeout(mcpCopyTimerRef.current)
         mcpCopyTimerRef.current = null
+      }
+      if (mcpPromptCopyTimerRef.current) {
+        clearTimeout(mcpPromptCopyTimerRef.current)
+        mcpPromptCopyTimerRef.current = null
       }
     }
   }, [inTauri, loadMcpConfig])
@@ -420,13 +462,24 @@ export function SettingsView({
 
   const activeMcpJson =
     mcpTab === 'cursor' ? cursorJsonText : mcpTab === 'generic' ? genericJsonText : claudeJsonText
+  const mcpDataDir = extractMcpDataDir(claudeJsonText)
+  const aiImportPromptText = buildAiImportPrompt({
+    binaryPath: templateCmdPath,
+    serviceUrl: currentServiceUrl,
+    dataDir: mcpDataDir,
+    allowWrite: mcpAllowWrite,
+    mcpJson: genericJsonText,
+  })
+  const activeMcpContent = mcpTab === 'ai_prompt' ? aiImportPromptText : activeMcpJson
 
   const activeMcpHint =
-    mcpTab === 'cursor'
-      ? 'Cursor 配置文件：项目目录 .cursor/mcp.json 或全局 ~/.cursor/mcp.json'
-      : mcpTab === 'generic'
-        ? '通用 stdio MCP 客户端配置：适用于支持 mcpServers 规范的任意 Agent / IDE'
-        : 'Claude Desktop 配置文件：%APPDATA%\\Claude\\claude_desktop_config.json'
+    mcpTab === 'ai_prompt'
+      ? '将下方提示词发送给 Claude / Cursor / Antigravity / Windsurf 等 AI 助手，即可自动完成本地 MCP 导入'
+      : mcpTab === 'cursor'
+        ? 'Cursor 配置文件：项目目录 .cursor/mcp.json 或全局 ~/.cursor/mcp.json'
+        : mcpTab === 'generic'
+          ? '通用 stdio MCP 客户端配置：适用于支持 mcpServers 规范的任意 Agent / IDE'
+          : 'Claude Desktop 配置文件：%APPDATA%\\Claude\\claude_desktop_config.json'
 
   const handleCopyMcpJson = async () => {
     const ok = await copyTextCompat(activeMcpJson)
@@ -437,6 +490,18 @@ export function SettingsView({
       toast.success('已复制 MCP 配置 JSON 到剪贴板')
     } else {
       toast.warning('剪贴板复制受限，请手动选中上方配置复制')
+    }
+  }
+
+  const handleCopyAiImportPrompt = async () => {
+    const ok = await copyTextCompat(aiImportPromptText)
+    if (ok) {
+      setMcpPromptCopied(true)
+      if (mcpPromptCopyTimerRef.current) clearTimeout(mcpPromptCopyTimerRef.current)
+      mcpPromptCopyTimerRef.current = setTimeout(() => setMcpPromptCopied(false), 1600)
+      toast.success('已复制 AI 一键导入提示词，粘贴发送给你的 AI 助手即可自动配置')
+    } else {
+      toast.warning('剪贴板复制受限，请切换「AI 一键导入」标签手动复制')
     }
   }
 
@@ -970,22 +1035,50 @@ export function SettingsView({
           >
             通用 MCP JSON
           </button>
+          <button
+            type="button"
+            className={`scu-seg-btn ${mcpTab === 'ai_prompt' ? 'is-active' : ''}`}
+            style={{ flex: 1 }}
+            onClick={() => setMcpTab('ai_prompt')}
+          >
+            AI 一键导入
+          </button>
         </div>
 
         <div style={{ fontSize: 11.5, color: 'var(--scu-text-sub)', marginBottom: 8 }}>{activeMcpHint}</div>
 
-        <pre className="scu-code-block" style={{ marginBottom: 12 }}>
-          {activeMcpJson}
+        <pre
+          className="scu-code-block"
+          style={{
+            marginBottom: 12,
+            ...(mcpTab === 'ai_prompt' ? { whiteSpace: 'pre-wrap', wordBreak: 'break-word' } : {}),
+          }}
+        >
+          {activeMcpContent}
         </pre>
 
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
           <span style={{ fontSize: 11.5, color: 'var(--scu-text-sub)' }}>
             内置 21 个教务与校园工具；写操作默认禁用，需显式配置环境变量开启
           </span>
-          <button type="button" className="scu-btn scu-btn--primary scu-btn--sm" onClick={handleCopyMcpJson}>
-            {mcpCopied ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
-            <span>{mcpCopied ? '已复制' : '一键复制配置'}</span>
-          </button>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className={`scu-btn scu-btn--sm ${mcpTab === 'ai_prompt' ? 'scu-btn--primary' : ''}`}
+              onClick={handleCopyAiImportPrompt}
+            >
+              {mcpPromptCopied ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
+              <span>{mcpPromptCopied ? '已复制提示词' : '复制 AI 导入提示词'}</span>
+            </button>
+            <button
+              type="button"
+              className={`scu-btn scu-btn--sm ${mcpTab === 'ai_prompt' ? '' : 'scu-btn--primary'}`}
+              onClick={handleCopyMcpJson}
+            >
+              {mcpCopied ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
+              <span>{mcpCopied ? '已复制 JSON' : '一键复制配置'}</span>
+            </button>
+          </div>
         </div>
       </div>
 
