@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react'
-import { apiFetch, getAuthTicket, getAuthToken, SERVICE_URL } from '../../api.js'
+import { apiFetch, getAuthTicket, getAuthToken, getServiceUrl } from '../../api.js'
 import { ArrowLeftIcon, RefreshIcon, ZapIcon, MapPinIcon, SnowflakeIcon } from '../../icons.jsx'
 import { Modal, ErrorBanner, useToast } from '../../components/UiPrimitives.jsx'
 
@@ -154,7 +154,7 @@ export function ElectricityPanel({ onBack, eleData, loading, refreshing, lastUpd
       let resolvedGatewayUrl = d.gatewayUrl
       if (!resolvedGatewayUrl) {
         const tk = (await getAuthTicket('pay')) || (await getAuthToken())
-        resolvedGatewayUrl = `${SERVICE_URL}/api/electricity/pay_gateway?orderNo=${encodeURIComponent(d.orderNo || '')}${tk ? `&token=${encodeURIComponent(tk)}` : ''}`
+        resolvedGatewayUrl = `${getServiceUrl()}/api/electricity/pay_gateway?orderNo=${encodeURIComponent(d.orderNo || '')}${tk ? `&token=${encodeURIComponent(tk)}` : ''}`
       }
 
       setOrderInfo({ ...d, gatewayUrl: resolvedGatewayUrl })
@@ -213,7 +213,7 @@ export function ElectricityPanel({ onBack, eleData, loading, refreshing, lastUpd
         if (!tk) {
           throw new Error('获取支付票据失败，请稍后重试')
         }
-        freshUrl = `${SERVICE_URL}/api/electricity/pay_gateway?orderNo=${encodeURIComponent(orderNo)}&token=${encodeURIComponent(tk)}`
+        freshUrl = `${getServiceUrl()}/api/electricity/pay_gateway?orderNo=${encodeURIComponent(orderNo)}&token=${encodeURIComponent(tk)}`
       } else {
         freshUrl = orderInfo.gatewayUrl
       }

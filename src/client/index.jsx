@@ -1,5 +1,14 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react'
-import { apiFetch, bindDshClientContext, clearAuthTokenCache, SCU_CACHE } from './api.js'
+import {
+  apiFetch,
+  bindDshClientContext,
+  clearAuthTokenCache,
+  getServiceUrl,
+  hasHostAuthChannel,
+  initBackendConfig,
+  isTauriRuntime,
+  SCU_CACHE,
+} from './api.js'
 import { SCU_CSS_TEXT } from './styles.js'
 import { ErrorBoundary, ToastProvider } from './components/UiPrimitives.jsx'
 import {
@@ -12,6 +21,9 @@ import {
   GridIcon,
   CrosshairIcon,
   SettingsIcon,
+  SunIcon,
+  MoonIcon,
+  MonitorIcon,
 } from './icons.jsx'
 import { ScheduleView } from './views/ScheduleView.jsx'
 import { GradesView } from './views/GradesView.jsx'
@@ -47,6 +59,22 @@ const SHORTCUT_MAP = {
 }
 
 const AUTO_CHECK_UPDATE_KEY = 'scu_auto_check_update_v1'
+const THEME_MODE_KEY = 'scu_theme_mode_v1'
+const THEME_MODES = ['auto', 'light', 'dark']
+const THEME_META = {
+  auto: { label: '自动', title: '主题：跟随系统/宿主 (点击切换浅色)', icon: MonitorIcon },
+  light: { label: '浅色', title: '主题：浅色模式 (点击切换深色)', icon: SunIcon },
+  dark: { label: '深色', title: '主题：深色模式 (点击切换自动)', icon: MoonIcon },
+}
+
+function loadThemeMode() {
+  try {
+    const raw = localStorage.getItem(THEME_MODE_KEY)
+    return THEME_MODES.includes(raw) ? raw : 'auto'
+  } catch {
+    return 'auto'
+  }
+}
 
 function loadAutoCheckUpdate() {
   try {
@@ -57,7 +85,7 @@ function loadAutoCheckUpdate() {
   }
 }
 
-function ScuWorkspace() {
+function ScuWorkspace({ themeMode = 'auto', onCycleTheme }) {
   const [activeTab, setActiveTab] = useState('schedule')
   // 惰性挂载 + Keep-Alive 保活已访问的只读/计算视图，切换 Tab 0ms 瞬开不重建 DOM
   const [visitedTabs, setVisitedTabs] = useState(() => ({ schedule: true }))
@@ -97,7 +125,8 @@ function ScuWorkspace() {
     }
 
     try {
-      // apiFetch('/api/status') 会先通过 DSH Host 代理申请绑定令牌并自动唤醒后端，timeoutMs 仅在唤醒完成后的实际请求阶段计时
+      await initBackendConfig().catch(() => null)
+      // apiFetch('/api/status') 会先通过受信宿主信道申请绑定令牌并自动唤醒后端，timeoutMs 仅在唤醒完成后的实际请求阶段计时
       const statusResp = await apiFetch('/api/status', { timeoutMs: 4000 })
       const healthResp = await apiFetch('/api/health', { timeoutMs: 1500 }).catch(() => null)
       if (!mountedRef.current) return
@@ -282,6 +311,12 @@ function ScuWorkspace() {
         ? studentName || '已连接'
         : '未登录'
 
+  const isTauri = isTauriRuntime()
+  const currentServiceUrl = getServiceUrl()
+  const currentServiceHost = currentServiceUrl.replace(/^https?:\/\//, '')
+  const themeInfo = THEME_META[themeMode] || THEME_META.auto
+  const ThemeIconComp = themeInfo.icon
+
   return (
     <div className="scu-shell">
       <header className="scu-topbar">
@@ -319,12 +354,23 @@ function ScuWorkspace() {
           )}
           <button
             type="button"
+            className="scu-status-pill"
+            onClick={onCycleTheme}
+            title={themeInfo.title}
+            aria-label={themeInfo.title}
+            style={{ padding: '0 9px' }}
+          >
+            <ThemeIconComp size={13} />
+            <span>{themeInfo.label}</span>
+          </button>
+          <button
+            type="button"
             className={`scu-status-pill ${isSettingsActive ? 'is-active' : ''}`}
             onClick={() => (serviceReachable ? setActiveTab('settings') : checkStatus(0))}
             title={
               serviceReachable
                 ? '账号与连接状态设置 (快捷键 8)'
-                : '点击重新连接本地服务 (127.0.0.1:48080)'
+                : `点击重新连接本地服务 (${currentServiceHost})`
             }
             aria-current={isSettingsActive ? 'page' : undefined}
           >
@@ -343,7 +389,15 @@ function ScuWorkspace() {
         <div className="scu-card" style={{ maxWidth: 520, margin: '24px auto', textAlign: 'center', padding: '30px 24px' }}>
           <div style={{ fontSize: 16, fontWeight: 600, marginBottom: 8 }}>无法连接到本地教务服务</div>
           <div style={{ fontSize: 13, color: 'var(--scu-text-sub)', lineHeight: 1.7, marginBottom: 18 }}>
-            本地桥接服务 (<code>127.0.0.1:48080</code>) 当前未响应。若刚更新或重启插件，请点击下方重新检测；若仍无法连接，可重启 DSH 或手动运行插件目录下的 <code>start.bat</code>。
+            {isTauri ? (
+              <>
+                桌面端本地教务服务 (<code>{currentServiceHost}</code>) 当前未响应或仍在启动中。请点击下方重新检测；若长时间未恢复，可从系统托盘退出并重新打开川大教务助手。
+              </>
+            ) : (
+              <>
+                本地桥接服务 (<code>{currentServiceHost}</code>) 当前未响应。若刚更新或重启插件，请点击下方重新检测；若仍无法连接，可重启 DSH 或手动运行插件目录下的 <code>start.bat</code>。
+              </>
+            )}
           </div>
           <button type="button" className="scu-btn scu-btn--primary" onClick={() => checkStatus(0)}>
             重新检测连接
@@ -351,9 +405,19 @@ function ScuWorkspace() {
         </div>
       ) : authHandshakeMissing ? (
         <div className="scu-card" style={{ maxWidth: 520, margin: '24px auto', textAlign: 'center', padding: '30px 24px' }}>
-          <div style={{ fontSize: 16, fontWeight: 600, marginBottom: 8 }}>需要重启 DeepSeek Harness 完成安全握手</div>
+          <div style={{ fontSize: 16, fontWeight: 600, marginBottom: 8 }}>
+            {isTauri ? '桌面端客户端安全握手未完成' : '需要重启 DeepSeek Harness 完成安全握手'}
+          </div>
           <div style={{ fontSize: 13, color: 'var(--scu-text-sub)', lineHeight: 1.7, marginBottom: 18 }}>
-            本地教务服务 (<code>127.0.0.1:48080</code>) 已在线，但当前窗口尚未加载新版客户端绑定令牌握手配置（通常发生在插件热更新后）。请彻底重启 DeepSeek Harness 后即可正常使用。
+            {isTauri ? (
+              <>
+                本地教务服务 (<code>{currentServiceHost}</code>) 已在线，但 Tauri 客户端绑定令牌签发失败或尚未完成初始化。请点击下方重新检测，若仍失败请重启川大教务助手。
+              </>
+            ) : (
+              <>
+                本地教务服务 (<code>{currentServiceHost}</code>) 已在线，但当前窗口尚未加载新版客户端绑定令牌握手配置（通常发生在插件热更新后）。请彻底重启 DeepSeek Harness 后即可正常使用。
+              </>
+            )}
           </div>
           <button type="button" className="scu-btn scu-btn--primary" onClick={() => checkStatus(0)}>
             重新检测握手状态
@@ -432,12 +496,40 @@ function ScuWorkspace() {
 }
 
 export function ScuMainView() {
+  const [themeMode, setThemeMode] = useState(() => loadThemeMode())
+  const isDshEnv =
+    !isTauriRuntime() &&
+    (hasHostAuthChannel() || (typeof window !== 'undefined' && Boolean(window.__ModuleLoader__)))
+
+  useEffect(() => {
+    if (isDshEnv || typeof document === 'undefined') return
+    document.documentElement.style.colorScheme = themeMode === 'auto' ? '' : themeMode
+    return () => {
+      document.documentElement.style.colorScheme = ''
+    }
+  }, [isDshEnv, themeMode])
+
+  const handleCycleTheme = useCallback(() => {
+    setThemeMode((prev) => {
+      const idx = THEME_MODES.indexOf(prev)
+      const next = THEME_MODES[(idx + 1) % THEME_MODES.length]
+      try {
+        localStorage.setItem(THEME_MODE_KEY, next)
+      } catch {}
+      return next
+    })
+  }, [])
+
   return (
-    <div className="scu-root">
+    <div
+      className="scu-root"
+      data-scu-theme={themeMode}
+      data-scu-runtime={isDshEnv ? 'dsh' : 'standalone'}
+    >
       <style>{SCU_CSS_TEXT}</style>
       <ErrorBoundary title="川大教务工作台发生异常">
         <ToastProvider>
-          <ScuWorkspace />
+          <ScuWorkspace themeMode={themeMode} onCycleTheme={handleCycleTheme} />
         </ToastProvider>
       </ErrorBoundary>
     </div>

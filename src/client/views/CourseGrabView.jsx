@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react'
-import { apiFetch, getAuthTicket, SERVICE_URL } from '../api.js'
+import { apiFetch, getAuthTicket, getServiceUrl } from '../api.js'
 import {
   SearchIcon,
   PlusIcon,
@@ -225,7 +225,7 @@ export function CourseGrabView({ onRequireLogin }) {
           return
         }
         const qs = ticket ? `?token=${encodeURIComponent(ticket)}` : ''
-        es = new EventSource(`${SERVICE_URL}/api/grab/logs/stream${qs}`)
+        es = new EventSource(`${getServiceUrl()}/api/grab/logs/stream${qs}`)
         es.onopen = () => {
           if (!unmounted) setStreamMode('sse')
         }

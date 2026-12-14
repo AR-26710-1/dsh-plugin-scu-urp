@@ -1,7 +1,57 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react'
-import { apiFetch } from '../api.js'
-import { ShieldIcon, KeyIcon, QrCodeIcon, EyeIcon, EyeOffIcon, RefreshIcon, ExternalLinkIcon, CheckCircleIcon } from '../icons.jsx'
+import { apiFetch, getMcpConfig, getServiceUrl, isTauriRuntime } from '../api.js'
+import {
+  ShieldIcon,
+  KeyIcon,
+  QrCodeIcon,
+  EyeIcon,
+  EyeOffIcon,
+  RefreshIcon,
+  ExternalLinkIcon,
+  CheckCircleIcon,
+  TerminalIcon,
+  CopyIcon,
+  CheckIcon,
+} from '../icons.jsx'
 import { useToast } from '../components/UiPrimitives.jsx'
+
+function buildMcpConfigJson(commandPath, serviceUrl, allowWrite, includeArgs = false) {
+  const serverCfg = {
+    command: commandPath,
+    ...(includeArgs ? { args: [] } : {}),
+    env: {
+      SCU_SERVICE_URL: serviceUrl,
+      SCU_MCP_ALLOW_WRITE: allowWrite ? 'true' : 'false',
+    },
+  }
+  return JSON.stringify({ mcpServers: { 'scu-urp': serverCfg } }, null, 2)
+}
+
+function buildGenericMcpJson(rawJson, fallbackCommand, serviceUrl, allowWrite) {
+  if (rawJson) {
+    try {
+      const parsed = JSON.parse(rawJson)
+      const entry = parsed?.mcpServers?.['scu-urp']
+      if (entry && typeof entry === 'object') {
+        const normalized = {
+          command: entry.command || fallbackCommand,
+          args: Array.isArray(entry.args) ? entry.args : [],
+          env: {
+            ...(entry.env && typeof entry.env === 'object' ? entry.env : {}),
+          },
+        }
+        if (!normalized.env.SCU_SERVICE_URL) {
+          normalized.env.SCU_SERVICE_URL = serviceUrl
+        }
+        if (!normalized.env.SCU_MCP_ALLOW_WRITE) {
+          normalized.env.SCU_MCP_ALLOW_WRITE = allowWrite ? 'true' : 'false'
+        }
+        return JSON.stringify({ mcpServers: { 'scu-urp': normalized } }, null, 2)
+      }
+    } catch {}
+  }
+  return buildMcpConfigJson(fallbackCommand, serviceUrl, allowWrite, true)
+}
 
 async function copyTextCompat(text) {
   if (navigator?.clipboard?.writeText) {
@@ -58,6 +108,15 @@ export function SettingsView({
   const [qrState, setQrState] = useState('idle') // idle | waiting | scanned | success | cancelled | expired | error
   const pollTimerRef = useRef(null)
 
+  const [mcpTab, setMcpTab] = useState('claude') // claude | cursor | generic
+  const [mcpConfig, setMcpConfig] = useState(null)
+  const [mcpLoading, setMcpLoading] = useState(() => isTauriRuntime())
+  const [mcpError, setMcpError] = useState('')
+  const [mcpCopied, setMcpCopied] = useState(false)
+  const mcpCopyTimerRef = useRef(null)
+
+  const inTauri = isTauriRuntime()
+
   const effectiveStatus = statusDetail || fallbackStatus
 
   const refreshLocalStatus = useCallback(async () => {
@@ -89,6 +148,32 @@ export function SettingsView({
       cancelled = true
     }
   }, [statusDetail, isLoggedIn, refreshLocalStatus])
+
+  const loadMcpConfig = useCallback(async () => {
+    if (!isTauriRuntime()) return
+    setMcpLoading(true)
+    setMcpError('')
+    try {
+      const cfg = await getMcpConfig()
+      setMcpConfig(cfg || null)
+    } catch (err) {
+      setMcpError(err?.message || '获取桌面端 MCP 配置失败')
+    } finally {
+      setMcpLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (inTauri) {
+      loadMcpConfig()
+    }
+    return () => {
+      if (mcpCopyTimerRef.current) {
+        clearTimeout(mcpCopyTimerRef.current)
+        mcpCopyTimerRef.current = null
+      }
+    }
+  }, [inTauri, loadMcpConfig])
 
   const stopQrPoll = () => {
     if (pollTimerRef.current) {
@@ -193,7 +278,8 @@ export function SettingsView({
         onLoginSuccess(d.studentName || savedCreds.username)
       }
     } catch (err) {
-      const errText = `连接本地服务失败 (${err.message})，请检查 127.0.0.1:48080 是否已启动`
+      const serviceHost = getServiceUrl().replace(/^https?:\/\//, '')
+      const errText = `连接本地服务失败 (${err.message})，请检查 ${serviceHost} 是否已启动`
       setMsg({ text: errText, isError: true })
       toast.error(errText)
       onRefreshStatus?.()
@@ -247,7 +333,8 @@ export function SettingsView({
         onLoginSuccess(d.studentName || username || savedCreds?.username || '')
       }
     } catch (err) {
-      const errText = `连接本地服务失败 (${err.message})，请检查 127.0.0.1:48080 是否已启动`
+      const serviceHost = getServiceUrl().replace(/^https?:\/\//, '')
+      const errText = `连接本地服务失败 (${err.message})，请检查 ${serviceHost} 是否已启动`
       setMsg({ text: errText, isError: true })
       toast.error(errText)
       onRefreshStatus?.()
@@ -306,6 +393,52 @@ export function SettingsView({
 
   const eleBadge = getEleStatusBadge()
   const wfwBadge = getWfwStatusBadge()
+
+  const currentServiceUrl = getServiceUrl()
+  const mcpBinaryPath = inTauri
+    ? mcpConfig?.binaryPath || '未检测到 scu-mcp.exe（请确认已完成 mcp 编译）'
+    : 'mcp/target/release/scu-mcp.exe'
+  const mcpAllowWrite = Boolean(mcpConfig?.allowWrite)
+  const templateCmdPath = inTauri
+    ? mcpConfig?.binaryPath || 'scu-mcp.exe'
+    : 'C:\\path\\to\\dsh-plugin-scu-urp\\mcp\\target\\release\\scu-mcp.exe'
+
+  const claudeJsonText =
+    inTauri && mcpConfig?.claudeDesktopJson
+      ? mcpConfig.claudeDesktopJson
+      : buildMcpConfigJson(templateCmdPath, currentServiceUrl, mcpAllowWrite, false)
+  const cursorJsonText =
+    inTauri && mcpConfig?.cursorJson
+      ? mcpConfig.cursorJson
+      : buildMcpConfigJson(templateCmdPath, currentServiceUrl, mcpAllowWrite, false)
+  const genericJsonText = buildGenericMcpJson(
+    inTauri ? mcpConfig?.claudeDesktopJson || mcpConfig?.cursorJson : '',
+    templateCmdPath,
+    currentServiceUrl,
+    mcpAllowWrite
+  )
+
+  const activeMcpJson =
+    mcpTab === 'cursor' ? cursorJsonText : mcpTab === 'generic' ? genericJsonText : claudeJsonText
+
+  const activeMcpHint =
+    mcpTab === 'cursor'
+      ? 'Cursor 配置文件：项目目录 .cursor/mcp.json 或全局 ~/.cursor/mcp.json'
+      : mcpTab === 'generic'
+        ? '通用 stdio MCP 客户端配置：适用于支持 mcpServers 规范的任意 Agent / IDE'
+        : 'Claude Desktop 配置文件：%APPDATA%\\Claude\\claude_desktop_config.json'
+
+  const handleCopyMcpJson = async () => {
+    const ok = await copyTextCompat(activeMcpJson)
+    if (ok) {
+      setMcpCopied(true)
+      if (mcpCopyTimerRef.current) clearTimeout(mcpCopyTimerRef.current)
+      mcpCopyTimerRef.current = setTimeout(() => setMcpCopied(false), 1600)
+      toast.success('已复制 MCP 配置 JSON 到剪贴板')
+    } else {
+      toast.warning('剪贴板复制受限，请手动选中上方配置复制')
+    }
+  }
 
   return (
     <div className="scu-fade-in" style={{ maxWidth: 560, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 14 }}>
@@ -721,6 +854,139 @@ export function SettingsView({
             </a>
           </div>
         )}
+      </div>
+
+      {/* MCP 外部 Agent 接入卡片 */}
+      <div className="scu-card" style={{ padding: '16px 18px' }}>
+        <div
+          style={{
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            flexWrap: 'wrap',
+            gap: 8,
+            marginBottom: 12,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <TerminalIcon size={15} style={{ color: 'var(--scu-accent)' }} />
+            <span style={{ fontWeight: 600, fontSize: 13.5 }}>MCP 外部 Agent 接入</span>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            <span
+              className={`scu-badge ${mcpAllowWrite ? 'scu-badge--amber' : 'scu-badge--green'}`}
+              title="控制是否允许外部 MCP Agent 执行电费充值、校园网下线、待办增改等 4 个写操作工具"
+            >
+              {mcpAllowWrite ? '读写已开启 (SCU_MCP_ALLOW_WRITE=true)' : '只读保护 (SCU_MCP_ALLOW_WRITE=false)'}
+            </span>
+            {inTauri && (
+              <button
+                type="button"
+                className="scu-btn scu-btn--ghost scu-btn--sm"
+                onClick={loadMcpConfig}
+                disabled={mcpLoading}
+                title="重新探测 scu-mcp 路径与配置"
+                aria-label="重新探测 MCP 配置"
+              >
+                <RefreshIcon size={12} className={mcpLoading ? 'scu-spin' : ''} />
+              </button>
+            )}
+          </div>
+        </div>
+
+        {!inTauri && (
+          <div className="scu-alert scu-alert--info" style={{ fontSize: 12, marginBottom: 12 }}>
+            <span>
+              当前为非 Tauri 桌面端环境，以下展示标准本地接入模板；在 <strong>Tauri 桌面端</strong> 中会自动探测{' '}
+              <code>scu-mcp</code> 二进制路径与动态服务端口。
+            </span>
+          </div>
+        )}
+
+        {mcpError && (
+          <div className="scu-alert scu-alert--warn" style={{ fontSize: 12, marginBottom: 12 }}>
+            <span>{mcpError}</span>
+          </div>
+        )}
+
+        <div
+          className="scu-card--flat"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+            padding: '8px 12px',
+            marginBottom: 12,
+          }}
+        >
+          <div style={{ minWidth: 0, flex: 1 }}>
+            <div style={{ fontSize: 11, color: 'var(--scu-text-sub)', marginBottom: 2 }}>scu-mcp 二进制路径</div>
+            <div
+              className="scu-mono"
+              style={{ fontSize: 11.5, color: 'var(--scu-text)', wordBreak: 'break-all' }}
+            >
+              {mcpLoading ? '正在探测本地 scu-mcp 可执行文件...' : mcpBinaryPath}
+            </div>
+          </div>
+          {!mcpLoading && (
+            <button
+              type="button"
+              className="scu-btn scu-btn--sm"
+              onClick={async () => {
+                const ok = await copyTextCompat(mcpBinaryPath)
+                if (ok) toast.success('已复制 scu-mcp 路径')
+                else toast.warning('剪贴板复制受限，请手动复制路径')
+              }}
+              title="复制 scu-mcp 路径"
+            >
+              <CopyIcon size={12} /> 路径
+            </button>
+          )}
+        </div>
+
+        <div className="scu-seg" style={{ width: '100%', display: 'flex', marginBottom: 10 }}>
+          <button
+            type="button"
+            className={`scu-seg-btn ${mcpTab === 'claude' ? 'is-active' : ''}`}
+            style={{ flex: 1 }}
+            onClick={() => setMcpTab('claude')}
+          >
+            Claude Desktop
+          </button>
+          <button
+            type="button"
+            className={`scu-seg-btn ${mcpTab === 'cursor' ? 'is-active' : ''}`}
+            style={{ flex: 1 }}
+            onClick={() => setMcpTab('cursor')}
+          >
+            Cursor
+          </button>
+          <button
+            type="button"
+            className={`scu-seg-btn ${mcpTab === 'generic' ? 'is-active' : ''}`}
+            style={{ flex: 1 }}
+            onClick={() => setMcpTab('generic')}
+          >
+            通用 MCP JSON
+          </button>
+        </div>
+
+        <div style={{ fontSize: 11.5, color: 'var(--scu-text-sub)', marginBottom: 8 }}>{activeMcpHint}</div>
+
+        <pre className="scu-code-block" style={{ marginBottom: 12 }}>
+          {activeMcpJson}
+        </pre>
+
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+          <span style={{ fontSize: 11.5, color: 'var(--scu-text-sub)' }}>
+            内置 21 个教务与校园工具；写操作默认禁用，需显式配置环境变量开启
+          </span>
+          <button type="button" className="scu-btn scu-btn--primary scu-btn--sm" onClick={handleCopyMcpJson}>
+            {mcpCopied ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
+            <span>{mcpCopied ? '已复制' : '一键复制配置'}</span>
+          </button>
+        </div>
       </div>
 
       {/* 本地服务运行监控栏 */}

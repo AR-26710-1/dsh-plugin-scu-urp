@@ -94,3 +94,21 @@ export const TerminalIcon = createIcon(['M4 17l6-6-6-6'], [], [{ x1: 12, y1: 19,
 export const AwardIcon = createIcon(['M12 15a7 7 0 1 0 0-14 7 7 0 0 0 0 14z', 'M8.21 13.89L7 23l5-3 5 3-1.21-9.12'])
 export const TrendingUpIcon = createIcon(['M23 6l-9.5 9.5-5-5L1 18'], [], [{ x1: 17, y1: 6, x2: 23, y2: 6 }, { x1: 23, y1: 6, x2: 23, y2: 12 }])
 export const SmartphoneIcon = createIcon([], [], [{ x1: 12, y1: 18, x2: 12.01, y2: 18 }], [{ x: 5, y: 2, w: 14, h: 20, rx: 2 }])
+export const SunIcon = createIcon(
+  [],
+  [{ cx: 12, cy: 12, r: 4 }],
+  [
+    { x1: 12, y1: 2, x2: 12, y2: 4 },
+    { x1: 12, y1: 20, x2: 12, y2: 22 },
+    { x1: 4.93, y1: 4.93, x2: 6.34, y2: 6.34 },
+    { x1: 17.66, y1: 17.66, x2: 19.07, y2: 19.07 },
+    { x1: 2, y1: 12, x2: 4, y2: 12 },
+    { x1: 20, y1: 12, x2: 22, y2: 12 },
+    { x1: 6.34, y1: 17.66, x2: 4.93, y2: 19.07 },
+    { x1: 19.07, y1: 4.93, x2: 17.66, y2: 6.34 },
+  ]
+)
+export const MoonIcon = createIcon(['M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z'])
+export const MonitorIcon = createIcon([], [], [{ x1: 8, y1: 21, x2: 16, y2: 21 }, { x1: 12, y1: 17, x2: 12, y2: 21 }], [{ x: 2, y: 3, w: 20, h: 14, rx: 2 }])
+export const CopyIcon = createIcon(['M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1'], [], [], [{ x: 9, y: 9, w: 13, h: 13, rx: 2 }])
+export const CheckIcon = createIcon(['M20 6L9 17l-5-5'])

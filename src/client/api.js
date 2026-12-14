@@ -1,4 +1,4 @@
-export const SERVICE_URL = 'http://127.0.0.1:48080'
+export let SERVICE_URL = 'http://127.0.0.1:48080'
 
 const CLIENT_ID_STORAGE_KEY = 'scu_urp_trusted_client_id'
 let dshClientCtx = null
@@ -7,7 +7,91 @@ let cachedClientId = ''
 let cachedToken = ''
 let cachedTokenExpiresAt = 0
 let tokenPromise = null
+let backendConfigInitialized = false
+let backendConfigPromise = null
+let cachedBackendConfig = null
 const inflightGetMap = new Map()
+
+/**
+ * 检测是否运行在 Tauri 2 桌面端 WebView 中
+ */
+export function isTauriRuntime() {
+  return (
+    typeof window !== 'undefined' &&
+    Boolean(window.__TAURI_INTERNALS__?.invoke || window.__TAURI__?.core?.invoke)
+  )
+}
+
+/**
+ * 零依赖调用 Tauri 2 IPC 命令
+ */
+export async function invokeTauri(cmd, args = {}) {
+  if (typeof window === 'undefined') {
+    throw new Error('当前环境不支持 Tauri IPC 调用')
+  }
+  const invokeFn = window.__TAURI_INTERNALS__?.invoke || window.__TAURI__?.core?.invoke
+  if (typeof invokeFn !== 'function') {
+    throw new Error('未检测到 Tauri 运行时 IPC 接口')
+  }
+  return invokeFn(cmd, args)
+}
+
+export function getServiceUrl() {
+  return SERVICE_URL
+}
+
+/**
+ * 初始化后端服务地址配置（Tauri 桌面端经由 IPC 获取动态端口与模式，非 Tauri 保持默认）
+ */
+export async function initBackendConfig(forceRefresh = false) {
+  if (!isTauriRuntime()) {
+    return {
+      serviceUrl: SERVICE_URL,
+      mode: hasHostAuthChannel() ? 'dsh' : 'web',
+    }
+  }
+  if (backendConfigInitialized && cachedBackendConfig && !forceRefresh) {
+    return cachedBackendConfig
+  }
+  if (backendConfigPromise && !forceRefresh) {
+    return backendConfigPromise
+  }
+
+  backendConfigPromise = (async () => {
+    try {
+      const cfg = await invokeTauri('get_backend_config')
+      if (cfg && typeof cfg.serviceUrl === 'string' && cfg.serviceUrl.trim()) {
+        SERVICE_URL = cfg.serviceUrl.trim().replace(/\/+$/, '')
+      }
+      cachedBackendConfig = {
+        serviceUrl: SERVICE_URL,
+        mode: cfg?.mode || 'tauri',
+      }
+      backendConfigInitialized = true
+      return cachedBackendConfig
+    } catch (e) {
+      console.warn('[SCU-URP] 获取 Tauri 后端配置失败:', e?.message || e)
+      return {
+        serviceUrl: SERVICE_URL,
+        mode: 'tauri',
+      }
+    }
+  })().finally(() => {
+    backendConfigPromise = null
+  })
+
+  return backendConfigPromise
+}
+
+/**
+ * 获取 Tauri 桌面端自动探测的 MCP 接入配置
+ */
+export async function getMcpConfig() {
+  if (!isTauriRuntime()) {
+    return null
+  }
+  return invokeTauri('get_mcp_config')
+}
 
 /**
  * 消费并隐藏 DSH Host 经 webserver/index-inject 注入的一次性握手配置
@@ -125,6 +209,18 @@ async function requestTokenViaHostAuth(clientId, origin) {
   return ''
 }
 
+async function requestTokenViaTauriIpc(clientId, origin) {
+  try {
+    const d = await invokeTauri('issue_client_token', { clientId, origin })
+    if (d?.token) {
+      return storeClientToken(d.token, d.expiresIn, d.expiresAt)
+    }
+  } catch (e) {
+    console.warn('[SCU-URP] 经 Tauri IPC 申请客户端绑定令牌失败:', e?.message || e)
+  }
+  return ''
+}
+
 async function requestTokenViaBootstrapGrant(clientId) {
   let grant = ''
   try {
@@ -135,7 +231,7 @@ async function requestTokenViaBootstrapGrant(clientId) {
   } catch {}
   if (!grant) return ''
   try {
-    const res = await window.fetch(`${SERVICE_URL}/api/auth/token/exchange`, {
+    const res = await window.fetch(`${getServiceUrl()}/api/auth/token/exchange`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -170,6 +266,16 @@ export async function getAuthToken(forceRefresh = false) {
     const origin = getCurrentOrigin()
     if (!origin) {
       console.warn('[SCU-URP] 当前页面缺少受信任 Origin，拒绝申请绑定客户端令牌')
+      return ''
+    }
+
+    if (isTauriRuntime()) {
+      await initBackendConfig(forceRefresh)
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const viaTauri = await requestTokenViaTauriIpc(clientId, origin)
+        if (viaTauri) return viaTauri
+        if (attempt === 0) await new Promise((r) => setTimeout(r, 350))
+      }
       return ''
     }
 
@@ -226,7 +332,11 @@ export function formatApiError(data, fallback = '请求失败') {
 }
 
 export async function apiFetch(path, options = {}) {
-  const url = path.startsWith('http') ? path : `${SERVICE_URL}${path}`
+  if (!path.startsWith('http') && isTauriRuntime() && !backendConfigInitialized) {
+    await initBackendConfig().catch(() => null)
+  }
+  const resolveUrl = () => (path.startsWith('http') ? path : `${getServiceUrl()}${path}`)
+  const url = resolveUrl()
   const method = (options.method || 'GET').toUpperCase()
   const isPublicEndpoint = url.includes('/api/health') || url.includes('/api/auth/token/exchange')
 
@@ -272,7 +382,7 @@ export async function apiFetch(path, options = {}) {
 
     let resp
     try {
-      resp = await window.fetch(url, { ...fetchOpts, headers, signal: makeSignal() })
+      resp = await window.fetch(resolveUrl(), { ...fetchOpts, headers, signal: makeSignal() })
     } catch (fetchErr) {
       const externallyAborted = Boolean(fetchOpts.signal?.aborted)
       const isReconnectable =
@@ -285,14 +395,14 @@ export async function apiFetch(path, options = {}) {
 
       if (!isReconnectable) throw fetchErr
 
-      // 本地后端掉线或重启中：清空本地令牌缓存，经由 DSH Host 受信代理自动唤醒后端并重签令牌后重试一次
+      // 本地后端掉线或重启中：清空本地令牌缓存，经由受信宿主信道自动唤醒后端并重签令牌后重试一次
       clearAuthTokenCache()
       const freshToken = await getAuthToken(true)
       if (!freshToken) throw fetchErr
       headers.set('X-Client-Id', getClientId())
       headers.set('X-Auth-Token', freshToken)
       headers.set('Authorization', `Bearer ${freshToken}`)
-      resp = await window.fetch(url, { ...fetchOpts, headers, signal: makeSignal() })
+      resp = await window.fetch(resolveUrl(), { ...fetchOpts, headers, signal: makeSignal() })
     }
 
     // 如果客户端绑定令牌过期或本地服务重启，自动通过受信宿主重新签发并重试一次
@@ -305,7 +415,7 @@ export async function apiFetch(path, options = {}) {
           headers.set('X-Client-Id', getClientId())
           headers.set('X-Auth-Token', freshToken)
           headers.set('Authorization', `Bearer ${freshToken}`)
-          resp = await window.fetch(url, { ...fetchOpts, headers, signal: makeSignal() })
+          resp = await window.fetch(resolveUrl(), { ...fetchOpts, headers, signal: makeSignal() })
         }
       }
     }
