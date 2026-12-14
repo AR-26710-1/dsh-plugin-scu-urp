@@ -1,0 +1,22 @@
+[package]
+name = "scu-mcp"
+version = "0.1.0"
+edition = "2024"
+description = "四川大学教务与校园微服务独立 MCP 服务器 (stdio)"
+
+[[bin]]
+name = "scu-mcp"
+path = "src/main.rs"
+
+[dependencies]
+chrono = "0.4"
+reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls", "charset", "query"] }
+rmcp = { version = "3.13", features = ["server", "transport-io"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "net", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+rmcp = { version = "3.13", features = ["client"] }
