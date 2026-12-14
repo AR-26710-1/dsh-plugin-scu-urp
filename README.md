@@ -1,16 +1,42 @@
-# DeepSeek Harness 四川大学教务系统 (URP) 插件
+# 川大教务助手 (SCU URP Assistant · Tauri 2 桌面端 / 独立 MCP / DSH 插件)
 
-[![DeepSeek Harness](https://img.shields.io/badge/DeepSeek_Harness-Plugin-blue.svg)](https://github.com/deepseek-ai)
-[![Cordis](https://img.shields.io/badge/Cordis-Compatible-green.svg)](https://cordis.moe)
+[![Tauri 2](https://img.shields.io/badge/Tauri_2-Desktop_App-24C8DB.svg)](src-tauri/Cargo.toml)
+[![MCP Server](https://img.shields.io/badge/MCP-21_Tools_(Rust)-orange.svg)](mcp/README.md)
+[![DeepSeek Harness](https://img.shields.io/badge/DeepSeek_Harness-Compatible-blue.svg)](https://github.com/deepseek-ai)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-基于 **DeepSeek Harness (DSH)** 插件体系与四川大学综合教务系统（URP）及校园微服务协议打造，集成**全阶段智能抢课引擎**、**左侧抽屉可视化看板**与**对话 Agent 工具双模联动**，为川大学生提供一站式智慧教务体验。
+面向四川大学综合教务系统（URP）与校园微服务打造的一站式智慧教务助手。自 **v2.0.0** 起支持三种独立运行形态：
+
+1. **🖥️ 独立 Windows 桌面端（Tauri 2 + 免安装便携 Python）**：开箱即用，无需手动装 Python 与依赖，支持系统托盘常驻、Windows Job Object 进程回收、深/浅色主题自动跟随与端口冲突自动避让。
+2. **🤖 独立 Rust MCP Server（`scu-mcp.exe`，21 个 `scu_*` 工具）**：通过标准 `stdio` 接入 Claude Desktop、Cursor、Antigravity、Windsurf 等主流 AI 客户端，支持 `SCU_MCP_ALLOW_WRITE` 默认只读保护开关，并在桌面端设置页内置 **「AI 一键导入」** 提示词。
+3. **🔌 原 DeepSeek Harness (DSH) 插件 100% 向后兼容**：保留 `index.js`、`client.js` 与 `package.json` 插件入口，既可单独装桌面端，也可在 DSH 中共存使用。
 
 ---
 
 ## 🚀 快速开始
 
-### 方式一：AI 一句话自动安装（推荐）
+### 形态一：独立 Windows 桌面客户端（推荐，开箱即用）
+
+1. 前往 [GitHub Releases](https://github.com/AR-26710-1/dsh-plugin-scu-urp/releases) 下载 `川大教务助手_2.0.0_x64-setup.exe` 并安装。
+2. 双击桌面 **「川大教务助手」** 启动，进入「设置」（快捷键 `8`）支持**微信扫码**或**统一身份认证学号密码**登录（凭据经 Windows DPAPI 加密存储在 `%APPDATA%\scu-urp\`）。
+3. **源码打包便携运行时与安装包**（开发者可选）：
+   ```powershell
+   npm install
+   npm run build:web
+   powershell -ExecutionPolicy Bypass -File scripts/package-python.ps1
+   cargo build --release --manifest-path mcp/Cargo.toml --target x86_64-pc-windows-msvc
+   Copy-Item mcp\target\x86_64-pc-windows-msvc\release\scu-mcp.exe src-tauri\resources\scu-mcp.exe -Force
+   npx @tauri-apps/cli@2 build --bundles nsis --target x86_64-pc-windows-msvc
+   ```
+
+### 形态二：外部 AI Agent 接入（MCP Server）
+
+- **最简单方式**：打开桌面端「设置 → MCP 外部 Agent 接入」，切换至 **「AI 一键导入」** 标签，点击 **「复制 AI 导入提示词」** 并直接发送给你的 AI 客户端（Claude / Cursor / Antigravity / Windsurf 等）即可自动完成配置。
+- **手动配置与只读保护**：默认 `SCU_MCP_ALLOW_WRITE=false`（自动拦截充值下单、校园网设备下线、待办增删改 4 个写工具，仅开放 17 个只读查询工具），详细环境变量与 21 个工具清单见 [mcp/README.md](mcp/README.md)。
+
+---
+
+### 形态三：DeepSeek Harness 插件方式一 — AI 一句话自动安装（DSH 用户）
 
 直接打开 **DeepSeek Harness**，将下面这段提示词发送给 AI，即可自动完成仓库克隆、Python 虚拟环境依赖配置以及插件安装：
 

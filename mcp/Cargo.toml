@@ -1,6 +1,6 @@
 [package]
 name = "scu-mcp"
-version = "0.1.0"
+version = "2.0.0"
 edition = "2024"
 description = "四川大学教务与校园微服务独立 MCP 服务器 (stdio)"
 
