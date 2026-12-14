@@ -92,6 +92,11 @@ async def lifespan(_app: FastAPI):
         yield
     finally:
         task.cancel()
+        try:
+            from lan_calendar_share import lan_share_manager
+            lan_share_manager.shutdown()
+        except Exception:
+            pass
         _remove_pid_file(pid_path)
 
 

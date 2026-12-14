@@ -70,6 +70,7 @@ TICKET_SCOPE_DEFAULT_TTL: Dict[str, int] = {
 TICKET_SCOPE_ALLOWED_PATHS: Dict[str, Tuple[str, ...]] = {
     "download": (
         "/api/schedule/export-ics",
+        "/api/exams/export-ics",
         "/api/grades/export-csv",
     ),
     "pay": (

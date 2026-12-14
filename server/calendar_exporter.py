@@ -10,7 +10,8 @@
 import datetime
 import functools
 import re
-from typing import Any, Dict, List, Optional, Tuple
+import zlib
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 # 四川大学官方本科教学作息时间表 (来源: 四川大学教务处 https://jwc.scu.edu.cn/scdxbkjxzxsj.htm)
 # 1. 望江、华西校区
@@ -52,6 +53,8 @@ _COMPACT_JA = {k: (v[0].replace(":", "") + "00", v[1].replace(":", "") + "00") f
 _RE_WEEK_RANGE = re.compile(r"(\d+)\s*[-~至到]\s*(\d+)")
 _RE_WEEK_NUM = re.compile(r"\b(\d+)\b")
 _RE_UID_CLEAN = re.compile(r"[^A-Za-z0-9._-]")
+_RE_EXAM_DATE = re.compile(r"(\d{4})\s*[-/年.]\s*(\d{1,2})\s*[-/月.]\s*(\d{1,2})(?:日)?")
+_RE_EXAM_TIME = re.compile(r"(?<!\d)(\d{1,2})\s*[:：]\s*(\d{2})(?:\s*[:：]\s*(\d{2}))?(?!\d)")
 _ICS_ESCAPE_TABLE = str.maketrans({
     "\\": "\\\\",
     ";": "\\;",
@@ -358,3 +361,237 @@ def generate_ics(
 
     lines.append("END:VCALENDAR")
     return "\r\n".join(lines), event_count
+
+
+def parse_exam_time_range(exam_time: str) -> Optional[Tuple[datetime.datetime, datetime.datetime]]:
+    """
+    解析多种格式的考试时间字符串为 (start_dt, end_dt)：
+    支持:
+    - '2026-12-28 14:30-16:30' / '2026-12-28 14:30 ~ 16:30'
+    - '2026-12-28 14:30 ~ 2026-12-28 16:30'
+    - '2026年12月28日 09:00-11:00' / '2026/12/28 09:00~11:00'
+    - '2026-12-28T14:30:00 ~ 2026-12-28T16:30:00'
+    """
+    if not exam_time or not isinstance(exam_time, str):
+        return None
+    text = exam_time.strip()
+    if not text:
+        return None
+
+    date_matches = list(_RE_EXAM_DATE.finditer(text))
+    if not date_matches:
+        return None
+
+    dates: List[datetime.date] = []
+    for dm in date_matches:
+        try:
+            dates.append(datetime.date(int(dm.group(1)), int(dm.group(2)), int(dm.group(3))))
+        except ValueError:
+            return None
+
+    time_matches = list(_RE_EXAM_TIME.finditer(text))
+    times: List[datetime.time] = []
+    for tm in time_matches:
+        try:
+            hh = int(tm.group(1))
+            mm = int(tm.group(2))
+            ss = int(tm.group(3) or 0)
+            if 0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59:
+                times.append(datetime.time(hh, mm, ss))
+        except ValueError:
+            continue
+
+    start_date = dates[0]
+    end_date = dates[1] if len(dates) >= 2 else start_date
+
+    if len(times) >= 2:
+        start_dt = datetime.datetime.combine(start_date, times[0])
+        end_dt = datetime.datetime.combine(end_date, times[1])
+    elif len(times) == 1:
+        start_dt = datetime.datetime.combine(start_date, times[0])
+        end_dt = start_dt + datetime.timedelta(minutes=120)
+    else:
+        start_dt = datetime.datetime.combine(start_date, datetime.time(9, 0, 0))
+        end_dt = datetime.datetime.combine(end_date, datetime.time(11, 0, 0))
+
+    if end_dt <= start_dt:
+        end_dt = start_dt + datetime.timedelta(minutes=120)
+
+    return start_dt, end_dt
+
+
+def _normalize_alarm_minutes_list(alarm_minutes_list: Any) -> List[int]:
+    if alarm_minutes_list is None:
+        return [1440, 60]
+    if isinstance(alarm_minutes_list, (int, float)):
+        raw_items: Iterable[Any] = [alarm_minutes_list]
+    elif isinstance(alarm_minutes_list, str):
+        raw_items = [p.strip() for p in alarm_minutes_list.split(",") if p.strip()]
+    elif isinstance(alarm_minutes_list, (list, tuple, set)):
+        raw_items = alarm_minutes_list
+    else:
+        return [1440, 60]
+
+    cleaned = set()
+    for item in raw_items:
+        try:
+            val = int(item)
+            if val > 0:
+                cleaned.add(min(43200, val))
+        except (TypeError, ValueError):
+            continue
+    return sorted(cleaned, reverse=True)
+
+
+def _format_alarm_lead(minutes: int) -> str:
+    if minutes >= 1440 and minutes % 1440 == 0:
+        return f"{minutes // 1440} 天"
+    if minutes >= 60 and minutes % 60 == 0:
+        return f"{minutes // 60} 小时"
+    return f"{minutes} 分钟"
+
+
+def build_exam_vevent_lines(
+    exams: List[Dict[str, Any]],
+    alarm_minutes_list: Any = (1440, 60),
+    include_past: bool = False,
+    now_dt: Optional[datetime.datetime] = None,
+) -> Tuple[List[str], int, int]:
+    """
+    为考试列表生成标准 VEVENT 行列表，返回 (vevent_lines, exported_count, skipped_count)
+    """
+    alarms = _normalize_alarm_minutes_list(alarm_minutes_list)
+    ref_now = now_dt or datetime.datetime.now()
+    now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+    lines: List[str] = []
+    exported_count = 0
+    skipped_count = 0
+
+    for idx, exam in enumerate(exams or (), 1):
+        if not isinstance(exam, dict):
+            skipped_count += 1
+            continue
+
+        exam_time_raw = str(exam.get("examTime") or "").strip()
+        parsed = parse_exam_time_range(exam_time_raw)
+        if not parsed:
+            skipped_count += 1
+            continue
+
+        start_dt, end_dt = parsed
+        if not include_past and end_dt < ref_now:
+            skipped_count += 1
+            continue
+
+        course_name = str(exam.get("courseName") or "未命名考试").strip() or "未命名考试"
+        location = str(exam.get("location") or "").strip() or "四川大学"
+        seat = str(exam.get("seatNumber") or "").strip()
+        seat_valid = bool(seat and seat not in ("待公布", "现场公布", "见现场", "待定", "-"))
+
+        summary = f"【考试】{course_name}（座号 {seat}）" if seat_valid else f"【考试】{course_name}"
+        display_time = exam_time_raw or f"{start_dt:%Y-%m-%d %H:%M}~{end_dt:%H:%M}"
+        desc_text = (
+            f"考试科目: {course_name}\n"
+            f"考试时间: {display_time}\n"
+            f"考场地点: {location}\n"
+            f"座位号: {seat or '现场公布'}\n"
+            f"考前清单: 请携带身份证、学生证/一卡通及必要考试文具，提前到达考场。"
+        )
+
+        fingerprint = zlib.crc32(f"{course_name}|{start_dt:%Y%m%dT%H%M%S}|{location}".encode("utf-8")) & 0xFFFFFFFF
+        uid = f"scu-exam-{start_dt:%Y%m%dT%H%M%S}-{fingerprint:08x}-{idx}@zhjw.scu.edu.cn"
+
+        lines.extend((
+            "BEGIN:VEVENT",
+            f"UID:{uid}",
+            f"DTSTAMP:{now_utc}",
+            f"DTSTART;TZID=Asia/Shanghai:{start_dt:%Y%m%dT%H%M%S}",
+            f"DTEND;TZID=Asia/Shanghai:{end_dt:%Y%m%dT%H%M%S}",
+            f"SUMMARY:{_escape_ics_text(summary)}",
+            f"LOCATION:{_escape_ics_text(location)}",
+            f"DESCRIPTION:{_escape_ics_text(desc_text)}",
+            "STATUS:CONFIRMED",
+        ))
+        for m in alarms:
+            lead = _format_alarm_lead(m)
+            alarm_msg = f"考试提醒: {course_name} 将于 {lead}后开始 ({location}{f' 座号{seat}' if seat_valid else ''})"
+            lines.extend((
+                "BEGIN:VALARM",
+                f"TRIGGER:-PT{m}M",
+                "ACTION:DISPLAY",
+                f"DESCRIPTION:{_escape_ics_text(alarm_msg)}",
+                "END:VALARM",
+            ))
+        lines.append("END:VEVENT")
+        exported_count += 1
+
+    return lines, exported_count, skipped_count
+
+
+def generate_exams_ics(
+    exams: List[Dict[str, Any]],
+    alarm_minutes_list: Any = (1440, 60),
+    include_past: bool = False,
+    calendar_name: str = "四川大学考试日程",
+    now_dt: Optional[datetime.datetime] = None,
+) -> Tuple[str, int, int]:
+    """生成考试日程标准 .ics 字符串，返回 (ics_text, exported_count, skipped_count)"""
+    vevent_lines, exported_count, skipped_count = build_exam_vevent_lines(
+        exams=exams,
+        alarm_minutes_list=alarm_minutes_list,
+        include_past=include_past,
+        now_dt=now_dt,
+    )
+    lines: List[str] = [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "PRODID:-//SCU URP Harness Plugin//Exams//CN",
+        "CALSCALE:GREGORIAN",
+        "METHOD:PUBLISH",
+        f"X-WR-CALNAME:{_escape_ics_text(calendar_name)}",
+        "X-WR-TIMEZONE:Asia/Shanghai",
+        "BEGIN:VTIMEZONE",
+        "TZID:Asia/Shanghai",
+        "X-LIC-LOCATION:Asia/Shanghai",
+        "BEGIN:STANDARD",
+        "TZOFFSETFROM:+0800",
+        "TZOFFSETTO:+0800",
+        "TZNAME:CST",
+        "DTSTART:19700101T000000",
+        "END:STANDARD",
+        "END:VTIMEZONE",
+    ]
+    lines.extend(vevent_lines)
+    lines.append("END:VCALENDAR")
+    return "\r\n".join(lines), exported_count, skipped_count
+
+
+def append_vevents_to_ics(
+    base_ics: str,
+    extra_vevent_lines: List[str],
+    new_calendar_name: Optional[str] = None,
+) -> str:
+    """在现有 .ics 文本的 END:VCALENDAR 之前安全追加额外 VEVENT"""
+    text = base_ics or ""
+    if new_calendar_name:
+        escaped = _escape_ics_text(new_calendar_name)
+        text = re.sub(
+            r"(?m)^X-WR-CALNAME:.*$",
+            f"X-WR-CALNAME:{escaped}",
+            text,
+            count=1,
+        )
+    if not extra_vevent_lines:
+        return text
+
+    extra_block = "\r\n".join(extra_vevent_lines)
+    marker = "END:VCALENDAR"
+    idx = text.rfind(marker)
+    if idx == -1:
+        sep = "\r\n" if text and not text.endswith(("\r\n", "\n")) else ""
+        return f"{text}{sep}{extra_block}\r\n{marker}"
+
+    prefix = text[:idx].rstrip("\r\n")
+    suffix = text[idx:]
+    return f"{prefix}\r\n{extra_block}\r\n{suffix}"

@@ -10,6 +10,7 @@
 """
 import concurrent.futures
 import functools
+import html
 import io
 import re
 import sys
@@ -65,6 +66,10 @@ _RE_PARENS_TAIL = re.compile(r'\s*\([^)]*\)')
 _RE_PE_NORMALIZE = re.compile(r'^(?:大学)?体育(?:[\s\-]*(?:\((\d+)\)|(\d+)))?$')
 _RE_PE_PREFIX = re.compile(r'^(?:大学)?体育(?:[\s\-\(]|$)')
 _RE_ROMAN_SUFFIX = re.compile(r'(?:^|(?<=[\s\-(\[]))(IV|III|II|I|VI|V)(?=$|[\s)\]])')
+_RE_QUIZ_BR = re.compile(r'<br\s*/?>', re.IGNORECASE)
+_RE_QUIZ_BLOCK_END = re.compile(r'</(?:div|p|li|tr)>', re.IGNORECASE)
+_RE_QUIZ_PUNISH = re.compile(r'给予\s*([^，。；\n]{1,12}?)\s*(?:的)?处分')
+_RE_QUIZ_MINUTES = re.compile(r'(\d+)\s*分钟')
 
 _ROMAN_UNICODE_MAP = str.maketrans({
     'Ⅰ': '1', 'Ⅱ': '2', 'Ⅲ': '3', 'Ⅳ': '4', 'Ⅴ': '5', 'Ⅵ': '6',
@@ -179,6 +184,8 @@ class SCUUrpClient:
         self._program_cache: Dict[Tuple[str, str], Tuple[float, Tuple[float, str, List[Dict[str, Any]]]]] = {}
         self._cached_college: str = ""
         self._cached_major: str = ""
+        self._exam_quiz_lock = threading.RLock()
+        self._exam_quiz_state: Optional[Dict[str, Any]] = None
 
     @property
     def ocr(self):
@@ -1237,8 +1244,196 @@ class SCUUrpClient:
             "grades": formatted_grades,
         }
 
-    def get_exams(self) -> Dict[str, Any]:
-        """获取近期考试日程安排"""
+    @staticmethod
+    def _clean_quiz_html(raw: str) -> str:
+        """清理考风考纪规章提示中的 HTML 标签与空白字符"""
+        if not raw:
+            return ""
+        text = _RE_QUIZ_BR.sub("\n", str(raw))
+        text = _RE_QUIZ_BLOCK_END.sub("\n", text)
+        text = _RE_HTML_TAG.sub("", text)
+        text = html.unescape(text).replace("\xa0", " ")
+        lines = [line.strip() for line in text.splitlines()]
+        cleaned: List[str] = []
+        for line in lines:
+            if line:
+                cleaned.append(re.sub(r"\s+", " ", line))
+        return "\n".join(cleaned)
+
+    @staticmethod
+    def _infer_quiz_recommended_answers(
+        stem: str,
+        q_type: str,
+        tip_text: str,
+        raw_opts: List[Any],
+    ) -> List[str]:
+        """
+        推导考风考纪题目的推荐答案：
+        1. 主策略：匹配教务处 getRandomQuestions 返回体中 x[3] 为整数 0（或真值 1）的正确项标记；
+        2. 兜底策略：结合官方规章原文 tip_text 与题干/选项进行规则比对。
+        """
+        primary_hits: List[str] = []
+        for opt in raw_opts:
+            if not isinstance(opt, (list, tuple)) or len(opt) < 4:
+                continue
+            val = str(opt[1])
+            flag = opt[3]
+            if (isinstance(flag, int) and not isinstance(flag, bool) and flag == 0) or flag in (1, "1", True):
+                primary_hits.append(val)
+
+        if primary_hits:
+            if q_type == "single":
+                if len(primary_hits) == 1:
+                    return primary_hits
+            elif len(primary_hits) >= 1:
+                return primary_hits
+
+        # 二级兜底：基于规章原文与题干/选项语义匹配
+        parsed_opts = [
+            (str(opt[1]), str(opt[2]).strip())
+            for opt in raw_opts
+            if isinstance(opt, (list, tuple)) and len(opt) >= 3
+        ]
+        if not parsed_opts:
+            return []
+
+        tip_clean = re.sub(r"\s+", "", tip_text or "")
+        stem_clean = re.sub(r"\s+", "", stem or "")
+
+        # 判断题（正确/错误 或 对/错）
+        labels = [lbl for _, lbl in parsed_opts]
+        if len(parsed_opts) == 2 and set(labels) <= {"正确", "错误", "对", "错"}:
+            true_val = next((v for v, l in parsed_opts if l in ("正确", "对")), "")
+            false_val = next((v for v, l in parsed_opts if l in ("错误", "错")), "")
+            neg_pairs = (
+                ("不用", "必须"),
+                ("不需", "必须"),
+                ("直接离开", "方能离开"),
+                ("可以携带", "只准携带"),
+                ("不得参加", "可以参加"),
+            )
+            for a, b in neg_pairs:
+                if (a in stem_clean and b in tip_clean) or (b in stem_clean and a in tip_clean):
+                    return [false_val] if false_val else []
+            if "必须重修" in stem_clean and "必须重修" in tip_clean:
+                return [true_val] if true_val else []
+            return [true_val] if (stem_clean and stem_clean[:12] in tip_clean and true_val) else []
+
+        # 处分等级匹配
+        m_punish = _RE_QUIZ_PUNISH.search(tip_text or "")
+        if m_punish:
+            target = m_punish.group(1).strip()
+            for val, lbl in parsed_opts:
+                if target == lbl or target in lbl:
+                    return [val]
+
+        # 分钟数字匹配
+        if "分钟" in stem_clean:
+            m_min = _RE_QUIZ_MINUTES.search(tip_text or "")
+            if m_min:
+                num = m_min.group(1)
+                for val, lbl in parsed_opts:
+                    if num == lbl or num in lbl:
+                        return [val]
+
+        # 通用文本包含匹配（多选优先）
+        matched: List[str] = []
+        for val, lbl in parsed_opts:
+            lbl_clean = re.sub(r"\s+", "", lbl)
+            if len(lbl_clean) >= 2 and lbl_clean in tip_clean:
+                matched.append(val)
+        if matched:
+            return matched[:1] if q_type == "single" else matched
+        return []
+
+    @staticmethod
+    def _extract_exam_token(html_text: str) -> str:
+        m = _RE_TOKEN_1.search(html_text) or _RE_TOKEN_2.search(html_text)
+        return m.group(1).strip() if m else ""
+
+    def get_exams(self, force_new_quiz: bool = False) -> Dict[str, Any]:
+        """获取近期考试日程安排；若教务处要求先完成考风考纪测试，则返回同步题目与规章提醒"""
+        idx_resp = self.request("GET", "/student/examinationManagement/examPlan/index")
+        html_text = idx_resp.text or ""
+        requires_quiz = (
+            "getRandomQuestions" in html_text
+            or (
+                "考风考纪测试" in html_text
+                and ("examPlan/tijiao" in html_text or 'id="tokenValue"' in html_text)
+            )
+        )
+
+        if requires_quiz:
+            token_value = self._extract_exam_token(html_text)
+            with self._exam_quiz_lock:
+                cached_state = self._exam_quiz_state
+                if not force_new_quiz and cached_state and cached_state.get("questions"):
+                    if token_value:
+                        cached_state["tokenValue"] = token_value
+                    else:
+                        token_value = str(cached_state.get("tokenValue") or "")
+                    questions = cached_state["questions"]
+                else:
+                    q_resp = self.request(
+                        "POST",
+                        "/student/examinationManagement/examPlan/getRandomQuestions",
+                        headers={"X-Requested-With": "XMLHttpRequest"},
+                    )
+                    q_data = q_resp.json()
+                    if not isinstance(q_data, dict):
+                        raise RuntimeError("教务系统返回考风考纪题目格式异常")
+                    if q_data.get("err"):
+                        raise RuntimeError(f"教务系统抽题失败: {q_data.get('err')}")
+
+                    st = q_data.get("st") or []
+                    xx = q_data.get("xx") or []
+                    questions = []
+                    for idx, s in enumerate(st):
+                        if not isinstance(s, (list, tuple)) or len(s) < 4:
+                            continue
+                        stem = str(s[0] or "").strip()
+                        raw_type = str(s[1] or "1").strip()
+                        q_type = "single" if raw_type == "1" else "multiple"
+                        tip_text = self._clean_quiz_html(str(s[2] or ""))
+                        qid = str(s[3] or f"q_{idx}")
+                        raw_opts = [
+                            x for x in xx
+                            if isinstance(x, (list, tuple)) and len(x) >= 3 and str(x[0]) == qid
+                        ]
+                        options = [{"value": str(x[1]), "label": str(x[2]).strip()} for x in raw_opts]
+                        recommended = self._infer_quiz_recommended_answers(stem, q_type, tip_text, raw_opts)
+                        questions.append({
+                            "index": idx,
+                            "id": qid,
+                            "type": q_type,
+                            "typeLabel": "单选题" if q_type == "single" else "多选题",
+                            "stem": stem,
+                            "tip": tip_text,
+                            "options": options,
+                            "recommendedAnswers": recommended,
+                        })
+
+                    self._exam_quiz_state = {
+                        "tokenValue": token_value,
+                        "questions": questions,
+                        "fetchedAt": time.time(),
+                    }
+
+            return {
+                "quizRequired": True,
+                "quiz": {
+                    "tokenValue": token_value,
+                    "totalQuestions": len(questions),
+                    "questions": questions,
+                },
+                "totalExams": 0,
+                "exams": [],
+                "message": "查看考试安排前需先完成四川大学考风考纪测试",
+            }
+
+        with self._exam_quiz_lock:
+            self._exam_quiz_state = None
+
         now = datetime.date.today()
         start_date = (now - datetime.timedelta(days=30)).strftime("%Y-%m-%d")
         end_date = (now + datetime.timedelta(days=120)).strftime("%Y-%m-%d")
@@ -1249,7 +1444,10 @@ class SCUUrpClient:
 
         raw_list = []
         if isinstance(data, dict):
-            raw_list = data.get("list") or []
+            if isinstance(data.get("list"), list):
+                raw_list = data.get("list") or []
+            elif isinstance(data.get("data"), list):
+                raw_list = data.get("data") or []
         elif isinstance(data, list):
             raw_list = data
 
@@ -1266,9 +1464,142 @@ class SCUUrpClient:
             })
 
         return {
+            "quizRequired": False,
+            "quiz": None,
             "totalExams": len(results),
             "exams": results,
             "message": "当前区间暂无已排定的考试安排" if not results else "获取成功",
+        }
+
+    def refresh_exam_discipline_quiz(self) -> Dict[str, Any]:
+        """强制刷新一组新的考风考纪测试题目"""
+        return self.get_exams(force_new_quiz=True)
+
+    def submit_exam_discipline_quiz(
+        self,
+        answers: Optional[Dict[str, Any]] = None,
+        token_value: Optional[str] = None,
+        auto_fill: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        提交四川大学考风考纪测试答案。
+        按题号顺序及每题选项原始顺序拼接 `das` 并携带 `tokenValue` 提交。
+        """
+        with self._exam_quiz_lock:
+            quiz_state = dict(self._exam_quiz_state) if self._exam_quiz_state else None
+
+        if not quiz_state or not quiz_state.get("questions"):
+            probe = self.get_exams(force_new_quiz=True)
+            if not probe.get("quizRequired"):
+                return {
+                    "success": True,
+                    "passed": True,
+                    "expired": False,
+                    "message": "当前账号已完成考风考纪测试",
+                    **probe,
+                }
+            with self._exam_quiz_lock:
+                quiz_state = dict(self._exam_quiz_state) if self._exam_quiz_state else None
+
+        questions = (quiz_state or {}).get("questions") or []
+        if not questions:
+            raise RuntimeError("未能获取考风考纪测试题目，请刷新后重试")
+
+        actual_token = str(token_value or "").strip() or str((quiz_state or {}).get("tokenValue") or "").strip()
+        user_answers = answers if isinstance(answers, dict) else {}
+
+        das_tokens: List[str] = []
+        for idx, q in enumerate(questions):
+            qid = str(q.get("id") or "")
+            q_idx_key = str(q.get("index", idx))
+            q_type = q.get("type", "single")
+            raw_sel = user_answers.get(qid)
+            if raw_sel is None:
+                raw_sel = user_answers.get(q_idx_key)
+
+            selected_list: List[str] = []
+            if auto_fill:
+                rec = q.get("recommendedAnswers") or []
+                if rec:
+                    selected_list = [str(v).strip() for v in rec if str(v).strip()]
+
+            if not selected_list and raw_sel is not None:
+                if isinstance(raw_sel, (list, tuple, set)):
+                    selected_list = [str(v).strip() for v in raw_sel if str(v).strip()]
+                elif isinstance(raw_sel, str):
+                    selected_list = [p.strip() for p in raw_sel.split(",") if p.strip()]
+
+            if not selected_list:
+                if auto_fill:
+                    raise ValueError(f"第 {idx + 1} 题无法自动确定答案，请查看规章后手动选择")
+                raise ValueError(f"第 {idx + 1} 题尚未作答")
+
+            if q_type == "single" and len(selected_list) > 1:
+                selected_list = selected_list[:1]
+
+            selected_set = set(selected_list)
+            ordered_vals = [
+                str(opt["value"])
+                for opt in (q.get("options") or [])
+                if str(opt.get("value")) in selected_set
+            ]
+            if not ordered_vals:
+                raise ValueError(f"第 {idx + 1} 题所选选项无效")
+
+            das_tokens.extend(ordered_vals)
+
+        das_str = ",".join(das_tokens)
+        resp = self.request(
+            "POST",
+            "/student/examinationManagement/examPlan/tijiao",
+            data={"das": das_str, "tokenValue": actual_token},
+            headers={"X-Requested-With": "XMLHttpRequest"},
+        )
+        try:
+            payload = resp.json()
+        except Exception:
+            raise RuntimeError("提交考风考纪测试后教务系统返回非 JSON 响应，请刷新重试")
+
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(data, dict):
+            data = payload if isinstance(payload, dict) else {}
+
+        result = str(data.get("result") or "").strip()
+        new_token = str(data.get("token") or "").strip()
+
+        if "/logout" in result:
+            refreshed = self.get_exams(force_new_quiz=True)
+            return {
+                "success": True,
+                "passed": False,
+                "expired": True,
+                "message": "答题页面已过期，已自动刷新题目，请重新提交",
+                "quiz": refreshed.get("quiz"),
+            }
+
+        if result.lower() == "ok":
+            with self._exam_quiz_lock:
+                self._exam_quiz_state = None
+            exams_res = self.get_exams()
+            return {
+                "success": True,
+                "passed": True,
+                "expired": False,
+                "message": "考风考纪测试已通过，考试安排已解锁",
+                **exams_res,
+            }
+
+        if new_token:
+            with self._exam_quiz_lock:
+                if self._exam_quiz_state is not None:
+                    self._exam_quiz_state["tokenValue"] = new_token
+
+        return {
+            "success": True,
+            "passed": False,
+            "expired": False,
+            "message": result or "答题未通过，请核对答案后重试",
+            "tokenValue": new_token or actual_token,
         }
 
     # ================== 空闲教室 / 考研自习室查询 ==================

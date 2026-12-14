@@ -11,7 +11,15 @@ from fastapi import APIRouter, Body, HTTPException, Query, Response
 from pydantic import BaseModel
 
 import state
-from calendar_exporter import generate_ics, merge_schedule_with_customizations
+from calendar_exporter import (
+    _normalize_alarm_minutes_list,
+    append_vevents_to_ics,
+    build_exam_vevent_lines,
+    generate_exams_ics,
+    generate_ics,
+    merge_schedule_with_customizations,
+)
+from lan_calendar_share import lan_share_manager
 
 router = APIRouter()
 
@@ -22,6 +30,38 @@ class ScheduleExportIcsRequest(BaseModel):
     download: bool = False
     overrides: Optional[Dict[str, Any]] = None
     customCourses: Optional[List[Dict[str, Any]]] = None
+    includeExams: bool = False
+    examAlarmMinutesList: Optional[List[int]] = None
+    includePastExams: bool = False
+
+
+class ExamQuizSubmitRequest(BaseModel):
+    answers: Optional[Dict[str, Any]] = None
+    tokenValue: Optional[str] = None
+    autoFill: bool = False
+
+
+class ExamExportIcsRequest(BaseModel):
+    alarmMinutesList: Optional[List[int]] = None
+    alarmMinutes: Optional[int] = None
+    includePast: bool = False
+    download: bool = False
+
+
+class CalendarLanShareRequest(BaseModel):
+    kind: str = "schedule"
+    startDate: Optional[str] = None
+    alarmMinutes: int = 15
+    overrides: Optional[Dict[str, Any]] = None
+    customCourses: Optional[List[Dict[str, Any]]] = None
+    includeExams: bool = False
+    examAlarmMinutesList: Optional[List[int]] = None
+    includePast: bool = False
+    preferredIp: Optional[str] = None
+
+
+class CalendarLanShareSwitchIpRequest(BaseModel):
+    ip: str
 
 
 def _get_cached_or_fetch_schedule(refresh: bool = False) -> Dict[str, Any]:
@@ -44,14 +84,30 @@ def _get_cached_or_fetch_grades(refresh: bool = False) -> Dict[str, Any]:
     )
 
 
-def _build_ics_response(
+def _get_cached_or_fetch_exams(refresh: bool = False) -> Dict[str, Any]:
+    """获取考试日程；若仍处于考风考纪测试拦截态则绝不写入缓存"""
+    if not refresh:
+        cached = state.api_cache.get("exams", ttl_seconds=300)
+        if isinstance(cached, dict) and not cached.get("quizRequired"):
+            return cached
+    data = state.client.get_exams()
+    if isinstance(data, dict) and not data.get("quizRequired"):
+        state.api_cache.set("exams", data)
+    else:
+        state.api_cache.invalidate("exams")
+    return data
+
+
+def _build_schedule_ics_bundle(
     schedule_data: Dict[str, Any],
     start_date: Optional[str],
     alarm_minutes: int,
-    download: bool,
     overrides: Optional[Dict[str, Any]] = None,
     custom_courses: Optional[List[Dict[str, Any]]] = None,
-):
+    include_exams: bool = False,
+    exam_alarm_minutes_list: Optional[List[int]] = None,
+    include_past_exams: bool = False,
+) -> tuple[str, int, str, int]:
     actual_start_date = (start_date or "").strip() or schedule_data.get("firstMondayDate") or "2026-08-31"
     try:
         datetime.date.fromisoformat(actual_start_date)
@@ -67,16 +123,93 @@ def _build_ics_response(
         else schedule_data
     )
 
+    owner_tag = state.client.student_name or state.client.username or "川大学子"
     ics_text, count = generate_ics(
         final_schedule,
         start_monday_str=actual_start_date,
         alarm_minutes=alarm_minutes,
-        calendar_name=f"川大课表 ({state.client.student_name or state.client.username})",
+        calendar_name=f"川大课表 ({owner_tag})",
+    )
+
+    included_exam_count = 0
+    if include_exams:
+        try:
+            exam_data = _get_cached_or_fetch_exams(refresh=False)
+            if not exam_data.get("quizRequired") and exam_data.get("exams"):
+                alarms = exam_alarm_minutes_list if exam_alarm_minutes_list is not None else [1440, 60]
+                exam_lines, exam_cnt, _ = build_exam_vevent_lines(
+                    exams=exam_data["exams"],
+                    alarm_minutes_list=alarms,
+                    include_past=include_past_exams,
+                )
+                if exam_cnt > 0:
+                    ics_text = append_vevents_to_ics(
+                        ics_text,
+                        exam_lines,
+                        new_calendar_name=f"川大课表与考试 ({owner_tag})",
+                    )
+                    count += exam_cnt
+                    included_exam_count = exam_cnt
+        except Exception:
+            pass
+
+    return ics_text, count, actual_start_date, included_exam_count
+
+
+def _build_exams_ics_bundle(
+    alarm_minutes_list: Optional[List[int]] = None,
+    alarm_minutes: Optional[int] = None,
+    include_past: bool = False,
+) -> tuple[str, int, int, List[int]]:
+    exam_data = _get_cached_or_fetch_exams(refresh=False)
+    if exam_data.get("quizRequired"):
+        raise HTTPException(status_code=409, detail="请先完成考风考纪测试解锁考试安排后再导出")
+
+    raw_alarms: Any = alarm_minutes_list
+    if raw_alarms is None:
+        raw_alarms = [alarm_minutes] if alarm_minutes is not None else [1440, 60]
+    alarms_used = _normalize_alarm_minutes_list(raw_alarms)
+
+    owner_tag = state.client.student_name or state.client.username or "川大学子"
+    ics_text, exported_count, skipped_count = generate_exams_ics(
+        exams=exam_data.get("exams") or [],
+        alarm_minutes_list=alarms_used,
+        include_past=include_past,
+        calendar_name=f"川大考试日程 ({owner_tag})",
+    )
+    return ics_text, exported_count, skipped_count, alarms_used
+
+
+def _build_ics_response(
+    schedule_data: Dict[str, Any],
+    start_date: Optional[str],
+    alarm_minutes: int,
+    download: bool,
+    overrides: Optional[Dict[str, Any]] = None,
+    custom_courses: Optional[List[Dict[str, Any]]] = None,
+    include_exams: bool = False,
+    exam_alarm_minutes_list: Optional[List[int]] = None,
+    include_past_exams: bool = False,
+):
+    ics_text, count, actual_start_date, included_exam_count = _build_schedule_ics_bundle(
+        schedule_data=schedule_data,
+        start_date=start_date,
+        alarm_minutes=alarm_minutes,
+        overrides=overrides,
+        custom_courses=custom_courses,
+        include_exams=include_exams,
+        exam_alarm_minutes_list=exam_alarm_minutes_list,
+        include_past_exams=include_past_exams,
     )
 
     if download:
+        fname = (
+            f"scu_schedule_exams_{actual_start_date}.ics"
+            if included_exam_count > 0
+            else f"scu_schedule_{actual_start_date}.ics"
+        )
         headers = {
-            "Content-Disposition": f'attachment; filename="scu_schedule_{actual_start_date}.ics"',
+            "Content-Disposition": f'attachment; filename="{fname}"',
             "Content-Type": "text/calendar; charset=utf-8",
         }
         return Response(content=ics_text.encode("utf-8"), headers=headers, media_type="text/calendar")
@@ -84,6 +217,7 @@ def _build_ics_response(
     return {
         "success": True,
         "eventCount": count,
+        "includedExamCount": included_exam_count,
         "startDate": actual_start_date,
         "alarmMinutes": alarm_minutes,
         "icsContent": ics_text,
@@ -121,22 +255,126 @@ async def get_grades(refresh: bool = Query(default=False, description="是否跳
 
 @router.get("/api/exams")
 async def get_exams(refresh: bool = Query(default=False, description="是否跳过本地缓存强制刷新")):
-    """获取考试日程（命中 5 分钟内存缓存时零序列化、零线程池切换直出）"""
+    """获取考试日程（命中 5 分钟已解锁内存缓存时直出；考风考纪测试拦截态不缓存）"""
     if state.client.is_logged_in and not refresh:
-        raw_bytes = state.api_cache.get_json_bytes("exams", ttl_seconds=300)
-        if raw_bytes is not None:
-            return Response(content=raw_bytes, media_type="application/json")
+        cached = state.api_cache.get("exams", ttl_seconds=300)
+        if isinstance(cached, dict) and not cached.get("quizRequired"):
+            raw_bytes = state.api_cache.get_json_bytes("exams", ttl_seconds=300)
+            if raw_bytes is not None:
+                return Response(content=raw_bytes, media_type="application/json")
     await asyncio.to_thread(state.ensure_authenticated)
     try:
-        return await asyncio.to_thread(
-            state.api_cache.get_or_fetch,
-            "exams",
-            300,
-            state.client.get_exams,
-            refresh,
-        )
+        return await asyncio.to_thread(_get_cached_or_fetch_exams, refresh)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"获取考试日程失败: {str(e)}")
+
+
+@router.post("/api/exams/discipline-quiz/refresh")
+async def refresh_exam_discipline_quiz():
+    """强制重新抽取一组考风考纪测试题"""
+    await asyncio.to_thread(state.ensure_authenticated)
+    try:
+        data = await asyncio.to_thread(state.client.refresh_exam_discipline_quiz)
+        if isinstance(data, dict) and not data.get("quizRequired"):
+            state.api_cache.set("exams", data)
+        else:
+            state.api_cache.invalidate("exams")
+        return data
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"刷新考风考纪题目失败: {str(e)}")
+
+
+@router.post("/api/exams/discipline-quiz/submit")
+async def submit_exam_discipline_quiz(req: ExamQuizSubmitRequest = Body(default=ExamQuizSubmitRequest())):
+    """提交考风考纪测试答案，通过后自动解锁并同步最新考试安排"""
+    await asyncio.to_thread(state.ensure_authenticated)
+    try:
+        res = await asyncio.to_thread(
+            state.client.submit_exam_discipline_quiz,
+            answers=req.answers,
+            token_value=req.tokenValue,
+            auto_fill=req.autoFill,
+        )
+        if res.get("passed"):
+            state.api_cache.invalidate("exams")
+            if not res.get("quizRequired"):
+                state.api_cache.set("exams", {
+                    "quizRequired": False,
+                    "quiz": None,
+                    "totalExams": res.get("totalExams", 0),
+                    "exams": res.get("exams", []),
+                    "message": res.get("message", "获取成功"),
+                })
+        return res
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"提交考风考纪测试失败: {str(e)}")
+
+
+def _build_exam_ics_http_response(
+    alarm_minutes_list: Optional[List[int]],
+    alarm_minutes: Optional[int],
+    include_past: bool,
+    download: bool,
+):
+    ics_text, exported_count, skipped_count, alarms_used = _build_exams_ics_bundle(
+        alarm_minutes_list=alarm_minutes_list,
+        alarm_minutes=alarm_minutes,
+        include_past=include_past,
+    )
+    if download:
+        headers = {
+            "Content-Disposition": 'attachment; filename="scu_exams.ics"',
+            "Content-Type": "text/calendar; charset=utf-8",
+        }
+        return Response(content=ics_text.encode("utf-8"), headers=headers, media_type="text/calendar")
+
+    alarms_param = ",".join(str(m) for m in alarms_used)
+    return {
+        "success": True,
+        "eventCount": exported_count,
+        "skippedCount": skipped_count,
+        "alarmMinutesList": alarms_used,
+        "includePast": include_past,
+        "icsContent": ics_text,
+        "downloadUrl": f"/api/exams/export-ics?alarmMinutesList={alarms_param}&includePast={'true' if include_past else 'false'}&download=true",
+    }
+
+
+@router.get("/api/exams/export-ics")
+def export_exams_ics(
+    alarmMinutesList: Optional[str] = Query(default=None, description="逗号分隔的考前提醒分钟数，如 1440,60"),
+    alarmMinutes: Optional[int] = Query(default=None, description="单个考前提醒分钟数"),
+    includePast: bool = Query(default=False, description="是否包含已结束考试"),
+    download: bool = Query(default=False, description="是否直接以文件下载形式响应"),
+):
+    """将已排定的考试安排导出为标准 .ics 日历文件（支持多闹钟提醒）"""
+    state.ensure_authenticated()
+    try:
+        parsed_list = _normalize_alarm_minutes_list(alarmMinutesList) if alarmMinutesList is not None else None
+        return _build_exam_ics_http_response(parsed_list, alarmMinutes, includePast, download)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"生成考试日历失败: {str(e)}")
+
+
+@router.post("/api/exams/export-ics")
+def export_exams_ics_post(req: ExamExportIcsRequest = Body(default=ExamExportIcsRequest())):
+    """POST 导出考试安排 .ics 日历文件"""
+    state.ensure_authenticated()
+    try:
+        return _build_exam_ics_http_response(
+            req.alarmMinutesList,
+            req.alarmMinutes,
+            req.includePast,
+            req.download,
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"生成考试日历失败: {str(e)}")
 
 
 @router.get("/api/schedule/export-ics")
@@ -165,7 +403,7 @@ def export_schedule_ics(
 def export_schedule_ics_post(req: ScheduleExportIcsRequest = Body(default=ScheduleExportIcsRequest())):
     """
     将课表与前端本地修改 (overrides) / 自定义日程 (customCourses) 合并后导出为 .ics 文件
-    （优先复用 api_cache，保留 GET 接口向后兼容）
+    （支持同步合并考试安排，优先复用 api_cache，保留 GET 接口向后兼容）
     """
     state.ensure_authenticated()
     try:
@@ -177,11 +415,104 @@ def export_schedule_ics_post(req: ScheduleExportIcsRequest = Body(default=Schedu
             download=req.download,
             overrides=req.overrides,
             custom_courses=req.customCourses,
+            include_exams=req.includeExams,
+            exam_alarm_minutes_list=req.examAlarmMinutesList,
+            include_past_exams=req.includePastExams,
         )
     except HTTPException:
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"生成自定义日历文件失败: {str(e)}")
+
+
+@router.post("/api/calendar/lan-share")
+def create_calendar_lan_share(req: CalendarLanShareRequest = Body(default=CalendarLanShareRequest())):
+    """生成局域网手机扫码直导 .ics 的临时短效分享链接与纯 SVG 二维码"""
+    state.ensure_authenticated()
+    kind = (req.kind or "schedule").strip().lower()
+    if kind not in ("schedule", "exams", "combined"):
+        raise HTTPException(status_code=400, detail=f"不支持的导出类型: {req.kind}")
+
+    try:
+        if kind == "exams":
+            ics_text, event_count, skipped_count, _ = _build_exams_ics_bundle(
+                alarm_minutes_list=req.examAlarmMinutesList,
+                alarm_minutes=None,
+                include_past=req.includePast,
+            )
+            if event_count <= 0:
+                raise HTTPException(
+                    status_code=400,
+                    detail="当前没有可导入的考试日程（可能暂无已排定考试或时间均已结束/待定）",
+                )
+            share = lan_share_manager.create_share(
+                ics_text=ics_text,
+                filename="scu_exams.ics",
+                event_count=event_count,
+                title="四川大学考试日程同步",
+                subtitle=f"共 {event_count} 场考试（含考场、座位号与考前双提醒）",
+                preferred_ip=req.preferredIp,
+            )
+            share["skippedCount"] = skipped_count
+            return share
+
+        schedule_data = _get_cached_or_fetch_schedule(refresh=False)
+        include_exams = (kind == "combined") or bool(req.includeExams)
+        ics_text, event_count, actual_start_date, included_exam_count = _build_schedule_ics_bundle(
+            schedule_data=schedule_data,
+            start_date=req.startDate,
+            alarm_minutes=req.alarmMinutes,
+            overrides=req.overrides,
+            custom_courses=req.customCourses,
+            include_exams=include_exams,
+            exam_alarm_minutes_list=req.examAlarmMinutesList,
+            include_past_exams=req.includePast,
+        )
+        if event_count <= 0:
+            raise HTTPException(status_code=400, detail="当前没有可导出的日程事件")
+
+        if included_exam_count > 0:
+            filename = f"scu_schedule_exams_{actual_start_date}.ics"
+            title = "四川大学课表与考试同步"
+            subtitle = f"共 {event_count} 条日程（含 {included_exam_count} 场考试安排）"
+        else:
+            filename = f"scu_schedule_{actual_start_date}.ics"
+            title = "四川大学课程表同步"
+            subtitle = f"开学周一 {actual_start_date} · 课前 {max(0, int(req.alarmMinutes))} 分钟提醒"
+
+        share = lan_share_manager.create_share(
+            ics_text=ics_text,
+            filename=filename,
+            event_count=event_count,
+            title=title,
+            subtitle=subtitle,
+            preferred_ip=req.preferredIp,
+        )
+        share["includedExamCount"] = included_exam_count
+        return share
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"生成局域网扫码分享失败: {str(e)}")
+
+
+@router.post("/api/calendar/lan-share/{token}/switch-ip")
+def switch_calendar_lan_share_ip(token: str, req: CalendarLanShareSwitchIpRequest):
+    """切换局域网分享链接所使用的本机网卡 IP 并重算二维码"""
+    try:
+        updated = lan_share_manager.switch_ip(token, req.ip)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if not updated:
+        raise HTTPException(status_code=404, detail="该分享会话已过期或不存在，请重新生成")
+    return updated
+
+
+@router.delete("/api/calendar/lan-share/{token}")
+def revoke_calendar_lan_share(token: str):
+    """主动销毁局域网临时分享会话"""
+    removed = lan_share_manager.revoke_share(token)
+    return {"success": True, "revoked": removed}
 
 
 @router.get("/api/grades/export-csv")

@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react'
-import { apiFetch, downloadWithAuth, SCU_CACHE, SCU_TODO_STORE, SCU_CUSTOM_SCHEDULE_STORE } from '../api.js'
+import { apiFetch, SCU_CACHE, SCU_TODO_STORE, SCU_CUSTOM_SCHEDULE_STORE } from '../api.js'
 import {
   getCourseUniqueKey,
   parseWeekDescription,
@@ -14,7 +14,7 @@ import {
   GridIcon,
   ListIcon,
   PlusIcon,
-  DownloadIcon,
+  QrCodeIcon,
   CheckSquareIcon,
   SquareIcon,
   TrashIcon,
@@ -24,6 +24,7 @@ import {
   UserIcon,
 } from '../icons.jsx'
 import { Modal, SkeletonCards, ErrorBanner, EmptyState, useToast } from '../components/UiPrimitives.jsx'
+import { CalendarSyncModal } from '../components/CalendarSyncModal.jsx'
 
 const isArrangedSchedule = (s) =>
   s &&
@@ -159,8 +160,6 @@ export function ScheduleView({ isActive = true, onRequireLogin }) {
 
   const [showExportModal, setShowExportModal] = useState(false)
   const [exportDate, setExportDate] = useState(initialFirstMonday)
-  const [exportAlarm, setExportAlarm] = useState(15)
-  const [exporting, setExporting] = useState(false)
 
   const [editModal, setEditModal] = useState(null)
   const [showAddModal, setShowAddModal] = useState(false)
@@ -546,33 +545,13 @@ export function ScheduleView({ isActive = true, onRequireLogin }) {
     toast.success(`已删除自定义日程《${course.name}》`)
   }
 
-  const handleExportIcs = async () => {
-    setExporting(true)
-    try {
-      await downloadWithAuth('/api/schedule/export-ics', `scu_schedule_${exportDate}.ics`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          startDate: exportDate,
-          alarmMinutes: exportAlarm,
-          download: true,
-          overrides: customStore.overrides || {},
-          customCourses: customStore.customCourses || [],
-        }),
-      })
-      setShowExportModal(false)
-      toast.success('日历文件 (.ics) 已开始下载，含本地自定义排课')
-    } catch (e) {
-      toast.error(e.message || '导出日历失败')
-      setError(e.message || '导出日历失败')
-    } finally {
-      setExporting(false)
-    }
-  }
-
   const uncompletedTodos = todos.filter((t) => !t.completed).length
   const customOverrideCount = Object.keys(customStore.overrides || {}).length
   const customCourseCount = (customStore.customCourses || []).length
+  const cachedExamCount = useMemo(() => {
+    const entry = SCU_CACHE.get('exams')
+    return entry?.data && !entry.data.quizRequired ? (entry.data.exams || []).length : 0
+  }, [])
 
   const noonBreakText = `午间休整 · ${timetable[3]?.end || '11:55'} - ${timetable[4]?.start || '13:50'}`
   const eveningBreakText = `晚间课前 · ${timetable[8]?.end || '18:25'} - ${timetable[9]?.start || '19:20'}`
@@ -680,7 +659,7 @@ export function ScheduleView({ isActive = true, onRequireLogin }) {
               <PlusIcon size={13} /> 新增
             </button>
             <button type="button" className="scu-btn scu-btn--ghost scu-btn--sm" onClick={() => setShowExportModal(true)}>
-              <DownloadIcon size={13} /> 导出
+              <QrCodeIcon size={13} /> 同步手机日历
             </button>
           </div>
         </div>
@@ -1732,39 +1711,21 @@ export function ScheduleView({ isActive = true, onRequireLogin }) {
         </div>
       </Modal>
 
-      {/* 导出 ICS 弹窗（同步本地自定义排课） */}
-      <Modal open={showExportModal} onClose={() => setShowExportModal(false)} title="导出手机日历 (.ics)">
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-          <div
-            className="scu-card--flat"
-            style={{ padding: '10px 12px', borderRadius: 'var(--scu-radius-md)', fontSize: 12, color: 'var(--scu-text-sub)', lineHeight: 1.6 }}
-          >
-            将同步导出教务官方课表以及本地自定义安排
-            {(customOverrideCount > 0 || customCourseCount > 0) && (
-              <span className="scu-num" style={{ color: 'var(--scu-text)', fontWeight: 600 }}>
-                （含 {customOverrideCount} 项排课调整、{customCourseCount} 项自定义日程）
-              </span>
-            )}
-            ，支持一键导入 Apple 日历 / Outlook / Google 日历。
-          </div>
-          <div>
-            <label style={{ display: 'block', fontSize: 12, color: 'var(--scu-text-sub)', marginBottom: 4 }}>第一教学周周一日期</label>
-            <input type="date" className="scu-input scu-num" value={exportDate} onChange={(e) => setExportDate(e.target.value)} />
-          </div>
-          <div>
-            <label style={{ display: 'block', fontSize: 12, color: 'var(--scu-text-sub)', marginBottom: 4 }}>课前提醒提前分钟数</label>
-            <select className="scu-select" value={exportAlarm} onChange={(e) => setExportAlarm(Number(e.target.value))}>
-              <option value={0}>不提醒</option>
-              <option value={10}>提前 10 分钟</option>
-              <option value={15}>提前 15 分钟</option>
-              <option value={30}>提前 30 分钟</option>
-            </select>
-          </div>
-          <button type="button" className="scu-btn scu-btn--primary" onClick={handleExportIcs} disabled={exporting}>
-            <DownloadIcon size={14} /> {exporting ? '正在生成日历...' : '下载 .ics 日历文件'}
-          </button>
-        </div>
-      </Modal>
+      {/* 同步手机日历弹窗（扫码直导 + .ics 下载 + 可选合并考试） */}
+      <CalendarSyncModal
+        open={showExportModal}
+        onClose={() => setShowExportModal(false)}
+        mode="schedule"
+        examCount={cachedExamCount}
+        scheduleConfig={{
+          startDate: exportDate,
+          onStartDateChange: setExportDate,
+          overrides: customStore.overrides || {},
+          customCourses: customStore.customCourses || [],
+          customOverrideCount,
+          customCourseCount,
+        }}
+      />
     </div>
   )
 }

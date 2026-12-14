@@ -235,11 +235,22 @@ flowchart TD
 
 ---
 
-## 7. 考试安排日程
+## 7. 考试安排日程与前置考风考纪测试
 
-* **日历查询**: `GET /student/examinationManagement/examPlan/detail?start={YYYY-MM-DD}&end={YYYY-MM-DD}`
-* **要求**: 必须带 `X-Requested-With: XMLHttpRequest`。
-* **返回**: 考试日程 JSON。若当前区间无考试，服务端返回 `{"status": "203"}`。
+* **页面状态探测**：`GET /student/examinationManagement/examPlan/index`
+  * 若未完成本学期考风考纪测试，页面返回含有 `getRandomQuestions` 与隐藏表单 `<input type="hidden" id="tokenValue" value="...">` 的测试页；
+  * 若已通过测试，则可直接拉取考试明细数据。
+* **抽取随机题目**：`POST /student/examinationManagement/examPlan/getRandomQuestions`（需携带 `X-Requested-With: XMLHttpRequest`）
+  * **返回 JSON**：
+    * `tmzs`: 题目总数（如 `5`）。
+    * `st`: 题目数组，每项为 `[题干, 题型("1"单选 / 其他多选), 规章原文HTML提示, 题目ID]`。
+    * `xx`: 选项数组，每项为 `[题目ID, 选项值("A"/"B"...), 选项文本, 标记(整数 0 为正确项特征, 字符串 "0" 为干扰项特征)]`。
+* **提交考风考纪答案**：`POST /student/examinationManagement/examPlan/tijiao`
+  * **表单载荷**：`das={按题号与选项顺序逗号拼接的选项字母}&tokenValue={页面tokenValue}`。
+  * **返回 JSON**：`{"data": {"result": "ok" | "错误提示" | "/logout...", "token": "新token"}}`。
+* **日历查询**：`GET /student/examinationManagement/examPlan/detail?start={YYYY-MM-DD}&end={YYYY-MM-DD}`
+  * **要求**：必须带 `X-Requested-With: XMLHttpRequest`。
+  * **返回**：考试日程 JSON。若当前区间无考试，服务端返回 `{"status": "203"}`。
 
 ---
 

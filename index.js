@@ -908,15 +908,78 @@ export function apply(ctx, config) {
 
     registerJsonTool({
       name: 'scu_get_exams',
-      description: '查询四川大学当前已排定的期末或阶段性考试安排日程、考场地点与考位号。',
+      description: '查询四川大学当前已排定的期末或阶段性考试安排日程、考场地点与考位号。若账号尚未完成本学期考风考纪测试，会返回引导提示。',
       render(_args, value) {
         if (!value.success) return [{ type: 'text', text: `查询考试安排失败: ${value.error}` }]
+        if (value.data?.quizRequired) {
+          const totalQ = value.data?.quiz?.totalQuestions ?? 5
+          return [{
+            type: 'text',
+            text: `**需先完成考风考纪测试 (${totalQ} 题)**\n川大教务系统要求首次查看考试安排前先完成考风考纪测试。\n请打开左侧 **「川大教务 → 考试安排」** 面板：你可以查看同步过来的川大考务规定原文自测，或点击 **「智能填入答案并显示规章」** 核对后一键提交解锁。`,
+          }]
+        }
         const exams = value.data.exams || []
         if (exams.length === 0) return [{ type: 'text', text: '近期暂无已排定的考试安排。' }]
         const list = exams.map(e => `• **${e.courseName}**\n  时间: ${e.examTime}\n  考场: ${e.location || '待定'} (座位: ${e.seatNumber || '见现场'})`).join('\n')
         return [{ type: 'text', text: `**已排定考试安排 (${exams.length} 门)**:\n${list}` }]
       },
       execute: () => callBackend('/api/exams'),
+    })
+
+    registerJsonTool({
+      name: 'scu_export_exam_calendar',
+      description: '将四川大学已解锁的考试安排导出为标准手机日历文件 (.ics / iCalendar 格式)，自动附带考场地点、座位号、考前证件清单及双提醒（如考前1天+考前1小时）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          alarmMinutesList: {
+            type: 'array',
+            items: { type: 'number' },
+            description: '考前提醒分钟数列表，如 [1440, 60] 表示考前1天和考前1小时提醒',
+          },
+          includePast: { type: 'boolean', description: '是否包含已结束考试，默认 false' },
+        },
+        additionalProperties: false,
+      },
+      output: {
+        type: 'object',
+        properties: {
+          success: { type: 'boolean' },
+          eventCount: { type: 'number' },
+          skippedCount: { type: 'number' },
+          alarmMinutesList: { type: 'array', items: { type: 'number' } },
+          downloadUrl: { type: 'string' },
+          error: { type: 'string' },
+        },
+        required: ['success'],
+        additionalProperties: true,
+      },
+      render(_args, value) {
+        if (!value.success) return [{ type: 'text', text: `导出考试日历失败: ${value.error}` }]
+        const downloadLine = value.downloadTicket
+          ? `• **下载链接**: [点击下载考试日历 .ics (一次性短效链接)](${serviceUrl}${value.downloadUrl}&token=${encodeURIComponent(value.downloadTicket)})`
+          : '• **下载方式**: 请在左侧「川大教务 → 考试安排」面板中点击「同步手机日历」进行扫码直导或下载。'
+        const alarms = Array.isArray(value.alarmMinutesList) && value.alarmMinutesList.length > 0
+          ? value.alarmMinutesList.map((m) => (m >= 1440 && m % 1440 === 0 ? `${m / 1440}天` : m >= 60 && m % 60 === 0 ? `${m / 60}小时` : `${m}分钟`)).join(' / ')
+          : '无提醒'
+        return [{
+          type: 'text',
+          text: `**考试日程日历已生成**\n• 成功导出 **${value.eventCount}** 场考试（忽略 ${value.skippedCount ?? 0} 场已结束或时间待定考试）\n• 考前提醒: 提前 ${alarms}\n${downloadLine}\n\n也可在左侧「川大教务 → 考试安排」点击 **「同步手机日历」** 用手机直接扫码导入。`,
+        }]
+      },
+      async execute(args = {}) {
+        const res = await callBackend('/api/exams/export-ics', {
+          method: 'POST',
+          body: JSON.stringify({
+            alarmMinutesList: Array.isArray(args.alarmMinutesList) ? args.alarmMinutesList : [1440, 60],
+            includePast: Boolean(args.includePast),
+            download: false,
+          }),
+        })
+        if (!res.success) return res
+        const downloadTicket = await issueDownloadTicket()
+        return downloadTicket ? { ...res.data, downloadTicket } : res.data
+      },
     })
 
     registerJsonTool({
