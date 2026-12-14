@@ -1,8 +1,20 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react'
 import { apiFetch, SCU_CACHE } from '../api.js'
 import { scoreToScuGpa } from '../utils.js'
-import { CompassIcon, PlusIcon, RefreshIcon, SearchIcon, TrashIcon } from '../icons.jsx'
+import {
+  CheckCircleIcon,
+  ChevronDownIcon,
+  ChevronUpIcon,
+  CompassIcon,
+  PlusIcon,
+  RefreshIcon,
+  SearchIcon,
+  TrashIcon,
+  XIcon,
+} from '../icons.jsx'
 import { Modal, SkeletonCards, ErrorBanner, EmptyState, useToast } from '../components/UiPrimitives.jsx'
+
+const DISMISSED_STORAGE_KEY = 'scu_study_plan_dismissed_v1'
 
 function clampScore(val) {
   const num = Number(val)
@@ -13,6 +25,23 @@ function clampScore(val) {
 function formatDelta(diff) {
   if (!Number.isFinite(diff) || Math.abs(diff) < 0.005) return '0.00'
   return diff > 0 ? `+${diff.toFixed(2)}` : diff.toFixed(2)
+}
+
+function getCourseDismissKey(course) {
+  if (!course) return ''
+  if (course.courseCode) return `code:${course.courseCode}`
+  if (course.courseNumber) return `code:${course.courseNumber}`
+  return `name:${course.name || ''}`
+}
+
+function loadDismissedKeys() {
+  try {
+    const raw = localStorage.getItem(DISMISSED_STORAGE_KEY)
+    const parsed = raw ? JSON.parse(raw) : []
+    return Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string' && x) : []
+  } catch {
+    return []
+  }
 }
 
 export function StudyPlanView({ onRequireLogin }) {
@@ -32,9 +61,12 @@ export function StudyPlanView({ onRequireLogin }) {
   const [retakeIds, setRetakeIds] = useState([])
   const [activePendingIds, setActivePendingIds] = useState([])
   const [customCourses, setCustomCourses] = useState([])
+  const [dismissedKeys, setDismissedKeys] = useState(() => loadDismissedKeys())
 
   const [showCustomModal, setShowCustomModal] = useState(false)
   const [customForm, setCustomForm] = useState({ name: '', credit: 3.0, isRequired: true, score: 85 })
+  const [showGroupsPanel, setShowGroupsPanel] = useState(false)
+  const [selectedGroupId, setSelectedGroupId] = useState('')
 
   const [statusFilter, setStatusFilter] = useState('ALL')
   const [propertyFilter, setPropertyFilter] = useState('ALL')
@@ -47,6 +79,9 @@ export function StudyPlanView({ onRequireLogin }) {
         if (next[c.id] === undefined) next[c.id] = clampScore(c.score ?? 85)
       })
       ;(d?.pendingCourses || []).forEach((c) => {
+        if (next[c.id] === undefined) next[c.id] = clampScore(c.score ?? 85)
+      })
+      ;(d?.satisfiedCourses || []).forEach((c) => {
         if (next[c.id] === undefined) next[c.id] = clampScore(c.score ?? 85)
       })
       return next
@@ -67,7 +102,7 @@ export function StudyPlanView({ onRequireLogin }) {
         SCU_CACHE.set('studyPlan', d)
         setCacheNotice('')
         initDefaultScores(d)
-        if (force) toast.success('培养方案与保研测算基准已刷新')
+        if (force) toast.success('培养方案与课组达标状态已刷新')
       } catch (e) {
         const cached = SCU_CACHE.get('studyPlan')
         if (cached?.data) {
@@ -132,13 +167,49 @@ export function StudyPlanView({ onRequireLogin }) {
   const retakeSet = useMemo(() => new Set(retakeIds), [retakeIds])
   const activeInProgressSet = useMemo(() => new Set(activeInProgressIds), [activeInProgressIds])
   const activePendingSet = useMemo(() => new Set(activePendingIds), [activePendingIds])
+  const dismissedKeySet = useMemo(() => new Set(dismissedKeys), [dismissedKeys])
+
+  const { activePendingCourses, satisfiedCourses } = useMemo(() => {
+    const rawPending = data?.pendingCourses || []
+    const backendSatisfied = data?.satisfiedCourses || []
+    const activePend = []
+    const userDismissed = []
+
+    rawPending.forEach((c) => {
+      const key = getCourseDismissKey(c)
+      if (dismissedKeySet.has(key)) {
+        userDismissed.push({
+          ...c,
+          status: 'SATISFIED',
+          isUserDismissed: true,
+          satisfiedBy: 'USER',
+          satisfiedReason: '已手动标记为无需修读 / 已满足要求',
+        })
+      } else {
+        activePend.push(c)
+      }
+    })
+
+    return {
+      activePendingCourses: activePend,
+      satisfiedCourses: [...backendSatisfied, ...userDismissed],
+    }
+  }, [data, dismissedKeySet])
+
+  // 当已满足列表被全部恢复清空时，自动离开 SATISFIED 分栏
+  useEffect(() => {
+    if (statusFilter === 'SATISFIED' && satisfiedCourses.length === 0) {
+      setStatusFilter('ALL')
+    }
+  }, [statusFilter, satisfiedCourses.length])
 
   // 计算实时预测统计（O(1) Set 查找，滑块高频拖动 60fps 零卡顿）
-  const { sim, activeSimCount } = useMemo(() => {
+  const { sim, activeSimCount, simSatisfiedGroupIds } = useMemo(() => {
     if (!data) {
       return {
         sim: { overallAvg: '0.00', reqAvg: '0.00', overallGpa: '0.00', reqGpa: '0.00', totalCredit: '0.0', reqCredit: '0.0' },
         activeSimCount: 0,
+        simSatisfiedGroupIds: new Set(),
       }
     }
 
@@ -161,7 +232,6 @@ export function StudyPlanView({ onRequireLogin }) {
       }
     }
 
-    // 仅对标记重修的课程做差量替换，避免每次全量重算全部已修课程
     if (retakeSet.size > 0) {
       ;(data.completedCourses || []).forEach((c) => {
         if (!retakeSet.has(c.id)) return
@@ -190,13 +260,36 @@ export function StudyPlanView({ onRequireLogin }) {
       })
     }
 
+    const simGroupAdded = {}
     if (activePendingSet.size > 0) {
       ;(data.pendingCourses || []).forEach((c) => {
+        if (!activePendingSet.has(c.id)) return
+        acc(c, clampScore(simScores[c.id] ?? c.score ?? 85), null)
+        if (c.groupId && c.isChoiceGroup) {
+          const g = simGroupAdded[c.groupId] || {
+            credits: Number(c.groupEarnedCredits) || 0,
+            count: Number(c.groupEarnedCount) || 0,
+            minCred: Number(c.groupMinCredits) || 0,
+            minCnt: Number(c.groupMinCount) || 0,
+          }
+          g.credits += Number(c.credit) || 0
+          g.count += 1
+          simGroupAdded[c.groupId] = g
+        }
+      })
+      ;(data.satisfiedCourses || []).forEach((c) => {
         if (activePendingSet.has(c.id)) {
           acc(c, clampScore(simScores[c.id] ?? c.score ?? 85), null)
         }
       })
     }
+
+    const satGrpIds = new Set()
+    Object.entries(simGroupAdded).forEach(([gid, st]) => {
+      if ((st.minCred > 0 && st.credits >= st.minCred - 1e-6) || (st.minCnt > 0 && st.count >= st.minCnt)) {
+        satGrpIds.add(gid)
+      }
+    })
 
     customCourses.forEach((c) => {
       acc(c, clampScore(c.score ?? 85), null)
@@ -215,6 +308,7 @@ export function StudyPlanView({ onRequireLogin }) {
         reqCredit: rCred.toFixed(1),
       },
       activeSimCount: count,
+      simSatisfiedGroupIds: satGrpIds,
     }
   }, [data, baseline, simScores, activeInProgressSet, retakeSet, activePendingSet, customCourses])
 
@@ -225,56 +319,104 @@ export function StudyPlanView({ onRequireLogin }) {
 
   const counts = useMemo(() => {
     const inProg = data?.inProgressCourses?.length || 0
-    const pending = data?.pendingCourses?.length || 0
+    const pending = activePendingCourses.length
+    const satisfied = satisfiedCourses.length
     const completed = data?.completedCourses?.length || 0
     const custom = customCourses.length
     return {
       all: inProg + pending + completed + custom,
       inProgress: inProg,
       pending,
+      satisfied,
       completed,
       custom,
     }
-  }, [data, customCourses])
+  }, [data, activePendingCourses.length, satisfiedCourses.length, customCourses.length])
+
+  const courseGroups = useMemo(() => data?.courseGroups || [], [data])
+  const selectedGroup = useMemo(
+    () => courseGroups.find((g) => g.id === selectedGroupId) || null,
+    [courseGroups, selectedGroupId]
+  )
+  const satisfiedGroupCount = useMemo(
+    () => courseGroups.filter((g) => g.isSatisfied).length,
+    [courseGroups]
+  )
 
   const displayCourses = useMemo(() => {
     if (!data) return []
-    const list = [
-      ...(data.inProgressCourses || []).map((c) => ({
-        ...c,
-        currentSimScore: clampScore(simScores[c.id] ?? c.score ?? 85),
-        isIncludedInSim: activeInProgressSet.has(c.id),
-      })),
-      ...(data.pendingCourses || []).map((c) => ({
-        ...c,
-        currentSimScore: clampScore(simScores[c.id] ?? c.score ?? 85),
-        isIncludedInSim: activePendingSet.has(c.id),
-      })),
-      ...customCourses.map((c) => ({
-        ...c,
-        currentSimScore: clampScore(c.score ?? 85),
-        isCustom: true,
-        isIncludedInSim: true,
-      })),
-      ...(data.completedCourses || []).map((c) => ({
-        ...c,
-        currentSimScore: clampScore(simScores[c.id] ?? c.score ?? 85),
-        isRetake: retakeSet.has(c.id),
-      })),
-    ]
+    const inProgMapped = (data.inProgressCourses || []).map((c) => ({
+      ...c,
+      currentSimScore: clampScore(simScores[c.id] ?? c.score ?? 85),
+      isIncludedInSim: activeInProgressSet.has(c.id),
+    }))
+    const pendingMapped = activePendingCourses.map((c) => ({
+      ...c,
+      currentSimScore: clampScore(simScores[c.id] ?? c.score ?? 85),
+      isIncludedInSim: activePendingSet.has(c.id),
+      isSimGroupSatisfied: Boolean(c.groupId && !activePendingSet.has(c.id) && simSatisfiedGroupIds.has(c.groupId)),
+    }))
+    const satisfiedMapped = satisfiedCourses.map((c) => ({
+      ...c,
+      currentSimScore: clampScore(simScores[c.id] ?? c.score ?? 85),
+      isIncludedInSim: activePendingSet.has(c.id),
+    }))
+    const customMapped = customCourses.map((c) => ({
+      ...c,
+      currentSimScore: clampScore(c.score ?? 85),
+      isCustom: true,
+      isIncludedInSim: true,
+    }))
+    const completedMapped = (data.completedCourses || []).map((c) => ({
+      ...c,
+      currentSimScore: clampScore(simScores[c.id] ?? c.score ?? 85),
+      isRetake: retakeSet.has(c.id),
+    }))
+
+    // 默认在「全部/待修」中彻底剔除已满足课程；仅在切换到「已满足」或点选特定课组卡片时展示已满足课程
+    const includeSatisfiedInAll = Boolean(selectedGroupId)
+    const list =
+      statusFilter === 'SATISFIED'
+        ? satisfiedMapped
+        : [
+            ...inProgMapped,
+            ...pendingMapped,
+            ...(includeSatisfiedInAll ? satisfiedMapped : []),
+            ...customMapped,
+            ...completedMapped,
+          ]
+
     const kw = searchKw.trim().toLowerCase()
     return list.filter((c) => {
-      if (statusFilter !== 'ALL') {
+      if (selectedGroupId && c.groupId !== selectedGroupId) return false
+      if (statusFilter !== 'ALL' && statusFilter !== 'SATISFIED') {
         if (statusFilter === 'CUSTOM_SIM' && !c.isCustom) return false
         if (statusFilter === 'COMPLETED' && c.status !== 'COMPLETED' && c.status !== 'FAILED') return false
         if (statusFilter !== 'CUSTOM_SIM' && statusFilter !== 'COMPLETED' && c.status !== statusFilter) return false
       }
       if (propertyFilter === 'REQUIRED' && !c.isRequired) return false
       if (propertyFilter === 'ELECTIVE' && c.isRequired) return false
-      if (kw && !c.name.toLowerCase().includes(kw)) return false
+      if (kw) {
+        const hay = `${c.name || ''} ${c.groupDisplayName || c.groupName || ''} ${c.satisfiedReason || ''}`.toLowerCase()
+        if (!hay.includes(kw)) return false
+      }
       return true
     })
-  }, [data, simScores, activeInProgressSet, activePendingSet, customCourses, retakeSet, statusFilter, propertyFilter, searchKw])
+  }, [
+    data,
+    simScores,
+    activeInProgressSet,
+    activePendingSet,
+    simSatisfiedGroupIds,
+    activePendingCourses,
+    satisfiedCourses,
+    customCourses,
+    retakeSet,
+    selectedGroupId,
+    statusFilter,
+    propertyFilter,
+    searchKw,
+  ])
 
   const handleScoreChange = (course, rawVal) => {
     const val = clampScore(rawVal)
@@ -283,9 +425,27 @@ export function StudyPlanView({ onRequireLogin }) {
       return
     }
     setSimScores((prev) => ({ ...prev, [course.id]: val }))
-    // 拖动或编辑在读课分数时自动纳入模拟测算
     if (course.status === 'IN_PROGRESS' && !activeInProgressIds.includes(course.id)) {
       setActiveInProgressIds((prev) => [...prev, course.id])
+    }
+  }
+
+  const toggleDismissCourse = (course) => {
+    const key = getCourseDismissKey(course)
+    if (!key) return
+    const exists = dismissedKeySet.has(key)
+    const next = exists ? dismissedKeys.filter((k) => k !== key) : [...dismissedKeys, key]
+    setDismissedKeys(next)
+    try {
+      localStorage.setItem(DISMISSED_STORAGE_KEY, JSON.stringify(next))
+    } catch {
+      // ignore storage quota errors
+    }
+    if (!exists) {
+      setActivePendingIds((prev) => prev.filter((id) => id !== course.id))
+      toast.success(`已将《${course.name}》标记为无需修读，移入「免修」列表`)
+    } else {
+      toast.info(`已将《${course.name}》恢复至待修清单`)
     }
   }
 
@@ -318,6 +478,9 @@ export function StudyPlanView({ onRequireLogin }) {
       next[c.id] = clampScore(c.score ?? 85)
     })
     ;(data?.pendingCourses || []).forEach((c) => {
+      next[c.id] = clampScore(c.score ?? 85)
+    })
+    ;(data?.satisfiedCourses || []).forEach((c) => {
       next[c.id] = clampScore(c.score ?? 85)
     })
     setSimScores(next)
@@ -454,6 +617,206 @@ export function StudyPlanView({ onRequireLogin }) {
         </div>
       </div>
 
+      {/* 课组达标与 N选1 自动剔除摘要条 */}
+      {(courseGroups.length > 0 || satisfiedCourses.length > 0) && (
+        <div
+          style={{
+            background: 'var(--scu-surface)',
+            border: '1px solid var(--scu-border-card)',
+            borderRadius: 'var(--scu-radius-lg)',
+            padding: '10px 14px',
+            marginBottom: 14,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <CheckCircleIcon size={15} style={{ color: 'var(--scu-green)' }} />
+              {courseGroups.length > 0 && (
+                <span style={{ fontSize: 12.5, fontWeight: 600 }} className="scu-num">
+                  课组达标 {satisfiedGroupCount} / {courseGroups.length}
+                </span>
+              )}
+              {satisfiedCourses.length > 0 && (
+                <button
+                  type="button"
+                  className={`scu-badge scu-num ${statusFilter === 'SATISFIED' ? 'scu-badge--blue' : 'scu-badge--green'}`}
+                  style={{ cursor: 'pointer', border: 'none' }}
+                  onClick={() => {
+                    setSelectedGroupId('')
+                    setStatusFilter((prev) => (prev === 'SATISFIED' ? 'ALL' : 'SATISFIED'))
+                  }}
+                  title="点击切换查看已自动剔除或手动标记为无需修读的课程"
+                >
+                  已自动剔除 {satisfiedCourses.length} 门免修课
+                </button>
+              )}
+              {selectedGroup && (
+                <button
+                  type="button"
+                  className="scu-chip is-active"
+                  style={{ padding: '2px 9px', fontSize: 11.5 }}
+                  onClick={() => setSelectedGroupId('')}
+                >
+                  <span>课组筛选: {selectedGroup.fullName || selectedGroup.name}</span>
+                  <XIcon size={11} />
+                </button>
+              )}
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              {satisfiedCourses.length > 0 && (
+                <button
+                  type="button"
+                  className="scu-btn scu-btn--ghost scu-btn--sm"
+                  onClick={() => {
+                    setSelectedGroupId('')
+                    setStatusFilter((prev) => (prev === 'SATISFIED' ? 'ALL' : 'SATISFIED'))
+                  }}
+                >
+                  {statusFilter === 'SATISFIED' ? '返回待修清单' : `查看免修 (${satisfiedCourses.length})`}
+                </button>
+              )}
+              {courseGroups.length > 0 && (
+                <button
+                  type="button"
+                  className="scu-btn scu-btn--sm"
+                  onClick={() => setShowGroupsPanel((prev) => !prev)}
+                >
+                  <span>{showGroupsPanel ? '收起课组进度' : '课组进度'}</span>
+                  {showGroupsPanel ? <ChevronUpIcon size={13} /> : <ChevronDownIcon size={13} />}
+                </button>
+              )}
+            </div>
+          </div>
+
+          {showGroupsPanel && courseGroups.length > 0 && (
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'repeat(auto-fill, minmax(235px, 1fr))',
+                gap: 8,
+                marginTop: 12,
+                paddingTop: 10,
+                borderTop: '1px solid var(--scu-border-subtle)',
+              }}
+            >
+              {courseGroups.map((g) => {
+                const isSelected = selectedGroupId === g.id
+                const hasMinCred = g.minCredits > 0
+                const pct = hasMinCred
+                  ? Math.min(100, Math.round((g.effectiveCredits / g.minCredits) * 100))
+                  : g.minCount > 0
+                    ? Math.min(100, Math.round(((g.passedCount + g.inProgressCount) / g.minCount) * 100))
+                    : g.totalCourses > 0
+                      ? Math.min(100, Math.round(((g.passedCount + g.inProgressCount) / g.totalCourses) * 100))
+                      : g.isSatisfied
+                        ? 100
+                        : 0
+
+                const badgeCls = g.isSatisfied
+                  ? g.satisfiedBy === 'IN_PROGRESS'
+                    ? 'scu-badge scu-badge--amber'
+                    : 'scu-badge scu-badge--green'
+                  : g.isChoiceGroup
+                    ? 'scu-badge scu-badge--blue'
+                    : 'scu-badge'
+                const badgeText = g.isSatisfied
+                  ? g.satisfiedBy === 'IN_PROGRESS'
+                    ? '在读达标'
+                    : '已满足'
+                  : g.isChoiceGroup
+                    ? '多选待修'
+                    : '进行中'
+
+                return (
+                  <button
+                    key={g.id}
+                    type="button"
+                    onClick={() => {
+                      setSelectedGroupId((prev) => (prev === g.id ? '' : g.id))
+                      if (statusFilter === 'SATISFIED') setStatusFilter('ALL')
+                    }}
+                    style={{
+                      textAlign: 'left',
+                      background: isSelected ? 'var(--scu-accent-soft)' : 'var(--scu-surface-elevated)',
+                      border: `1px solid ${isSelected ? 'var(--scu-accent-border)' : 'var(--scu-border)'}`,
+                      borderRadius: 'var(--scu-radius-md)',
+                      padding: '9px 11px',
+                      cursor: 'pointer',
+                      color: 'inherit',
+                      fontFamily: 'inherit',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                      <span
+                        style={{
+                          fontSize: 12.5,
+                          fontWeight: 600,
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                        title={g.fullName || g.name}
+                      >
+                        {g.fullName || g.name}
+                      </span>
+                      <span className={badgeCls} style={{ flexShrink: 0 }}>{badgeText}</span>
+                    </div>
+
+                    <div
+                      style={{
+                        height: 5,
+                        background: 'var(--scu-surface-sub)',
+                        borderRadius: 999,
+                        overflow: 'hidden',
+                        margin: '7px 0 6px',
+                      }}
+                    >
+                      <div
+                        style={{
+                          width: `${pct}%`,
+                          height: '100%',
+                          background: g.isSatisfied
+                            ? g.satisfiedBy === 'IN_PROGRESS'
+                              ? 'var(--scu-amber)'
+                              : 'var(--scu-green)'
+                            : 'var(--scu-accent)',
+                        }}
+                      />
+                    </div>
+
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 6,
+                        fontSize: 11,
+                        color: 'var(--scu-text-sub)',
+                      }}
+                      className="scu-num"
+                    >
+                      <span>
+                        {hasMinCred
+                          ? `${g.effectiveCredits} / ${g.minCredits} 学分`
+                          : g.minCount > 0
+                            ? `${g.passedCount + g.inProgressCount} / ${g.minCount} 门`
+                            : `${g.passedCount + g.inProgressCount} / ${g.totalCourses} 门`}
+                      </span>
+                      {g.omittedCount > 0 && (
+                        <span style={{ color: 'var(--scu-green)', fontWeight: 600 }}>
+                          已剔除 {g.omittedCount} 门
+                        </span>
+                      )}
+                    </div>
+                  </button>
+                )
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* 模拟控制与分组筛选条 */}
       <div className="scu-toolbar">
         <div className="scu-toolbar-group" style={{ gap: 6, flexWrap: 'wrap' }}>
@@ -476,6 +839,7 @@ export function StudyPlanView({ onRequireLogin }) {
               { k: 'ALL', l: '全部', count: counts.all },
               { k: 'IN_PROGRESS', l: '在读', count: counts.inProgress },
               { k: 'PENDING', l: '待修', count: counts.pending },
+              ...(counts.satisfied > 0 ? [{ k: 'SATISFIED', l: '免修', count: counts.satisfied }] : []),
               { k: 'COMPLETED', l: '已修', count: counts.completed },
               ...(counts.custom > 0 ? [{ k: 'CUSTOM_SIM', l: '自选', count: counts.custom }] : []),
             ].map((s) => (
@@ -528,7 +892,7 @@ export function StudyPlanView({ onRequireLogin }) {
         <EmptyState
           icon={<CompassIcon size={26} />}
           title="当前筛选下暂无课程"
-          subtitle="请尝试切换状态分组、课程性质或清空搜索关键词"
+          subtitle="请尝试切换状态分组、课程性质、清除课组筛选或清空搜索关键词"
         />
       ) : (
         <div className="scu-table-wrap">
@@ -545,11 +909,12 @@ export function StudyPlanView({ onRequireLogin }) {
             <tbody>
               {displayCourses.map((c) => {
                 const isInProg = c.status === 'IN_PROGRESS'
+                const isSatisfied = c.status === 'SATISFIED'
                 const isCompletedOrFailed = c.status === 'COMPLETED' || c.status === 'FAILED'
                 const editable =
                   isInProg ||
                   c.isCustom ||
-                  (c.status === 'PENDING' && c.isIncludedInSim) ||
+                  ((c.status === 'PENDING' || isSatisfied) && c.isIncludedInSim) ||
                   (isCompletedOrFailed && c.isRetake)
 
                 const displayGpa = editable
@@ -558,17 +923,35 @@ export function StudyPlanView({ onRequireLogin }) {
                     ? Number(c.gpa)
                     : scoreToScuGpa(Number(c.score) || 0)
 
+                const groupBadgeText = c.groupNote || c.groupDisplayName || ''
+
                 return (
-                  <tr key={c.id}>
+                  <tr key={c.id} style={isSatisfied ? { opacity: 0.9 } : undefined}>
                     <td>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                         <span style={{ fontWeight: 600, fontSize: 13 }}>{c.name}</span>
-                        {c.groupNote && (
+                        {groupBadgeText && (
                           <span className="scu-badge scu-badge--blue" style={{ fontSize: 10.5 }}>
-                            {c.groupNote}
+                            {groupBadgeText}
+                          </span>
+                        )}
+                        {c.isSimGroupSatisfied && (
+                          <span className="scu-badge scu-badge--green" style={{ fontSize: 10.5 }}>
+                            模拟已满足组要求
                           </span>
                         )}
                       </div>
+                      {c.satisfiedReason && (
+                        <div
+                          style={{
+                            fontSize: 11.5,
+                            color: c.satisfiedBy === 'IN_PROGRESS' ? 'var(--scu-amber-label)' : 'var(--scu-green)',
+                            marginTop: 2,
+                          }}
+                        >
+                          {c.satisfiedReason}
+                        </div>
+                      )}
                       {c.term && (
                         <div style={{ fontSize: 11.5, color: 'var(--scu-text-sub)' }} className="scu-num">
                           {c.term}
@@ -591,9 +974,15 @@ export function StudyPlanView({ onRequireLogin }) {
                                 ? 'scu-badge--red'
                                 : isInProg
                                   ? 'scu-badge--amber'
-                                  : c.isCustom
-                                    ? 'scu-badge--blue'
-                                    : ''
+                                  : isSatisfied
+                                    ? c.satisfiedBy === 'IN_PROGRESS'
+                                      ? 'scu-badge--amber'
+                                      : c.isUserDismissed
+                                        ? ''
+                                        : 'scu-badge--green'
+                                    : c.isCustom
+                                      ? 'scu-badge--blue'
+                                      : ''
                           }`}
                         >
                           {c.status === 'COMPLETED'
@@ -602,14 +991,20 @@ export function StudyPlanView({ onRequireLogin }) {
                               ? '未通过'
                               : isInProg
                                 ? '在读'
-                                : c.isCustom
-                                  ? '自选模拟'
-                                  : '待修'}
+                                : isSatisfied
+                                  ? c.satisfiedBy === 'IN_PROGRESS'
+                                    ? '在读达标'
+                                    : c.isUserDismissed
+                                      ? '手动忽略'
+                                      : '已满足要求'
+                                  : c.isCustom
+                                    ? '自选模拟'
+                                    : '待修'}
                         </span>
                         {isInProg && !c.isIncludedInSim && (
                           <span style={{ fontSize: 11, color: 'var(--scu-text-sub)' }}>调分即计入</span>
                         )}
-                        {isInProg && c.isIncludedInSim && (
+                        {(isInProg || isSatisfied) && c.isIncludedInSim && (
                           <span className="scu-badge scu-badge--blue">测算中</span>
                         )}
                         {c.isRetake && <span className="scu-badge scu-badge--amber">重修测算</span>}
@@ -659,7 +1054,9 @@ export function StudyPlanView({ onRequireLogin }) {
                         </div>
                       ) : (
                         <div style={{ display: 'flex', alignItems: 'center', gap: 10 }} className="scu-num">
-                          <span style={{ fontWeight: 600, fontSize: 13 }}>{c.score ?? '--'}</span>
+                          <span style={{ fontWeight: 600, fontSize: 13 }}>
+                            {isSatisfied ? '免修' : (c.score ?? '--')}
+                          </span>
                           {isCompletedOrFailed && (
                             <span style={{ fontSize: 12, color: 'var(--scu-text-sub)' }}>
                               GPA {displayGpa.toFixed(1)}
@@ -669,57 +1066,93 @@ export function StudyPlanView({ onRequireLogin }) {
                       )}
                     </td>
                     <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                      {isInProg && (
-                        <button
-                          type="button"
-                          className={`scu-btn scu-btn--sm ${c.isIncludedInSim ? '' : 'scu-btn--ghost'}`}
-                          onClick={() =>
-                            setActiveInProgressIds((prev) =>
-                              prev.includes(c.id) ? prev.filter((id) => id !== c.id) : [...prev, c.id]
-                            )
-                          }
-                        >
-                          {c.isIncludedInSim ? '移出测算' : '纳入测算'}
-                        </button>
-                      )}
-                      {c.status === 'PENDING' && (
-                        <button
-                          type="button"
-                          className={`scu-btn scu-btn--sm ${c.isIncludedInSim ? '' : 'scu-btn--ghost'}`}
-                          onClick={() =>
-                            setActivePendingIds((prev) =>
-                              prev.includes(c.id) ? prev.filter((id) => id !== c.id) : [...prev, c.id]
-                            )
-                          }
-                        >
-                          {c.isIncludedInSim ? '移出测算' : '纳入测算'}
-                        </button>
-                      )}
-                      {isCompletedOrFailed && (
-                        <button
-                          type="button"
-                          className={`scu-btn scu-btn--sm ${c.isRetake ? '' : 'scu-btn--ghost'}`}
-                          onClick={() =>
-                            setRetakeIds((prev) =>
-                              prev.includes(c.id) ? prev.filter((id) => id !== c.id) : [...prev, c.id]
-                            )
-                          }
-                        >
-                          {c.isRetake ? '取消重修' : '模拟重修'}
-                        </button>
-                      )}
-                      {c.isCustom && (
-                        <button
-                          type="button"
-                          className="scu-btn scu-btn--danger scu-btn--sm"
-                          onClick={() => {
-                            setCustomCourses((prev) => prev.filter((x) => x.id !== c.id))
-                            toast.info(`已移除模拟课程《${c.name}》`)
-                          }}
-                        >
-                          <TrashIcon size={12} /> 删除
-                        </button>
-                      )}
+                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                        {isInProg && (
+                          <button
+                            type="button"
+                            className={`scu-btn scu-btn--sm ${c.isIncludedInSim ? '' : 'scu-btn--ghost'}`}
+                            onClick={() =>
+                              setActiveInProgressIds((prev) =>
+                                prev.includes(c.id) ? prev.filter((id) => id !== c.id) : [...prev, c.id]
+                              )
+                            }
+                          >
+                            {c.isIncludedInSim ? '移出测算' : '纳入测算'}
+                          </button>
+                        )}
+                        {c.status === 'PENDING' && (
+                          <>
+                            <button
+                              type="button"
+                              className={`scu-btn scu-btn--sm ${c.isIncludedInSim ? '' : 'scu-btn--ghost'}`}
+                              onClick={() =>
+                                setActivePendingIds((prev) =>
+                                  prev.includes(c.id) ? prev.filter((id) => id !== c.id) : [...prev, c.id]
+                                )
+                              }
+                            >
+                              {c.isIncludedInSim ? '移出测算' : '纳入测算'}
+                            </button>
+                            <button
+                              type="button"
+                              className="scu-btn scu-btn--ghost scu-btn--sm"
+                              onClick={() => toggleDismissCourse(c)}
+                              title="标记为已满足要求或无需修读，从待修列表移出"
+                            >
+                              无需修读
+                            </button>
+                          </>
+                        )}
+                        {isSatisfied && (
+                          c.isUserDismissed ? (
+                            <button
+                              type="button"
+                              className="scu-btn scu-btn--ghost scu-btn--sm"
+                              onClick={() => toggleDismissCourse(c)}
+                            >
+                              恢复待修
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className={`scu-btn scu-btn--sm ${c.isIncludedInSim ? '' : 'scu-btn--ghost'}`}
+                              onClick={() =>
+                                setActivePendingIds((prev) =>
+                                  prev.includes(c.id) ? prev.filter((id) => id !== c.id) : [...prev, c.id]
+                                )
+                              }
+                              title="若计划额外修读此课，可纳入 GPA 预测"
+                            >
+                              {c.isIncludedInSim ? '移出测算' : '额外测算'}
+                            </button>
+                          )
+                        )}
+                        {isCompletedOrFailed && (
+                          <button
+                            type="button"
+                            className={`scu-btn scu-btn--sm ${c.isRetake ? '' : 'scu-btn--ghost'}`}
+                            onClick={() =>
+                              setRetakeIds((prev) =>
+                                prev.includes(c.id) ? prev.filter((id) => id !== c.id) : [...prev, c.id]
+                              )
+                            }
+                          >
+                            {c.isRetake ? '取消重修' : '模拟重修'}
+                          </button>
+                        )}
+                        {c.isCustom && (
+                          <button
+                            type="button"
+                            className="scu-btn scu-btn--danger scu-btn--sm"
+                            onClick={() => {
+                              setCustomCourses((prev) => prev.filter((x) => x.id !== c.id))
+                              toast.info(`已移除模拟课程《${c.name}》`)
+                            }}
+                          >
+                            <TrashIcon size={12} /> 删除
+                          </button>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 )

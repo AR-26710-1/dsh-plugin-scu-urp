@@ -632,6 +632,196 @@ console.log(JSON.stringify({ sentHeaders, diskSecretAfter }));
         self.assertIn("getAuthToken(true)", api_js)
         self.assertIn("isReconnectable", api_js)
 
+    def test_10_study_plan_completion_html_n_choose_1_and_groups(self):
+        """验证 planCompletion/index HTML 解析：N选1/5选1 必修课组达标自动剔除、在读课组达标与空课组过滤"""
+        urp = SCUUrpClient(username="2024141460010")
+        urp.is_logged_in = True
+        with urp._cache_lock:
+            urp._cached_college = "物理学院"
+            urp._cached_major = "物理学（强基计划）"
+
+        z_nodes = [
+            {
+                "id": "0", "pId": "-1", "flagType": "002",
+                "name": "<i class='ace-icon fa fa-check-square-o green'></i> 选择性思政必修课（N选1）(最低修读学分:2,通过学分:2.0,已修课程门数:1,已及格课程门数:1,未及格课程门数:0,必修课未修读:4)",
+            },
+            {"id": "22", "pId": "0", "flagType": "003", "name": "<i class='fa fa-smile-o green'></i> [102620020]改革开放史[2学分,2025-2026学年春](必修,82.0(20250625))"},
+            {"id": "23", "pId": "0", "flagType": "003", "name": "<i class='fa fa-smile-o gray'></i> [106812020]新中国史[2学分,2025-2026学年春]"},
+            {"id": "24", "pId": "0", "flagType": "003", "name": "<i class='fa fa-smile-o gray'></i> [106844020]中华民族发展史（中华民族的凝聚与演进）[2学分,2025-2026学年春]"},
+            {"id": "25", "pId": "0", "flagType": "003", "name": "<i class='fa fa-smile-o gray'></i> [107418020]中共党史[2学分,2025-2026学年春]"},
+            {"id": "26", "pId": "0", "flagType": "003", "name": "<i class='fa fa-smile-o gray'></i> [107419020]社会主义发展史[2学分,2025-2026学年春]"},
+            {
+                "id": "1", "pId": "-1", "flagType": "002",
+                "name": "<i class='ace-icon fa fa-check-square-o green'></i> 通识先导课（5选1）(最低修读学分:2,通过学分:2.0,已修课程门数:1,已及格课程门数:1,未及格课程门数:0,必修课未修读:4)",
+            },
+            {"id": "27", "pId": "1", "flagType": "003", "name": "<i class='fa fa-smile-o gray'></i> [999005020]中华文化（历史篇）[2学分,2026-2027学年秋]"},
+            {"id": "28", "pId": "1", "flagType": "003", "name": "<i class='fa fa-smile-o gray'></i> [999006020]中华文化（文学篇）[2学分,2026-2027学年秋]"},
+            {"id": "29", "pId": "1", "flagType": "003", "name": "<i class='fa fa-smile-o gray'></i> [999007020]中华文化（艺术篇）[2学分,2026-2027学年秋]"},
+            {"id": "30", "pId": "1", "flagType": "003", "name": "<i class='fa fa-smile-o gray'></i> [999009020]中华文化（哲学篇）[2学分,2026-2027学年秋]"},
+            {"id": "31", "pId": "1", "flagType": "003", "name": "<i class='fa fa-smile-o green'></i> [999011020]科学进步与技术革命[2学分,2026-2027学年春](必修,94.0(20250625))"},
+            {
+                "id": "5", "pId": "-1", "flagType": "002",
+                "name": "<i class='ace-icon fa fa-book blue'></i> 美育(最低修读学分:2,通过学分:0.0,已修课程门数:0,已及格课程门数:0,未及格课程门数:0,必修课未修读:0)",
+            },
+            {
+                "id": "7", "pId": "-1", "flagType": "002",
+                "name": "<i class='ace-icon fa fa-check-square-o green'></i> 跨学科专业教育(最低修读学分:0,通过学分:0.0,已修课程门数:0,已及格课程门数:0,未及格课程门数:0,必修课未修读:0)",
+            },
+            {
+                "id": "8", "pId": "-1", "flagType": "002",
+                "name": "<i class='ace-icon fa fa-book blue'></i> 学科基础课(最低修读学分:46,通过学分:27.0,已修课程门数:8,已及格课程门数:8,未及格课程门数:0,必修课未修读:0)",
+            },
+            {
+                "id": "801", "pId": "8", "flagType": "002",
+                "name": "<i class='ace-icon fa fa-book blue'></i> 选修(最低修读学分:3,通过学分:0.0,已修课程门数:0,已及格课程门数:0,未及格课程门数:0,必修课未修读:0)",
+            },
+            {"id": "8011", "pId": "801", "flagType": "003", "name": "<i class='fa fa-smile-o gray'></i> [202563030]人工智能基础[3学分,2026-2027学年秋]"},
+            {"id": "8012", "pId": "801", "flagType": "003", "name": "<i class='fa fa-smile-o gray'></i> [907461030]电工电子学[3学分,2026-2027学年秋]"},
+            {
+                "id": "802", "pId": "8", "flagType": "002",
+                "name": "<i class='ace-icon fa fa-book blue'></i> 必修(最低修读学分:43,通过学分:27.0,已修课程门数:8,已及格课程门数:8,未及格课程门数:0,必修课未修读:1)",
+            },
+            {"id": "8021", "pId": "802", "flagType": "003", "name": "<i class='fa fa-smile-o gray'></i> [202262040]数学物理方法（试验班）[4学分,2026-2027学年秋]"},
+        ]
+        html_page = f"""
+        <html><body>
+        <div>培养方案要求总学分：165</div>
+        <script>
+        var zNodes = {json.dumps(z_nodes, ensure_ascii=False)};
+        </script>
+        </body></html>
+        """
+
+        grades_mock = {
+            "grades": [
+                {
+                    "name": "改革开放史", "courseNumber": "102620020", "term": "2025-2026-2-1",
+                    "credit": 2.0, "score": "82", "rawScore": "82", "gradeLevel": "B",
+                    "property": "必修", "isRequired": True, "gpa": 3.3, "isPassed": True, "isRetakeReplaced": False,
+                },
+                {
+                    "name": "科学进步与技术革命", "courseNumber": "999011020", "term": "2025-2026-2-1",
+                    "credit": 2.0, "score": "94", "rawScore": "94", "gradeLevel": "A",
+                    "property": "必修", "isRequired": True, "gpa": 4.0, "isPassed": True, "isRetakeReplaced": False,
+                },
+            ]
+        }
+        schedule_mock = {
+            "courses": [
+                {"name": "人工智能基础", "courseNumber": "202563030", "credit": 3.0, "property": "选修"},
+            ]
+        }
+
+        def fake_request(method, path, **kwargs):
+            if "planCompletion/index" in path:
+                return _DummyResp(text=html_page)
+            raise AssertionError(f"Unexpected request: {method} {path}")
+
+        with mock.patch.object(urp, "request", side_effect=fake_request):
+            plan = urp.get_study_plan(grades_data=grades_mock, schedule_data=schedule_mock)
+
+        self.assertEqual(plan["dataSource"], "planCompletion")
+        self.assertEqual(plan["requiredTotalCredits"], 165.0)
+        pending_names = [c["name"] for c in plan["pendingCourses"]]
+        # 4 门中华文化、4 门未修五史、在读已满足的电工电子学、空课组节点，全部不应出现在待修列表
+        self.assertEqual(pending_names, ["数学物理方法（试验班）"])
+        self.assertTrue(plan["pendingCourses"][0]["isRequired"])
+        self.assertEqual(plan["pendingCourses"][0]["credit"], 4.0)
+        self.assertEqual(plan["pendingCourses"][0]["term"], "2026-2027学年秋")
+        self.assertEqual(plan["pendingCourses"][0]["groupDisplayName"], "学科基础课 · 必修")
+
+        sat_by_name = {c["name"]: c for c in plan["satisfiedCourses"]}
+        self.assertIn("中华文化（历史篇）", sat_by_name)
+        self.assertIn("中华文化（哲学篇）", sat_by_name)
+        self.assertEqual(sat_by_name["中华文化（哲学篇）"]["satisfiedBy"], "COMPLETED")
+        self.assertIn("科学进步与技术革命", sat_by_name["中华文化（哲学篇）"]["satisfiedTriggerCourses"])
+        self.assertIn("新中国史", sat_by_name)
+        self.assertEqual(sat_by_name["新中国史"]["satisfiedBy"], "COMPLETED")
+        self.assertIn("电工电子学", sat_by_name)
+        self.assertEqual(sat_by_name["电工电子学"]["satisfiedBy"], "IN_PROGRESS")
+        self.assertIn("人工智能基础", sat_by_name["电工电子学"]["satisfiedTriggerCourses"])
+
+        groups_by_name = {g["fullName"]: g for g in plan["courseGroups"]}
+        self.assertNotIn("跨学科专业教育", groups_by_name)  # 0学分0课程的空组不喧宾夺主
+        self.assertNotIn("学科基础课", groups_by_name)      # 仅有子组的容器父组不重复输出
+        self.assertTrue(groups_by_name["通识先导课（5选1）"]["isSatisfied"])
+        self.assertEqual(groups_by_name["通识先导课（5选1）"]["omittedCount"], 4)
+        self.assertTrue(groups_by_name["学科基础课 · 选修"]["isSatisfied"])
+        self.assertEqual(groups_by_name["学科基础课 · 选修"]["satisfiedBy"], "IN_PROGRESS")
+        self.assertFalse(groups_by_name["学科基础课 · 必修"]["isSatisfied"])
+
+    def test_11_study_plan_train_program_fallback_filters_info1_and_n_choose_1(self):
+        """降级路径 trainProgram/detail 过滤 info1/fa-kz 目录节点，并在必修 N选1/5选1 达标后剔除冗余课"""
+        urp = SCUUrpClient(username="2024141460011")
+        with urp._cache_lock:
+            urp._cached_major = "物理学"
+
+        tree = [
+            {
+                "id": "1", "pId": "-1",
+                "name": '<i class="ace-icon fa fa-kz blue"></i> 通识先导课（5选1）',
+                "urlPath": "/student/comprehensiveQuery/search/trainProgram/info1/100@202401",
+            },
+            {
+                "id": "101", "pId": "1",
+                "name": '<i class="ace-icon fa fa-jsjkxjs purple"></i> 中华文化（哲学篇） 必修 2学分',
+                "urlPath": "/student/comprehensiveQuery/search/trainProgram/info2/100@999009020",
+            },
+            {
+                "id": "102", "pId": "1",
+                "name": '<i class="ace-icon fa fa-jsjkxjs purple"></i> 科学进步与技术革命 必修 2学分',
+                "urlPath": "/student/comprehensiveQuery/search/trainProgram/info2/100@999011020",
+            },
+            {
+                "id": "5", "pId": "-1",
+                "name": '<i class="ace-icon fa fa-kz blue"></i> 美育',
+                "urlPath": "/student/comprehensiveQuery/search/trainProgram/info1/100@202405",
+            },
+            {
+                "id": "2", "pId": "-1",
+                "name": '<i class="ace-icon fa fa-kz blue"></i> 学科基础课',
+                "urlPath": "/student/comprehensiveQuery/search/trainProgram/info1/100@202402",
+            },
+            {
+                "id": "201", "pId": "2",
+                "name": '<i class="ace-icon fa fa-jsjkxjs purple"></i> 数学物理方法 必修 4学分',
+                "urlPath": "/student/comprehensiveQuery/search/trainProgram/info2/100@202262040",
+            },
+        ]
+
+        def fake_post(url, data=None, **kwargs):
+            if "trainProgram/load" in url:
+                return _DummyResp(json_data={"data": {"records": [{"FAJHH": "100", "FAMC": "物理学培养方案", "ZYM": "物理学"}]}})
+            return _DummyResp(json_data={"jhFajhb": {"yqzxf": 165.0}, "treeList": tree})
+
+        grades_mock = {
+            "grades": [
+                {
+                    "name": "科学进步与技术革命", "courseNumber": "999011020", "term": "2025-2026-2-1",
+                    "credit": 2.0, "score": "94", "rawScore": "94", "gradeLevel": "A",
+                    "property": "必修", "isRequired": True, "gpa": 4.0, "isPassed": True, "isRetakeReplaced": False,
+                },
+            ]
+        }
+
+        with mock.patch.object(urp.session, "post", side_effect=fake_post):
+            plan = urp.get_study_plan(grades_data=grades_mock, schedule_data={"courses": []})
+
+        pending_names = [c["name"] for c in plan["pendingCourses"]]
+        # info1 课组节点（通识先导课（5选1）、美育、学科基础课）及已达标的中华文化（哲学篇）均不得进入 pendingCourses
+        self.assertEqual(pending_names, ["数学物理方法"])
+        self.assertEqual([c["name"] for c in plan["satisfiedCourses"]], ["中华文化（哲学篇）"])
+
+    def test_12_study_plan_min_credits_colon_format_parsing(self):
+        """验证最低修读学分冒号格式与 N选1 / 5选1 / 多选一 等多种组约束文案解析"""
+        self.assertEqual(SCUUrpClient._parse_min_credits_from_text("通识先导课（5选1）(最低修读学分:2,通过学分:2.0)"), 2.0)
+        self.assertEqual(SCUUrpClient._parse_min_credits_from_text("专业选修课（最低修读学分：3.5）"), 3.5)
+        self.assertEqual(SCUUrpClient._parse_min_credits_from_text("外语限选模块(最低要求 2 学分)"), 2.0)
+        self.assertEqual(SCUUrpClient._parse_min_count_from_text("选择性思政必修课（N选1）"), 1)
+        self.assertEqual(SCUUrpClient._parse_min_count_from_text("通识先导课（5选1）"), 1)
+        self.assertEqual(SCUUrpClient._parse_min_count_from_text("核心课（多选一）"), 1)
+        self.assertEqual(SCUUrpClient._parse_min_count_from_text("限选课（至少选2门）"), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

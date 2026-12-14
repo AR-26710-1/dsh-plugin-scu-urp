@@ -949,7 +949,11 @@ def _fetch_program_scheme_with_cache(refresh: bool = False) -> Dict[str, Any]:
     """优先复用已缓存的 grades 与 schedule 数据构建培养方案，避免重复远程爬网"""
     cached_grades = None if refresh else state.api_cache.get("grades", ttl_seconds=300)
     cached_schedule = None if refresh else state.api_cache.get("schedule", ttl_seconds=180)
-    return state.client.get_study_plan(grades_data=cached_grades, schedule_data=cached_schedule)
+    return state.client.get_study_plan(
+        grades_data=cached_grades,
+        schedule_data=cached_schedule,
+        force_refresh=refresh,
+    )
 
 
 @router.get("/api/program/scheme")

@@ -12,6 +12,7 @@ import concurrent.futures
 import functools
 import html
 import io
+import json
 import re
 import sys
 import time
@@ -60,8 +61,21 @@ _RE_COURSE_CODE_PREFIX = re.compile(r'^(?:\[[^\]]+\]|\([^)]*\d{5,}[^)]*\))\s*')
 _RE_CREDIT_IN_TEXT = re.compile(r'(\d+(?:\.\d+)?)\s*学分')
 _RE_PARENS_CREDIT = re.compile(r'\s*[（(]\s*\d+(?:\.\d+)?\s*学分\s*[）)]')
 _RE_EMPTY_PARENS = re.compile(r'\s*(?:[（(]\s*[）)]|\[\s*\])')
-_RE_GROUP_MIN_CREDITS = re.compile(r'(?:最低|要求|需修|至少|应修)[^0-9]{0,8}(\d+(?:\.\d+)?)\s*学分')
-_RE_GROUP_MIN_COUNT = re.compile(r'(?:(\d+)\s*选\s*(\d+)|(?:任选|至少选|需选|限选)\s*(\d+)\s*门)')
+_RE_GROUP_MIN_CREDITS = re.compile(
+    r'(?:(?:最低修读学分|最低学分|要求最低学分|最低要求学分|要求学分)\s*[:：]\s*(\d+(?:\.\d+)?)'
+    r'|(?:最低|要求|需修|至少|应修)[^0-9]{0,8}(\d+(?:\.\d+)?)\s*学分)'
+)
+_RE_GROUP_PASSED_CREDITS = re.compile(r'通过学分\s*[:：]\s*(\d+(?:\.\d+)?)')
+_RE_GROUP_REQ_UNREAD = re.compile(r'必修课未修读\s*[:：]\s*(\d+)')
+_RE_GROUP_PASSED_COUNT = re.compile(r'已及格课程门数\s*[:：]\s*(\d+)')
+_RE_GROUP_MIN_COUNT = re.compile(
+    r'(?:(?:[Nn]|\d+|多)\s*选\s*(\d+|[一二三四五])|(?:任选|至少选|需选|限选)\s*(\d+|[一二三四五])\s*门)'
+)
+_RE_GROUP_STATS_TAIL = re.compile(r'\s*[（(][^()（）]*最低修读学分[^()（）]*[）)]\s*$')
+_RE_PLAN_COMPLETION_COURSE = re.compile(
+    r'^\[([A-Za-z0-9_-]+)\]\s*(.+?)\s*\[([^\]]*学分[^\]]*)\](?:\s*\((.*)\))?\s*$'
+)
+_RE_TOTAL_REQ_CREDITS = re.compile(r'(?:要求总学分|最低修读总学分|毕业要求总学分|毕业要求学分|总学分要求)\s*[:：]?\s*(\d+(?:\.\d+)?)')
 _RE_PARENS_TAIL = re.compile(r'\s*\([^)]*\)')
 _RE_PE_NORMALIZE = re.compile(r'^(?:大学)?体育(?:[\s\-]*(?:\((\d+)\)|(\d+)))?$')
 _RE_PE_PREFIX = re.compile(r'^(?:大学)?体育(?:[\s\-\(]|$)')
@@ -76,6 +90,7 @@ _ROMAN_UNICODE_MAP = str.maketrans({
     '（': '(', '）': ')', '－': '-', '—': '-', '–': '-', '　': ' ',
 })
 _ROMAN_ASCII_MAP = {'I': '1', 'II': '2', 'III': '3', 'IV': '4', 'V': '5', 'VI': '6'}
+_CN_NUM_MAP = {'一': 1, '二': 2, '三': 3, '四': 4, '五': 5}
 
 _FAIL_LEVELS = frozenset({
     "F", "不及格", "不合格", "未通过", "缺考", "旷考", "缓考", "取消资格", "NP", "FAIL",
@@ -2221,22 +2236,372 @@ class SCUUrpClient:
                 score -= 40
         return score
 
+    @staticmethod
+    def _cn_or_digit_to_int(token: str) -> int:
+        if not token:
+            return 0
+        t = token.strip()
+        if t.isdigit():
+            return int(t)
+        return _CN_NUM_MAP.get(t, 0)
+
+    @staticmethod
+    def _parse_min_credits_from_text(text: str) -> float:
+        if not text:
+            return 0.0
+        m = _RE_GROUP_MIN_CREDITS.search(text)
+        if not m:
+            return 0.0
+        raw = m.group(1) or m.group(2)
+        try:
+            return float(raw) if raw else 0.0
+        except (ValueError, TypeError):
+            return 0.0
+
+    @classmethod
+    def _parse_min_count_from_text(cls, text: str) -> int:
+        if not text:
+            return 0
+        m = _RE_GROUP_MIN_COUNT.search(text)
+        if not m:
+            return 0
+        raw = m.group(1) or m.group(2)
+        return cls._cn_or_digit_to_int(raw)
+
+    @classmethod
+    def _is_choice_group_name(cls, name: str) -> bool:
+        if not name:
+            return False
+        if any(kw in name for kw in ("选修", "限选", "任选", "选择性", "选一", "多选", "五史", "四史")):
+            return True
+        return bool(_RE_GROUP_MIN_COUNT.search(name))
+
+    @staticmethod
+    def _extract_js_array_literal(html_text: str, var_name: str = "zNodes") -> Optional[str]:
+        """从 HTML 内联脚本中安全提取 JS 数组字面量（支持字符串内的括号与转义字符）"""
+        if not html_text:
+            return None
+        m = re.search(rf'\b{re.escape(var_name)}\s*=\s*\[', html_text)
+        if not m:
+            return None
+        start = m.end() - 1
+        depth = 0
+        in_str: Optional[str] = None
+        escaped = False
+        n = len(html_text)
+        for i in range(start, n):
+            ch = html_text[i]
+            if in_str is not None:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == in_str:
+                    in_str = None
+                continue
+            if ch in ('"', "'"):
+                in_str = ch
+            elif ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth == 0:
+                    return html_text[start : i + 1]
+        return None
+
+    def _fetch_group_meta_from_info1(self, info1_path: str) -> Optional[Dict[str, Any]]:
+        """按需从培养方案课组详情 info1 读取官方最低学分 (zsxf) 与最低门数 (zsms)"""
+        if not info1_path or not self.is_logged_in:
+            return None
+        url = info1_path if info1_path.startswith("http") else f"{self.BASE_URL}{info1_path}"
+        try:
+            resp = self.session.get(url, headers=self.headers, timeout=4)
+            if resp.status_code != 200 or "json" not in (resp.headers.get("Content-Type") or "").lower():
+                return None
+            payload = resp.json()
+            kz = payload.get("kz") if isinstance(payload, dict) else None
+            if not isinstance(kz, dict):
+                return None
+            min_cred = 0.0
+            for k in ("zsxf", "yqzxf", "zdyqzxf"):
+                val = kz.get(k)
+                if val not in (None, ""):
+                    try:
+                        min_cred = max(min_cred, float(val))
+                    except (ValueError, TypeError):
+                        pass
+            min_cnt = 0
+            zsms = kz.get("zsms")
+            if zsms not in (None, ""):
+                try:
+                    min_cnt = max(0, int(float(zsms)))
+                except (ValueError, TypeError):
+                    pass
+            return {
+                "name": str(kz.get("kzm") or "").strip(),
+                "minCredits": min_cred,
+                "minCount": min_cnt,
+            }
+        except Exception:
+            return None
+
+    @classmethod
+    def _parse_plan_completion_html(cls, html_text: str) -> Optional[Dict[str, Any]]:
+        """解析 URP「培养方案完成情况」页面内嵌 zNodes：提取权威课组、最低学分、已修状态与真实学分"""
+        arr_literal = cls._extract_js_array_literal(html_text, "zNodes")
+        if not arr_literal:
+            return None
+        try:
+            nodes = json.loads(arr_literal.replace(r"\/", "/"))
+        except Exception:
+            return None
+        if not isinstance(nodes, list) or not nodes:
+            return None
+
+        nodes_by_id: Dict[str, Dict[str, Any]] = {}
+        parent_ids = set()
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            nid = node.get("id")
+            if nid is not None:
+                nodes_by_id[str(nid)] = node
+            pid = node.get("pId")
+            if pid not in (None, "", "-1", -1):
+                parent_ids.add(str(pid))
+
+        group_meta: Dict[str, Dict[str, Any]] = {}
+        raw_course_items: List[Dict[str, Any]] = []
+
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            nid = str(node.get("id") or "")
+            pid = node.get("pId")
+            group_id = str(pid) if pid not in (None, "", "-1", -1) else ""
+            raw_html = str(node.get("name") or "")
+            clean_text = html.unescape(_RE_HTML_TAG.sub("", raw_html)).replace("\xa0", " ").strip()
+            if not clean_text:
+                continue
+
+            flag_type = str(node.get("flagType") or "").strip()
+            m_course = _RE_PLAN_COMPLETION_COURSE.match(clean_text)
+            is_group_node = (
+                flag_type == "002"
+                or ("最低修读学分" in clean_text)
+                or (nid in parent_ids)
+                or (not m_course and any(ic in raw_html for ic in ("fa-check-square-o", "fa-book", "fa-kz", "fa-folder")))
+            )
+
+            if is_group_node:
+                display_name = _RE_GROUP_STATS_TAIL.sub("", clean_text).strip()
+                min_credits = cls._parse_min_credits_from_text(clean_text)
+                min_count = cls._parse_min_count_from_text(display_name)
+                m_passed_cred = _RE_GROUP_PASSED_CREDITS.search(clean_text)
+                m_passed_cnt = _RE_GROUP_PASSED_COUNT.search(clean_text)
+                m_req_unread = _RE_GROUP_REQ_UNREAD.search(clean_text)
+
+                passed_cred = float(m_passed_cred.group(1)) if m_passed_cred else 0.0
+                passed_cnt = int(m_passed_cnt.group(1)) if m_passed_cnt else 0
+                req_unread = int(m_req_unread.group(1)) if m_req_unread else None
+                official_completed = ("fa-check-square-o" in raw_html) or ("已完成" in raw_html)
+                is_five_hist = any(kw in display_name for kw in ("五史", "四史")) or ("选择性思政" in display_name)
+                is_choice = cls._is_choice_group_name(display_name) or min_count > 0
+
+                group_meta[nid] = {
+                    "id": nid,
+                    "parentId": group_id,
+                    "name": display_name,
+                    "displayName": display_name,
+                    "fullDisplayName": display_name,
+                    "minCredits": min_credits,
+                    "minCount": min_count,
+                    "officialPassedCredits": passed_cred,
+                    "officialPassedCount": passed_cnt,
+                    "officialReqUnread": req_unread,
+                    "officialCompleted": official_completed,
+                    "isChoiceGroup": is_choice,
+                    "isElectiveGroup": is_choice,
+                    "isFiveHistoriesGroup": is_five_hist,
+                    "hasChildGroup": False,
+                }
+            elif m_course:
+                course_code = m_course.group(1).strip()
+                c_name = m_course.group(2).strip()
+                bracket_meta = m_course.group(3).strip()
+                tail_meta = (m_course.group(4) or "").strip()
+
+                parsed_credit: Optional[float] = None
+                m_cred = _RE_CREDIT_IN_TEXT.search(bracket_meta)
+                if m_cred:
+                    try:
+                        parsed_credit = float(m_cred.group(1))
+                    except (ValueError, TypeError):
+                        pass
+
+                suggested_term = ""
+                if "," in bracket_meta:
+                    parts = [p.strip() for p in bracket_meta.split(",") if p.strip()]
+                    term_parts = [p for p in parts if "学分" not in p]
+                    if term_parts:
+                        suggested_term = term_parts[0]
+
+                official_passed = ("fa-smile-o" in raw_html and "green" in raw_html)
+                official_failed = ("fa-frown-o" in raw_html) or ("red" in raw_html and not official_passed)
+
+                explicit_req: Optional[bool] = None
+                if "必修" in tail_meta:
+                    explicit_req = True
+                elif any(k in tail_meta for k in ("选修", "限选", "任选")):
+                    explicit_req = False
+
+                raw_course_items.append({
+                    "name": c_name,
+                    "normName": cls._normalize_course_name(c_name),
+                    "baseName": cls._extract_course_base_name(c_name),
+                    "courseCode": course_code,
+                    "credit": parsed_credit,
+                    "explicitReq": explicit_req,
+                    "groupId": group_id,
+                    "suggestedTerm": suggested_term,
+                    "officialPassed": official_passed,
+                    "officialFailed": official_failed,
+                })
+
+        if not raw_course_items and not group_meta:
+            return None
+
+        # 标记有子课组的父级容器并构造清晰的层级展示名（如 "学科基础课 · 选修"）
+        for g in group_meta.values():
+            pid_str = g.get("parentId") or ""
+            if pid_str and pid_str in group_meta:
+                group_meta[pid_str]["hasChildGroup"] = True
+                p_name = group_meta[pid_str].get("displayName") or ""
+                d_name = g.get("displayName") or ""
+                if p_name and d_name in ("必修", "选修", "限选", "任选", "必选"):
+                    g["fullDisplayName"] = f"{p_name} · {d_name}"
+
+        # 统计每个直接父组下未带官方已通过标记的课程数，用于精准推断课程必修/选修性质
+        group_unread_counts: Dict[str, int] = {}
+        for item in raw_course_items:
+            if not item["officialPassed"]:
+                gid = item["groupId"]
+                group_unread_counts[gid] = group_unread_counts.get(gid, 0) + 1
+
+        def _find_root_category(start_gid: str) -> str:
+            cur_id = start_gid
+            visited = set()
+            last_name = "专业课程"
+            while cur_id and cur_id not in visited:
+                visited.add(cur_id)
+                g_cur = group_meta.get(cur_id)
+                if not g_cur:
+                    break
+                last_name = g_cur.get("displayName") or last_name
+                next_pid = g_cur.get("parentId") or ""
+                if not next_pid:
+                    return last_name
+                cur_id = next_pid
+            return last_name
+
+        tree_courses: List[Dict[str, Any]] = []
+        for item in raw_course_items:
+            gid = item["groupId"]
+            g_info = group_meta.get(gid, {})
+            group_name = g_info.get("fullDisplayName") or g_info.get("displayName") or ""
+
+            if item["explicitReq"] is not None:
+                is_req = item["explicitReq"]
+            else:
+                req_unread = g_info.get("officialReqUnread")
+                unread_cnt = group_unread_counts.get(gid, 0)
+                if req_unread == 0:
+                    is_req = False
+                elif req_unread is not None and unread_cnt > 0 and req_unread >= unread_cnt:
+                    is_req = True
+                elif any(k in group_name for k in ("选修", "限选", "任选")):
+                    is_req = False
+                elif "必修" in group_name:
+                    is_req = True
+                else:
+                    is_req = False
+
+            tree_courses.append({
+                "name": item["name"],
+                "normName": item["normName"],
+                "baseName": item["baseName"],
+                "courseCode": item["courseCode"],
+                "credit": item["credit"],
+                "isRequired": is_req,
+                "category": _find_root_category(gid),
+                "groupId": gid,
+                "groupName": group_name,
+                "suggestedTerm": item["suggestedTerm"],
+                "officialPassed": item["officialPassed"],
+                "officialFailed": item["officialFailed"],
+                "isFiveHistories": cls._is_five_histories_course(item["name"], group_name),
+            })
+
+        # 提取页面顶部总要求学分（优先正文显式字段，其次顶层课组最低学分之和）
+        req_total_credits: Optional[float] = None
+        plain_body = re.sub(r'<script[\s\S]*?</script>', ' ', html_text, flags=re.I)
+        plain_body = re.sub(r'<style[\s\S]*?</style>', ' ', plain_body, flags=re.I)
+        plain_body = html.unescape(_RE_HTML_TAG.sub(' ', plain_body))
+        m_tot = _RE_TOTAL_REQ_CREDITS.search(plain_body)
+        if m_tot:
+            try:
+                val = float(m_tot.group(1))
+                if val >= 60:
+                    req_total_credits = val
+            except (ValueError, TypeError):
+                pass
+        if req_total_credits is None:
+            top_sum = sum(
+                float(g.get("minCredits") or 0.0)
+                for g in group_meta.values()
+                if not g.get("parentId")
+            )
+            if top_sum >= 60:
+                req_total_credits = round(top_sum, 1)
+
+        return {
+            "treeCourses": tree_courses,
+            "groupMeta": group_meta,
+            "requiredTotalCredits": req_total_credits,
+        }
+
+    def _fetch_plan_completion(self) -> Optional[Dict[str, Any]]:
+        """获取并解析个人「培养方案完成情况」页面（未登录态静默返回 None 以走降级路径）"""
+        if not self.is_logged_in:
+            return None
+        try:
+            resp = self.request("GET", "/student/integratedQuery/planCompletion/index", timeout=8)
+            return self._parse_plan_completion_html(resp.text or "")
+        except Exception:
+            return None
+
     @classmethod
     def _parse_program_tree(cls, tree: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, Any]]]:
         """完整解析培养方案树：提取课程号、真实学分、多级分组及其最低修读学分/门数约束"""
         nodes_by_id: Dict[str, Dict[str, Any]] = {}
+        parent_ids = set()
         for node in tree:
             if not isinstance(node, dict):
                 continue
             nid = node.get("id")
             if nid is not None:
                 nodes_by_id[str(nid)] = node
+            pid = node.get("pId")
+            if pid not in (None, "", "-1", -1):
+                parent_ids.add(str(pid))
 
         group_meta: Dict[str, Dict[str, Any]] = {}
         for nid, node in nodes_by_id.items():
-            raw_g_name = _RE_HTML_TAG.sub("", str(node.get("name") or "")).strip()
+            raw_g_name = html.unescape(_RE_HTML_TAG.sub("", str(node.get("name") or ""))).replace("\xa0", " ").strip()
+            display_name = _RE_GROUP_STATS_TAIL.sub("", raw_g_name).strip()
+            url_path = str(node.get("urlPath") or "")
             min_credits = 0.0
-            for k in ("yqzxf", "zdyqzxf", "minCredit", "xf", "XF"):
+            for k in ("yqzxf", "zdyqzxf", "zsxf", "minCredit", "xf", "XF"):
                 val = node.get(k)
                 if val not in (None, ""):
                     try:
@@ -2244,28 +2609,39 @@ class SCUUrpClient:
                     except (ValueError, TypeError):
                         pass
             if min_credits <= 0:
-                m_cred = _RE_GROUP_MIN_CREDITS.search(raw_g_name)
-                if m_cred:
-                    try:
-                        min_credits = float(m_cred.group(1))
-                    except (ValueError, TypeError):
-                        pass
+                min_credits = cls._parse_min_credits_from_text(raw_g_name)
 
-            min_count = 0
-            m_cnt = _RE_GROUP_MIN_COUNT.search(raw_g_name)
-            if m_cnt:
-                cnt_str = m_cnt.group(2) or m_cnt.group(3)
-                if cnt_str and cnt_str.isdigit():
-                    min_count = int(cnt_str)
+            min_count = cls._parse_min_count_from_text(display_name)
+            p_id = node.get("pId")
+            parent_id = str(p_id) if p_id not in (None, "", "-1", -1) else ""
+            is_choice = cls._is_choice_group_name(display_name) or min_count > 0
 
             group_meta[nid] = {
                 "id": nid,
-                "name": raw_g_name,
+                "parentId": parent_id,
+                "name": display_name,
+                "displayName": display_name,
+                "fullDisplayName": display_name,
+                "info1Path": url_path if "/info1/" in url_path else "",
                 "minCredits": min_credits,
                 "minCount": min_count,
-                "isElectiveGroup": any(kw in raw_g_name for kw in ("选修", "限选", "任选", "选一", "五史", "四史")),
-                "isFiveHistoriesGroup": any(kw in raw_g_name for kw in ("五史", "四史")),
+                "officialPassedCredits": 0.0,
+                "officialPassedCount": 0,
+                "officialCompleted": False,
+                "isChoiceGroup": is_choice,
+                "isElectiveGroup": is_choice,
+                "isFiveHistoriesGroup": any(kw in display_name for kw in ("五史", "四史")) or ("选择性思政" in display_name),
+                "hasChildGroup": False,
             }
+
+        for g in group_meta.values():
+            pid_str = g.get("parentId") or ""
+            if pid_str and pid_str in group_meta:
+                group_meta[pid_str]["hasChildGroup"] = True
+                p_name = group_meta[pid_str].get("displayName") or ""
+                d_name = g.get("displayName") or ""
+                if p_name and d_name in ("必修", "选修", "限选", "任选", "必选"):
+                    g["fullDisplayName"] = f"{p_name} · {d_name}"
 
         def _find_root_category(start_pid: Any) -> str:
             cur_id = str(start_pid) if start_pid is not None else ""
@@ -2287,11 +2663,16 @@ class SCUUrpClient:
         for node in tree:
             if not isinstance(node, dict):
                 continue
+            nid = str(node.get("id") or "")
+            raw_html = str(node.get("name") or "")
             url_path = str(node.get("urlPath") or "")
             if "@" not in url_path:
                 continue
+            # 彻底过滤课组目录节点（info1 / fa-kz / 非叶子父节点），防止被当成待修课程
+            if "/info1/" in url_path or "fa-kz" in raw_html or nid in parent_ids:
+                continue
 
-            raw_name = _RE_HTML_TAG.sub("", str(node.get("name") or "")).strip()
+            raw_name = html.unescape(_RE_HTML_TAG.sub("", raw_html)).replace("\xa0", " ").strip()
             course_code = url_path.split("@", 1)[1].split("?", 1)[0].strip()
 
             # 解析学分（优先节点字段 -> 文本提取 -> 暂留 None 待后续补全/推断）
@@ -2323,7 +2704,7 @@ class SCUUrpClient:
             p_id = node.get("pId")
             group_id = str(p_id) if p_id is not None else ""
             g_info = group_meta.get(group_id, {})
-            group_name = g_info.get("name", "")
+            group_name = g_info.get("fullDisplayName") or g_info.get("name", "")
             category = _find_root_category(p_id)
             is_req = ("必修" in raw_name) and not ("限选" in raw_name or "任选" in raw_name)
 
@@ -2337,6 +2718,9 @@ class SCUUrpClient:
                 "category": category,
                 "groupId": group_id,
                 "groupName": group_name,
+                "suggestedTerm": "",
+                "officialPassed": False,
+                "officialFailed": False,
                 "isFiveHistories": cls._is_five_histories_course(c_name, group_name),
             })
 
@@ -2346,9 +2730,10 @@ class SCUUrpClient:
         self,
         grades_data: Optional[Dict[str, Any]] = None,
         schedule_data: Optional[Dict[str, Any]] = None,
+        force_refresh: bool = False,
     ) -> Dict[str, Any]:
         """
-        获取学生个人培养方案完成度全景与均分测算模型数据（并行拉取成绩与课表 + 复用学院/专业缓存 + 方案树 30 分钟缓存）
+        获取学生个人培养方案完成度全景与均分测算模型数据（并行拉取成绩与课表 + 优先解析培养方案完成情况 + N选1/课组自动达标剔除）
         支持由上层路由器传入已命中的 grades_data / schedule_data 缓存，避免重复远程爬网。
         """
         # 1. 并行获取成绩与课表（当调用方未传入缓存数据时）
@@ -2415,8 +2800,12 @@ class SCUUrpClient:
         completed_codes = set()
         completed_norm_names = set()
         completed_base_names = set()
-        pe_taken_records: List[Tuple[str, str]] = []  # (key, norm_name)
+        failed_codes = set()
+        failed_norm_names = set()
+        pe_completed_records: List[Tuple[str, str]] = []
+        pe_in_progress_records: List[Tuple[str, str]] = []
         has_taken_five_histories = False
+        five_hist_taken_names: List[str] = []
 
         for g in effective_grade_records:
             name = str(g.get("name") or "").strip()
@@ -2460,9 +2849,16 @@ class SCUUrpClient:
                 if base_name:
                     completed_base_names.add(base_name)
                 if self._is_pe_course(name):
-                    pe_taken_records.append((f"grade:{cno or norm_name}:{g.get('term', '')}", base_name))
+                    pe_completed_records.append((f"grade:{cno or norm_name}:{g.get('term', '')}", base_name))
                 if self._is_five_histories_course(name):
                     has_taken_five_histories = True
+                    if name and name not in five_hist_taken_names:
+                        five_hist_taken_names.append(name)
+            else:
+                if cno:
+                    failed_codes.add(cno)
+                if norm_name:
+                    failed_norm_names.add(norm_name)
 
             completed_courses.append({
                 "id": f"comp-{len(completed_courses)}",
@@ -2485,7 +2881,7 @@ class SCUUrpClient:
         base_req_gpa = round(req_weighted_gpa / req_credit, 2) if req_credit > 0 else 0.0
 
         # 2. 整理当前进行中修读课程（课表）
-        in_progress_courses = []
+        in_progress_courses: List[Dict[str, Any]] = []
         in_progress_codes = set()
         in_progress_norm_names = set()
         in_progress_base_names = set()
@@ -2514,9 +2910,11 @@ class SCUUrpClient:
                     if c_base:
                         in_progress_base_names.add(c_base)
                     if self._is_pe_course(c_name):
-                        pe_taken_records.append((f"prog:{c_num or c_norm}", c_base))
+                        pe_in_progress_records.append((f"prog:{c_num or c_norm}", c_base))
                     if self._is_five_histories_course(c_name):
                         has_taken_five_histories = True
+                        if c_name and c_name not in five_hist_taken_names:
+                            five_hist_taken_names.append(c_name)
 
                     in_progress_courses.append({
                         "id": f"prog-{len(in_progress_courses)}",
@@ -2532,34 +2930,49 @@ class SCUUrpClient:
                         "gpa": self.score_to_gpa(85.0),
                     })
 
-        # 构建体育课编号精确命中集合与无编号泛体育课计数兜底
-        matched_pe_numbers = set()
-        unnumbered_pe_count = 0
+        # 构建体育课编号精确命中集合与无编号泛体育课计数兜底（区分已通过与在读）
+        completed_pe_numbers = set()
+        in_progress_pe_numbers = set()
         seen_pe_keys = set()
-        for pe_key, pe_base in pe_taken_records:
+        unnumbered_comp_pe = 0
+        for pe_key, pe_base in pe_completed_records:
             if pe_key in seen_pe_keys:
                 continue
             seen_pe_keys.add(pe_key)
             m_pe = _RE_PE_NORMALIZE.match(pe_base)
             pe_num = (m_pe.group(1) or m_pe.group(2)) if m_pe else None
             if pe_num and pe_num.isdigit():
-                matched_pe_numbers.add(int(pe_num))
+                completed_pe_numbers.add(int(pe_num))
             else:
-                unnumbered_pe_count += 1
-
-        # 无编号泛体育课依次填补未匹配的 1..4 体育槽位
+                unnumbered_comp_pe += 1
         for slot in (1, 2, 3, 4):
-            if unnumbered_pe_count <= 0:
+            if unnumbered_comp_pe <= 0:
                 break
-            if slot not in matched_pe_numbers:
-                matched_pe_numbers.add(slot)
-                unnumbered_pe_count -= 1
+            if slot not in completed_pe_numbers:
+                completed_pe_numbers.add(slot)
+                unnumbered_comp_pe -= 1
 
-        taken_codes = completed_codes | in_progress_codes
-        taken_norm_names = completed_norm_names | in_progress_norm_names
-        taken_base_names = completed_base_names | in_progress_base_names
+        unnumbered_prog_pe = 0
+        for pe_key, pe_base in pe_in_progress_records:
+            if pe_key in seen_pe_keys:
+                continue
+            seen_pe_keys.add(pe_key)
+            m_pe = _RE_PE_NORMALIZE.match(pe_base)
+            pe_num = (m_pe.group(1) or m_pe.group(2)) if m_pe else None
+            if pe_num and pe_num.isdigit():
+                n_val = int(pe_num)
+                if n_val not in completed_pe_numbers:
+                    in_progress_pe_numbers.add(n_val)
+            else:
+                unnumbered_prog_pe += 1
+        for slot in (1, 2, 3, 4):
+            if unnumbered_prog_pe <= 0:
+                break
+            if slot not in completed_pe_numbers and slot not in in_progress_pe_numbers:
+                in_progress_pe_numbers.add(slot)
+                unnumbered_prog_pe -= 1
 
-        # 3. 提取方案大纲与待修读课程（优先复用 get_schedule 已解析的学院/专业，避免重复请求 weekLySchedule）
+        # 3. 提取方案大纲与待修读课程（优先复用 get_schedule 已解析的学院/专业）
         with self._cache_lock:
             college = self._cached_college
             major = self._cached_major
@@ -2568,43 +2981,63 @@ class SCUUrpClient:
         program_name = f"{major}培养方案" if major else "本科培养方案"
         required_total_credit = 165.0
 
-        pending_courses = []
+        pending_courses: List[Dict[str, Any]] = []
+        satisfied_courses: List[Dict[str, Any]] = []
+        course_groups: List[Dict[str, Any]] = []
+        data_source = "none"
+
         try:
             if not major:
-                schedule_page = self.request("GET", "/student/personalSenate/giveLessonInfo/thisSemesterSchedule/weekLySchedule").text
-                col_m = _RE_COLLEGE.search(schedule_page)
-                maj_m = _RE_MAJOR.search(schedule_page)
-                if col_m:
-                    college = col_m.group(1).strip()
-                if maj_m:
-                    major = maj_m.group(1).strip()
-                    program_name = f"{major}培养方案"
-                if college or major:
-                    with self._cache_lock:
-                        self._cached_college = college
-                        self._cached_major = major
+                try:
+                    schedule_page = self.request("GET", "/student/personalSenate/giveLessonInfo/thisSemesterSchedule/weekLySchedule").text
+                    col_m = _RE_COLLEGE.search(schedule_page)
+                    maj_m = _RE_MAJOR.search(schedule_page)
+                    if col_m:
+                        college = col_m.group(1).strip()
+                    if maj_m:
+                        major = maj_m.group(1).strip()
+                        program_name = f"{major}培养方案"
+                    if college or major:
+                        with self._cache_lock:
+                            self._cached_college = college
+                            self._cached_major = major
+                except Exception:
+                    pass
 
-            if major:
+            tree_courses: List[Dict[str, Any]] = []
+            group_meta: Dict[str, Dict[str, Any]] = {}
+            matched_fajhh = ""
+
+            # 3A. 优先拉取教务处权威「培养方案完成情况」页面
+            plan_comp = self._fetch_plan_completion()
+            if plan_comp and (plan_comp.get("treeCourses") or plan_comp.get("groupMeta")):
+                tree_courses = plan_comp.get("treeCourses") or []
+                group_meta = plan_comp.get("groupMeta") or {}
+                if plan_comp.get("requiredTotalCredits"):
+                    required_total_credit = float(plan_comp["requiredTotalCredits"])
+                data_source = "planCompletion"
+            elif major:
+                # 3B. 降级路径：trainProgram/load + trainProgram/detail
                 prog_key = (grade_year, major)
                 prog_cached = None
-                with self._cache_lock:
-                    ent = self._program_cache.get(prog_key)
-                    if ent is not None and (time.monotonic() - ent[0]) <= 1800.0:
-                        prog_cached = ent[1]
+                if not force_refresh:
+                    with self._cache_lock:
+                        ent = self._program_cache.get(prog_key)
+                        if ent is not None and (time.monotonic() - ent[0]) <= 1800.0:
+                            prog_cached = ent[1]
 
-                matched_fajhh = ""
-                group_meta: Dict[str, Dict[str, Any]] = {}
                 if prog_cached is not None:
                     if len(prog_cached) >= 5:
                         required_total_credit, program_name, tree_courses, matched_fajhh, group_meta = prog_cached[:5]
                     else:
                         required_total_credit, program_name, tree_courses = prog_cached[:3]
+                    data_source = "trainProgramCache"
                 else:
                     resp_load = self.session.post(
                         f"{self.BASE_URL}/student/comprehensiveQuery/search/trainProgram/load",
                         data={"pageNum": 1, "pageSize": 500, "nj": grade_year},
                         headers=self.headers,
-                        timeout=8
+                        timeout=8,
                     ).json()
 
                     records = resp_load.get("data", {}).get("records", [])
@@ -2616,13 +3049,12 @@ class SCUUrpClient:
                             matched_fajhh = rec.get("FAJHH") or ""
                             program_name = rec.get("FAMC") or program_name
 
-                    tree_courses = []
                     if matched_fajhh:
                         resp_detail = self.session.post(
                             f"{self.BASE_URL}/student/comprehensiveQuery/search/trainProgram/detail",
                             data={"fajhh": matched_fajhh, "lx": "1"},
                             headers=self.headers,
-                            timeout=8
+                            timeout=8,
                         ).json()
 
                         jh = resp_detail.get("jhFajhb", {})
@@ -2630,103 +3062,324 @@ class SCUUrpClient:
                         tree = resp_detail.get("treeList", [])
                         tree_courses, group_meta = self._parse_program_tree(tree)
 
+                        # 若在线且存在缺失学分/门数约束的 info1 课组，按需补全官方最低修读学分/门数
+                        if self.is_logged_in:
+                            info1_budget = 15
+                            used_gids = {tc.get("groupId") for tc in tree_courses if tc.get("groupId")}
+                            for gid in used_gids:
+                                if info1_budget <= 0:
+                                    break
+                                gm = group_meta.get(gid)
+                                if gm and gm.get("info1Path") and gm.get("minCredits", 0) <= 0 and gm.get("minCount", 0) <= 0:
+                                    info1_budget -= 1
+                                    info1_data = self._fetch_group_meta_from_info1(gm["info1Path"])
+                                    if info1_data:
+                                        if info1_data["minCredits"] > 0:
+                                            gm["minCredits"] = info1_data["minCredits"]
+                                        if info1_data["minCount"] > 0:
+                                            gm["minCount"] = info1_data["minCount"]
+                                        if info1_data["minCount"] > 0:
+                                            gm["isChoiceGroup"] = True
+                                            gm["isElectiveGroup"] = True
+
                         with self._cache_lock:
                             self._program_cache[prog_key] = (
                                 time.monotonic(),
                                 (required_total_credit, program_name, tree_courses, matched_fajhh, group_meta),
                             )
+                        data_source = "trainProgram"
 
-                # 第一轮遍历：精确判定每门培养方案课程是否已通过/在读，并聚合课程组完成情况
-                def _is_tree_course_taken(tc: Dict[str, Any]) -> bool:
+            if tree_courses or group_meta:
+                def _match_course_status(tc: Dict[str, Any]) -> str:
                     c_code = tc.get("courseCode") or ""
-                    if c_code and c_code in taken_codes:
-                        return True
                     c_norm = tc.get("normName") or self._normalize_course_name(tc.get("name", ""))
                     c_base = tc.get("baseName") or self._extract_course_base_name(tc.get("name", ""))
-                    if c_norm and c_norm in taken_norm_names:
-                        return True
-                    if c_base and c_base in taken_base_names:
-                        return True
+                    is_local_failed = bool(
+                        (c_code and c_code in failed_codes)
+                        or (c_norm and c_norm in failed_norm_names)
+                    )
+
+                    # 1) 本地已通过成绩精确匹配
+                    if (
+                        (c_code and c_code in completed_codes)
+                        or (c_norm and c_norm in completed_norm_names)
+                        or (c_base and c_base in completed_base_names)
+                    ):
+                        return "COMPLETED"
                     if self._is_pe_course(c_base):
                         m_pe = _RE_PE_NORMALIZE.match(c_base)
                         if m_pe:
                             pe_n = m_pe.group(1) or m_pe.group(2)
-                            if pe_n and int(pe_n) in matched_pe_numbers:
-                                return True
-                    return False
+                            if pe_n and int(pe_n) in completed_pe_numbers:
+                                return "COMPLETED"
+                    # 2) 官方完成情况节点自带绿色已及格标记（排除本地已知未通过）
+                    if tc.get("officialPassed") and not is_local_failed:
+                        return "COMPLETED"
 
-                group_taken_stats: Dict[str, Dict[str, Any]] = {}
-                group_five_hist_counts: Dict[str, int] = {}
-                taken_flags: List[bool] = []
+                    # 3) 当前在读课表匹配
+                    if (
+                        (c_code and c_code in in_progress_codes)
+                        or (c_norm and c_norm in in_progress_norm_names)
+                        or (c_base and c_base in in_progress_base_names)
+                    ):
+                        return "IN_PROGRESS"
+                    if self._is_pe_course(c_base):
+                        m_pe = _RE_PE_NORMALIZE.match(c_base)
+                        if m_pe:
+                            pe_n = m_pe.group(1) or m_pe.group(2)
+                            if pe_n and int(pe_n) in in_progress_pe_numbers:
+                                return "IN_PROGRESS"
+
+                    return "UNREAD"
+
+                # 建立在读课程快速索引，以便回填所属课组元数据
+                in_prog_by_code: Dict[str, List[Dict[str, Any]]] = {}
+                in_prog_by_norm: Dict[str, List[Dict[str, Any]]] = {}
+                for ipc in in_progress_courses:
+                    if ipc.get("courseNumber"):
+                        in_prog_by_code.setdefault(ipc["courseNumber"], []).append(ipc)
+                    nm = self._normalize_course_name(ipc.get("name", ""))
+                    if nm:
+                        in_prog_by_norm.setdefault(nm, []).append(ipc)
+
+                # 第一轮遍历：精确判定每门培养方案课程状态并聚合课组完成度
+                group_stats: Dict[str, Dict[str, Any]] = {}
+                course_statuses: List[str] = []
 
                 for tc in tree_courses:
-                    is_taken = _is_tree_course_taken(tc)
-                    taken_flags.append(is_taken)
+                    st_flag = _match_course_status(tc)
+                    course_statuses.append(st_flag)
                     gid = tc.get("groupId") or ""
-                    if gid:
-                        if tc.get("isFiveHistories"):
-                            group_five_hist_counts[gid] = group_five_hist_counts.get(gid, 0) + 1
-                        if is_taken:
-                            st = group_taken_stats.setdefault(gid, {"count": 0, "credits": 0.0})
-                            st["count"] += 1
-                            st["credits"] += float(
-                                tc.get("credit")
-                                if tc.get("credit") is not None
-                                else self._infer_default_course_credit(tc["name"], tc["isRequired"])
-                            )
+                    if not gid:
+                        continue
 
-                # 识别未达标的五史及限选组，仅在确有必要时为缺省学分的待修课按需补充 info2 学分
+                    gm = group_meta.get(gid, {})
+                    tc_cred = float(
+                        tc.get("credit")
+                        if tc.get("credit") is not None
+                        else self._infer_default_course_credit(tc["name"], tc["isRequired"])
+                    )
+                    gs = group_stats.setdefault(gid, {
+                        "totalCourses": 0,
+                        "totalCredits": 0.0,
+                        "allElective": True,
+                        "fiveHistCount": 0,
+                        "passedCount": 0,
+                        "passedCredits": 0.0,
+                        "passedNames": [],
+                        "inProgressCount": 0,
+                        "inProgressCredits": 0.0,
+                        "inProgressNames": [],
+                        "omittedCount": 0,
+                    })
+                    gs["totalCourses"] += 1
+                    gs["totalCredits"] += tc_cred
+                    if tc.get("isRequired"):
+                        gs["allElective"] = False
+                    if tc.get("isFiveHistories"):
+                        gs["fiveHistCount"] += 1
+
+                    if st_flag == "COMPLETED":
+                        gs["passedCount"] += 1
+                        gs["passedCredits"] += tc_cred
+                        if tc["name"] not in gs["passedNames"]:
+                            gs["passedNames"].append(tc["name"])
+                    elif st_flag == "IN_PROGRESS":
+                        gs["inProgressCount"] += 1
+                        gs["inProgressCredits"] += tc_cred
+                        if tc["name"] not in gs["inProgressNames"]:
+                            gs["inProgressNames"].append(tc["name"])
+                        # 给在读课程补全所属课组展示名
+                        disp_grp = gm.get("fullDisplayName") or gm.get("displayName") or gm.get("name") or ""
+                        matched_ipcs = in_prog_by_code.get(tc.get("courseCode") or "") or in_prog_by_norm.get(tc.get("normName") or "") or []
+                        for ipc in matched_ipcs:
+                            ipc.setdefault("groupId", gid)
+                            ipc.setdefault("groupName", disp_grp)
+                            ipc.setdefault("groupDisplayName", disp_grp)
+
+                # 预计算每个课组的“是否多选/限选达标组”与“达标方式”
+                group_eval: Dict[str, Dict[str, Any]] = {}
+                all_gids = list(group_meta.keys()) or list(group_stats.keys())
+                for gid in all_gids:
+                    gm = group_meta.get(gid, {})
+                    gs = group_stats.get(gid, {
+                        "totalCourses": 0,
+                        "totalCredits": 0.0,
+                        "allElective": False,
+                        "fiveHistCount": 0,
+                        "passedCount": 0,
+                        "passedCredits": 0.0,
+                        "passedNames": [],
+                        "inProgressCount": 0,
+                        "inProgressCredits": 0.0,
+                        "inProgressNames": [],
+                        "omittedCount": 0,
+                    })
+                    min_cred = float(gm.get("minCredits") or 0.0)
+                    min_cnt = int(gm.get("minCount") or 0)
+                    official_completed = bool(gm.get("officialCompleted"))
+                    is_five_hist_group = bool(gm.get("isFiveHistoriesGroup") or gs["fiveHistCount"] >= 2)
+
+                    eff_passed_cred = round(max(gs["passedCredits"], float(gm.get("officialPassedCredits") or 0.0)), 2)
+                    eff_passed_cnt = max(gs["passedCount"], int(gm.get("officialPassedCount") or 0))
+                    eff_total_cred = round(eff_passed_cred + gs["inProgressCredits"], 2)
+                    eff_total_cnt = eff_passed_cnt + gs["inProgressCount"]
+
+                    # 即使课组内课程属性为“必修”，只要满足以下任一多选特征即视为可择优达标课组
+                    is_choice_group = bool(
+                        gm.get("isChoiceGroup")
+                        or is_five_hist_group
+                        or (min_cred > 0 and gs["totalCredits"] > min_cred + 1e-6)
+                        or (min_cnt > 0 and gs["totalCourses"] > min_cnt)
+                        or (gs["totalCourses"] > 0 and gs["allElective"] and min_cred > 0)
+                        or official_completed
+                    )
+
+                    satisfied_by: Optional[str] = None
+                    if is_choice_group or is_five_hist_group:
+                        if official_completed:
+                            satisfied_by = "COMPLETED"
+                        elif is_five_hist_group and has_taken_five_histories:
+                            satisfied_by = "COMPLETED"
+                        elif min_cred > 0 and eff_passed_cred >= min_cred - 1e-6:
+                            satisfied_by = "COMPLETED"
+                        elif min_cnt > 0 and eff_passed_cnt >= min_cnt:
+                            satisfied_by = "COMPLETED"
+                        elif min_cred > 0 and eff_total_cred >= min_cred - 1e-6:
+                            satisfied_by = "IN_PROGRESS"
+                        elif min_cnt > 0 and eff_total_cnt >= min_cnt:
+                            satisfied_by = "IN_PROGRESS"
+
+                    trigger_courses = (
+                        list(gs["passedNames"]) if satisfied_by == "COMPLETED"
+                        else list(dict.fromkeys(gs["passedNames"] + gs["inProgressNames"]))
+                    )
+                    if satisfied_by == "COMPLETED" and not trigger_courses and is_five_hist_group and five_hist_taken_names:
+                        trigger_courses = list(five_hist_taken_names)
+
+                    group_eval[gid] = {
+                        "minCredits": min_cred,
+                        "minCount": min_cnt,
+                        "effPassedCredits": eff_passed_cred,
+                        "effPassedCount": eff_passed_cnt,
+                        "effTotalCredits": eff_total_cred,
+                        "effTotalCount": eff_total_cnt,
+                        "officialCompleted": official_completed,
+                        "isChoiceGroup": is_choice_group,
+                        "isFiveHistoriesGroup": is_five_hist_group,
+                        "satisfiedBy": satisfied_by,
+                        "triggerCourses": trigger_courses,
+                    }
+
+                # 第二轮遍历：分流未修课程 -> pendingCourses 与 satisfiedCourses（已满足要求/自动剔除）
                 default_gpa_85 = self.score_to_gpa(85.0)
                 info2_fetch_budget = 12
-                for tc, is_taken in zip(tree_courses, taken_flags):
-                    if is_taken:
+                for tc, st_flag in zip(tree_courses, course_statuses):
+                    if st_flag != "UNREAD":
                         continue
                     c_name = tc["name"]
                     gid = tc.get("groupId") or ""
-                    g_meta = group_meta.get(gid, {})
+                    gm = group_meta.get(gid, {})
+                    gev = group_eval.get(gid, {})
+                    gs = group_stats.get(gid, {})
 
-                    is_five_hist = bool(tc.get("isFiveHistories") or g_meta.get("isFiveHistoriesGroup"))
-                    if is_five_hist and has_taken_five_histories:
-                        continue
+                    is_five_hist = bool(tc.get("isFiveHistories") or gev.get("isFiveHistoriesGroup"))
+                    min_cred = float(gev.get("minCredits") or 0.0)
+                    min_cnt = int(gev.get("minCount") or 0)
+                    disp_group_name = gm.get("fullDisplayName") or gm.get("displayName") or tc.get("groupName") or ""
 
-                    # 检查选修/限选组是否已满足最低学分或最低门数要求
-                    is_group_elective = (
-                        not tc["isRequired"]
-                        or g_meta.get("isElectiveGroup")
-                        or group_five_hist_counts.get(gid, 0) >= 2
-                    )
-                    if is_group_elective and gid:
-                        taken_st = group_taken_stats.get(gid, {"count": 0, "credits": 0.0})
-                        min_cred = float(g_meta.get("minCredits") or 0.0)
-                        min_cnt = int(g_meta.get("minCount") or 0)
-                        if min_cred > 0 and taken_st["credits"] >= min_cred:
-                            continue
-                        if min_cnt > 0 and taken_st["count"] >= min_cnt:
-                            continue
+                    satisfied_by = gev.get("satisfiedBy")
+                    trigger_courses = list(gev.get("triggerCourses") or [])
+                    if is_five_hist and has_taken_five_histories and not satisfied_by:
+                        satisfied_by = "COMPLETED"
+                        if not trigger_courses and five_hist_taken_names:
+                            trigger_courses = list(five_hist_taken_names)
 
+                    # 解析/补全课程真实学分
                     course_credit = tc.get("credit")
-                    if course_credit is None and matched_fajhh and tc.get("courseCode") and info2_fetch_budget > 0:
+                    if course_credit is None and not satisfied_by and matched_fajhh and tc.get("courseCode") and info2_fetch_budget > 0:
                         info2_fetch_budget -= 1
                         fetched_cred = self._fetch_course_credit_from_info2(matched_fajhh, tc["courseCode"])
                         if fetched_cred is not None:
                             tc["credit"] = fetched_cred
                             course_credit = fetched_cred
-
                     if course_credit is None:
                         course_credit = self._infer_default_course_credit(c_name, tc["isRequired"])
 
+                    is_req = tc["isRequired"]
+                    term_str = tc.get("suggestedTerm") or "后续学期"
+
+                    if satisfied_by:
+                        if gid and gs:
+                            gs["omittedCount"] = gs.get("omittedCount", 0) + 1
+                        trigger_text = "、".join(f"《{n}》" for n in trigger_courses[:2])
+                        if len(trigger_courses) > 2:
+                            trigger_text += f" 等{len(trigger_courses)}门"
+
+                        if satisfied_by == "IN_PROGRESS":
+                            if trigger_text and min_cred > 0:
+                                reason = f"在读{trigger_text}，修完即满足最低 {min_cred:g} 学分要求"
+                            elif trigger_text and min_cnt > 0:
+                                reason = f"在读{trigger_text}，修完即满足 {min_cnt} 门要求"
+                            else:
+                                reason = "当前在读课程已覆盖该课组最低要求"
+                        else:
+                            if trigger_text and min_cred > 0:
+                                reason = f"已修{trigger_text}，已满足最低 {min_cred:g} 学分要求"
+                            elif trigger_text and min_cnt > 0:
+                                reason = f"已修{trigger_text}，已满足 {min_cnt} 门要求"
+                            elif is_five_hist:
+                                reason = f"已修{trigger_text}，已满足五史任选 1 门要求" if trigger_text else "已修读其他五史/思政课程，已满足要求"
+                            elif min_cred > 0:
+                                reason = f"课组已达标（通过 {gev.get('effPassedCredits', 0):g} / {min_cred:g} 学分）"
+                            else:
+                                reason = "教务系统已标记该课组达标"
+
+                        satisfied_courses.append({
+                            "id": f"sat-{len(satisfied_courses)}",
+                            "name": c_name,
+                            "courseCode": tc.get("courseCode", ""),
+                            "credit": float(course_credit),
+                            "score": 85.0,
+                            "gradeLevel": "已满足",
+                            "property": "必修" if is_req else "选修",
+                            "isRequired": is_req,
+                            "category": tc["category"],
+                            "groupId": gid,
+                            "groupName": tc.get("groupName", ""),
+                            "groupDisplayName": disp_group_name,
+                            "groupNote": disp_group_name or "已满足课组要求",
+                            "groupMinCredits": min_cred,
+                            "groupMinCount": min_cnt,
+                            "groupEarnedCredits": gev.get("effTotalCredits", 0.0),
+                            "groupEarnedCount": gev.get("effTotalCount", 0),
+                            "isChoiceGroup": True,
+                            "satisfiedBy": satisfied_by,
+                            "satisfiedTriggerCourses": trigger_courses,
+                            "satisfiedReason": reason,
+                            "status": "SATISFIED",
+                            "term": term_str,
+                            "gpa": default_gpa_85,
+                        })
+                        continue
+
+                    # 构造未满足课组的可读提示
                     group_note = ""
                     if is_five_hist:
                         group_note = "五史任选 1 门"
-                    elif is_group_elective and g_meta:
-                        min_cred = float(g_meta.get("minCredits") or 0.0)
-                        min_cnt = int(g_meta.get("minCount") or 0)
-                        if min_cnt > 0:
-                            group_note = f"{g_meta.get('name') or '限选组'}（需修 {min_cnt} 门）"
+                    elif gev.get("isChoiceGroup") and gm:
+                        earned_cred = gev.get("effTotalCredits", 0.0)
+                        earned_cnt = gev.get("effTotalCount", 0)
+                        grp_label = disp_group_name or "限选组"
+                        if min_cnt > 0 and min_cred > 0:
+                            group_note = f"{grp_label}（需 {min_cnt} 门 / {min_cred:g} 学分，已选 {earned_cnt}/{min_cnt}）"
+                        elif min_cnt > 0:
+                            group_note = f"{grp_label}（需修 {min_cnt} 门，已选 {earned_cnt}/{min_cnt}）"
                         elif min_cred > 0:
-                            group_note = f"{g_meta.get('name') or '限选组'}（需修 {min_cred:g} 学分）"
+                            group_note = f"{grp_label}（需修 {min_cred:g} 学分，已修 {earned_cred:g}/{min_cred:g}）"
+                        else:
+                            group_note = grp_label
 
-                    is_req = tc["isRequired"]
                     pending_courses.append({
                         "id": f"pend-{len(pending_courses)}",
                         "name": c_name,
@@ -2737,16 +3390,76 @@ class SCUUrpClient:
                         "property": "必修" if is_req else "选修",
                         "isRequired": is_req,
                         "category": tc["category"],
+                        "groupId": gid,
                         "groupName": tc.get("groupName", ""),
+                        "groupDisplayName": disp_group_name,
                         "groupNote": group_note,
+                        "groupMinCredits": min_cred,
+                        "groupMinCount": min_cnt,
+                        "groupEarnedCredits": gev.get("effTotalCredits", 0.0),
+                        "groupEarnedCount": gev.get("effTotalCount", 0),
+                        "isChoiceGroup": bool(gev.get("isChoiceGroup")),
                         "status": "PENDING",
-                        "term": "后续学期",
+                        "term": term_str,
                         "gpa": default_gpa_85,
+                    })
+
+                # 汇总课组进度清单（跳过纯容器父组和空且无学分要求的组）
+                for gid in all_gids:
+                    gm = group_meta.get(gid, {})
+                    gs = group_stats.get(gid)
+                    gev = group_eval.get(gid, {})
+                    total_c = gs["totalCourses"] if gs else 0
+                    min_c = float(gev.get("minCredits") or 0.0)
+                    min_n = int(gev.get("minCount") or 0)
+                    if gm.get("hasChildGroup") and total_c == 0:
+                        continue
+                    if total_c == 0 and min_c <= 0 and min_n <= 0:
+                        continue
+
+                    eff_passed = gev.get("effPassedCredits", 0.0)
+                    in_prog_cred = round(gs["inProgressCredits"], 2) if gs else 0.0
+                    eff_total = gev.get("effTotalCredits", 0.0)
+                    is_sat = bool(
+                        gev.get("satisfiedBy")
+                        or (min_c > 0 and eff_total >= min_c - 1e-6)
+                        or (min_n > 0 and gev.get("effTotalCount", 0) >= min_n)
+                        or (total_c > 0 and gs and (gs["passedCount"] + gs["inProgressCount"]) >= total_c)
+                    )
+                    sat_by = gev.get("satisfiedBy")
+                    if not sat_by and is_sat:
+                        if min_c > 0 and eff_passed >= min_c - 1e-6:
+                            sat_by = "COMPLETED"
+                        elif total_c > 0 and gs and gs["passedCount"] >= total_c:
+                            sat_by = "COMPLETED"
+                        elif gs and gs["inProgressCount"] > 0:
+                            sat_by = "IN_PROGRESS"
+                        else:
+                            sat_by = "COMPLETED"
+
+                    course_groups.append({
+                        "id": gid,
+                        "name": gm.get("displayName") or gm.get("name") or "",
+                        "fullName": gm.get("fullDisplayName") or gm.get("displayName") or gm.get("name") or "",
+                        "minCredits": min_c,
+                        "passedCredits": eff_passed,
+                        "inProgressCredits": in_prog_cred,
+                        "effectiveCredits": eff_total,
+                        "minCount": min_n,
+                        "passedCount": gev.get("effPassedCount", 0),
+                        "inProgressCount": gs["inProgressCount"] if gs else 0,
+                        "totalCourses": total_c,
+                        "isChoiceGroup": bool(gev.get("isChoiceGroup")),
+                        "isSatisfied": is_sat,
+                        "satisfiedBy": sat_by,
+                        "officialCompleted": bool(gev.get("officialCompleted")),
+                        "omittedCount": gs.get("omittedCount", 0) if gs else 0,
+                        "takenCourseNames": list(gev.get("triggerCourses") or []),
                     })
         except Exception:
             pass
 
-        in_progress_credits = sum(c["credit"] for c in in_progress_courses)
+        in_progress_credits = round(sum(c["credit"] for c in in_progress_courses), 1)
         completed_credits_rounded = round(passed_credit, 1)
 
         return {
@@ -2758,6 +3471,7 @@ class SCUUrpClient:
             "completedCredits": completed_credits_rounded,
             "inProgressCredits": in_progress_credits,
             "pendingCredits": max(0.0, round(required_total_credit - completed_credits_rounded - in_progress_credits, 1)),
+            "dataSource": data_source,
             "baseStats": {
                 "overallAvgScore": base_overall_avg,
                 "overallGpa": base_overall_gpa,
@@ -2770,4 +3484,6 @@ class SCUUrpClient:
             "completedCourses": completed_courses,
             "inProgressCourses": in_progress_courses,
             "pendingCourses": pending_courses,
+            "satisfiedCourses": satisfied_courses,
+            "courseGroups": course_groups,
         }
