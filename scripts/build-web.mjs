@@ -53,11 +53,16 @@ function buildHtmlContent() {
 function prepareStaticAssets() {
   fs.mkdirSync(outDir, { recursive: true })
   fs.writeFileSync(path.join(outDir, 'index.html'), buildHtmlContent(), 'utf-8')
-  for (const iconName of ['icon.png', 'icon.svg']) {
-    const srcPath = path.join(rootDir, iconName)
-    if (fs.existsSync(srcPath)) {
-      fs.copyFileSync(srcPath, path.join(outDir, iconName))
-    }
+  const tauriIconPath = path.join(rootDir, 'src-tauri', 'icons', 'icon.png')
+  const rootIconPngPath = path.join(rootDir, 'icon.png')
+  if (fs.existsSync(tauriIconPath)) {
+    fs.copyFileSync(tauriIconPath, path.join(outDir, 'icon.png'))
+  } else if (fs.existsSync(rootIconPngPath)) {
+    fs.copyFileSync(rootIconPngPath, path.join(outDir, 'icon.png'))
+  }
+  const svgPath = path.join(rootDir, 'icon.svg')
+  if (fs.existsSync(svgPath)) {
+    fs.copyFileSync(svgPath, path.join(outDir, 'icon.svg'))
   }
 }
 
