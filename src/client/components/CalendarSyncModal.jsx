@@ -1,6 +1,17 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react'
 import { apiFetch, downloadWithAuth, formatApiError } from '../api.js'
-import { DownloadIcon, QrCodeIcon, RefreshIcon, InfoIcon, CheckCircleIcon } from '../icons.jsx'
+import {
+  DownloadIcon,
+  QrCodeIcon,
+  RefreshIcon,
+  InfoIcon,
+  CheckCircleIcon,
+  SmartphoneIcon,
+  WifiIcon,
+  TrashIcon,
+  ChevronDownIcon,
+  ChevronUpIcon,
+} from '../icons.jsx'
 import { Modal, ErrorBanner, useToast } from './UiPrimitives.jsx'
 
 const EXAM_ALARM_PRESETS = [
@@ -46,6 +57,28 @@ export function CalendarSyncModal({
   const [countdownSec, setCountdownSec] = useState(0)
   const [switchingIp, setSwitchingIp] = useState(false)
   const [downloading, setDownloading] = useState(false)
+
+  // Android ADB 直写状态
+  const [adbStatusLoading, setAdbStatusLoading] = useState(false)
+  const [adbStatus, setAdbStatus] = useState(null)
+  const [adbInstalling, setAdbInstalling] = useState(false)
+  const [adbError, setAdbError] = useState('')
+  const [selectedSerial, setSelectedSerial] = useState('')
+  const [adbInspecting, setAdbInspecting] = useState(false)
+  const [adbInspectInfo, setAdbInspectInfo] = useState(null)
+  const [selectedCalendarId, setSelectedCalendarId] = useState(1)
+  const [adbForceReminder, setAdbForceReminder] = useState(true)
+  const [adbPreferFallback, setAdbPreferFallback] = useState(false)
+  const [adbSyncing, setAdbSyncing] = useState(false)
+  const [adbResult, setAdbResult] = useState(null)
+  const [adbCleaning, setAdbCleaning] = useState(false)
+  const [confirmCleanup, setConfirmCleanup] = useState(false)
+  const [showWirelessPanel, setShowWirelessPanel] = useState(false)
+  const [wirelessHostPort, setWirelessHostPort] = useState('')
+  const [wirelessPairHostPort, setWirelessPairHostPort] = useState('')
+  const [wirelessPairCode, setWirelessPairCode] = useState('')
+  const [wirelessConnecting, setWirelessConnecting] = useState(false)
+  const [showBrandGuide, setShowBrandGuide] = useState(false)
 
   const activeTokenRef = useRef('')
 
@@ -147,12 +180,233 @@ export function CalendarSyncModal({
   useEffect(() => {
     if (!open) {
       clearCurrentShare()
+      setConfirmCleanup(false)
+      setAdbResult(null)
+      setAdbError('')
       return
     }
     if (activeTab === 'qr' && !activeTokenRef.current) {
       generateLanShare()
     }
   }, [open]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  const inspectAdbDevice = useCallback(async (serial) => {
+    const cleanSerial = (serial || '').trim()
+    if (!cleanSerial) {
+      setAdbInspectInfo(null)
+      return
+    }
+    setAdbInspecting(true)
+    setAdbError('')
+    try {
+      const resp = await apiFetch(`/api/calendar/adb/inspect?serial=${encodeURIComponent(cleanSerial)}`)
+      const data = await resp.json().catch(() => ({}))
+      if (!resp.ok || !data?.success) {
+        throw new Error(formatApiError(data, '探测手机日历权限失败'))
+      }
+      setAdbInspectInfo(data)
+      if (data.defaultCalendarId) {
+        setSelectedCalendarId(Number(data.defaultCalendarId))
+      }
+    } catch (e) {
+      setAdbInspectInfo(null)
+      setAdbError(e.message || '探测手机日历失败')
+    } finally {
+      setAdbInspecting(false)
+    }
+  }, [])
+
+  const loadAdbStatus = useCallback(async () => {
+    setAdbStatusLoading(true)
+    setAdbError('')
+    try {
+      const resp = await apiFetch('/api/calendar/adb/status')
+      const data = await resp.json().catch(() => ({}))
+      if (!resp.ok || !data?.success) {
+        throw new Error(formatApiError(data, '检测 ADB 状态失败'))
+      }
+      setAdbStatus(data)
+      const devs = Array.isArray(data.devices) ? data.devices : []
+      if (devs.length > 0) {
+        setSelectedSerial((prev) => {
+          const stillExists = devs.find((d) => d.serial === prev)
+          if (stillExists) return stillExists.serial
+          const readyDev = devs.find((d) => d.ready)
+          return (readyDev || devs[0]).serial
+        })
+      } else {
+        setSelectedSerial('')
+        setAdbInspectInfo(null)
+      }
+    } catch (e) {
+      setAdbError(e.message || '检测 ADB 状态失败')
+    } finally {
+      setAdbStatusLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (open && activeTab === 'adb') {
+      loadAdbStatus()
+    }
+  }, [open, activeTab, loadAdbStatus])
+
+  const selectedDeviceObj = (adbStatus?.devices || []).find((d) => d.serial === selectedSerial) || null
+
+  useEffect(() => {
+    if (open && activeTab === 'adb' && selectedSerial && selectedDeviceObj?.ready) {
+      inspectAdbDevice(selectedSerial)
+    } else if (!selectedDeviceObj?.ready) {
+      setAdbInspectInfo(null)
+    }
+  }, [open, activeTab, selectedSerial, selectedDeviceObj?.ready, inspectAdbDevice])
+
+  const handleInstallAdb = async () => {
+    setAdbInstalling(true)
+    setAdbError('')
+    try {
+      const resp = await apiFetch('/api/calendar/adb/install', { method: 'POST' })
+      const data = await resp.json().catch(() => ({}))
+      if (!resp.ok || !data?.success) {
+        throw new Error(formatApiError(data, '安装官方 ADB 工具失败'))
+      }
+      setAdbStatus(data)
+      toast.success('官方 ADB 工具已安装就绪')
+      const devs = Array.isArray(data.devices) ? data.devices : []
+      if (devs.length > 0) {
+        const readyDev = devs.find((d) => d.ready) || devs[0]
+        setSelectedSerial(readyDev.serial)
+      }
+    } catch (e) {
+      setAdbError(e.message || '下载 ADB 工具失败')
+      toast.error(e.message || '下载 ADB 工具失败')
+    } finally {
+      setAdbInstalling(false)
+    }
+  }
+
+  const handleConnectWireless = async () => {
+    if (!wirelessHostPort.trim()) {
+      toast.warning('请输入手机无线调试显示的 IP:端口')
+      return
+    }
+    setWirelessConnecting(true)
+    setAdbError('')
+    try {
+      const resp = await apiFetch('/api/calendar/adb/connect', {
+        method: 'POST',
+        body: {
+          hostPort: wirelessHostPort.trim(),
+          pairHostPort: wirelessPairHostPort.trim() || undefined,
+          pairCode: wirelessPairCode.trim() || undefined,
+        },
+      })
+      const data = await resp.json().catch(() => ({}))
+      if (!resp.ok || !data?.success) {
+        throw new Error(formatApiError(data, '无线连接手机失败'))
+      }
+      toast.success(`已连接设备 ${data.connectedTo}`)
+      setShowWirelessPanel(false)
+      setWirelessPairCode('')
+      await loadAdbStatus()
+      if (data.connectedTo) {
+        setSelectedSerial(data.connectedTo)
+      }
+    } catch (e) {
+      setAdbError(e.message || '无线连接失败')
+      toast.error(e.message || '无线连接失败')
+    } finally {
+      setWirelessConnecting(false)
+    }
+  }
+
+  const handleAdbSync = async () => {
+    if (!selectedSerial || !selectedDeviceObj?.ready) {
+      toast.warning('请先连接并授权处于「已就绪」状态的 Android 手机')
+      return
+    }
+    setAdbSyncing(true)
+    setAdbError('')
+    setAdbResult(null)
+    setConfirmCleanup(false)
+    try {
+      const examAlarms = parseAlarmPreset(examAlarmPreset)
+      const payload = isExamsMode
+        ? {
+            serial: selectedSerial,
+            kind: 'exams',
+            examAlarmMinutesList: examAlarms,
+            includePast: includePastExams,
+            calendarId: selectedCalendarId,
+            forceReminder: adbForceReminder,
+            preferFallback: adbPreferFallback,
+          }
+        : {
+            serial: selectedSerial,
+            kind: includeExamsInSchedule ? 'combined' : 'schedule',
+            startDate,
+            alarmMinutes: courseAlarm,
+            overrides,
+            customCourses,
+            includeExams: includeExamsInSchedule,
+            examAlarmMinutesList: examAlarms,
+            includePast: false,
+            calendarId: selectedCalendarId,
+            forceReminder: adbForceReminder,
+            preferFallback: adbPreferFallback,
+          }
+
+      const resp = await apiFetch('/api/calendar/adb/sync', {
+        method: 'POST',
+        body: payload,
+      })
+      const data = await resp.json().catch(() => ({}))
+      if (!resp.ok || !data?.success) {
+        throw new Error(formatApiError(data, '同步到 Android 日历失败'))
+      }
+      setAdbResult(data)
+      toast.success(data.message || 'Android 日历同步成功')
+    } catch (e) {
+      const msg = e.message || '同步到 Android 日历失败'
+      setAdbError(msg)
+      toast.error(msg)
+    } finally {
+      setAdbSyncing(false)
+    }
+  }
+
+  const handleAdbCleanup = async () => {
+    if (!selectedSerial || !selectedDeviceObj?.ready) {
+      toast.warning('请先连接已就绪的 Android 手机')
+      return
+    }
+    if (!confirmCleanup) {
+      setConfirmCleanup(true)
+      return
+    }
+    setAdbCleaning(true)
+    setAdbError('')
+    setAdbResult(null)
+    try {
+      const scope = isExamsMode ? 'exams' : includeExamsInSchedule ? 'all' : 'schedule'
+      const resp = await apiFetch('/api/calendar/adb/cleanup', {
+        method: 'POST',
+        body: { serial: selectedSerial, scope },
+      })
+      const data = await resp.json().catch(() => ({}))
+      if (!resp.ok || !data?.success) {
+        throw new Error(formatApiError(data, '清理旧日程失败'))
+      }
+      setConfirmCleanup(false)
+      setAdbResult(data)
+      toast.success(data.message || '已清理历史同步日程')
+    } catch (e) {
+      setAdbError(e.message || '清理旧日程失败')
+      toast.error(e.message || '清理旧日程失败')
+    } finally {
+      setAdbCleaning(false)
+    }
+  }
 
   useEffect(() => {
     return () => {
@@ -388,8 +642,8 @@ export function CalendarSyncModal({
       open={open}
       onClose={onClose}
       title={isExamsMode ? '同步考试日程到手机日历' : '同步课表到手机日历'}
-      subtitle="零门槛手机扫码直导 · 同样支持下载标准 .ics 文件"
-      maxWidth={540}
+      subtitle="支持手机扫码直导、下载 .ics 与 Android 有线/无线 ADB 一键直写"
+      maxWidth={560}
     >
       <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
         {/* 同步方式切换 */}
@@ -397,7 +651,7 @@ export function CalendarSyncModal({
           <button
             type="button"
             className={`scu-seg-btn ${activeTab === 'qr' ? 'is-active' : ''}`}
-            style={{ flex: 1, justifyContent: 'center', display: 'inline-flex', alignItems: 'center', gap: 6 }}
+            style={{ flex: 1, justifyContent: 'center', display: 'inline-flex', alignItems: 'center', gap: 5 }}
             onClick={() => {
               setActiveTab('qr')
               if (!shareData && !shareLoading) {
@@ -405,15 +659,23 @@ export function CalendarSyncModal({
               }
             }}
           >
-            <QrCodeIcon size={14} /> 手机扫码直导（推荐）
+            <QrCodeIcon size={13.5} /> 扫码直导（推荐）
           </button>
           <button
             type="button"
             className={`scu-seg-btn ${activeTab === 'file' ? 'is-active' : ''}`}
-            style={{ flex: 1, justifyContent: 'center', display: 'inline-flex', alignItems: 'center', gap: 6 }}
+            style={{ flex: 1, justifyContent: 'center', display: 'inline-flex', alignItems: 'center', gap: 5 }}
             onClick={() => setActiveTab('file')}
           >
-            <DownloadIcon size={14} /> 下载 .ics 文件
+            <DownloadIcon size={13.5} /> 下载 .ics
+          </button>
+          <button
+            type="button"
+            className={`scu-seg-btn ${activeTab === 'adb' ? 'is-active' : ''}`}
+            style={{ flex: 1, justifyContent: 'center', display: 'inline-flex', alignItems: 'center', gap: 5 }}
+            onClick={() => setActiveTab('adb')}
+          >
+            <SmartphoneIcon size={13.5} /> Android 直写
           </button>
         </div>
 
@@ -520,7 +782,7 @@ export function CalendarSyncModal({
               </button>
             )}
           </div>
-        ) : (
+        ) : activeTab === 'file' ? (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             <button
               type="button"
@@ -535,23 +797,279 @@ export function CalendarSyncModal({
               下载后可通过微信文件传输助手 / AirDrop 发送到手机，或直接导入系统日历应用。
             </div>
           </div>
-        )}
+        ) : (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 11 }}>
+            <ErrorBanner message={adbError} onRetry={loadAdbStatus} />
 
-        {/* 第二期预告 */}
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: 6,
-            paddingTop: 8,
-            borderTop: '1px solid var(--scu-border-subtle)',
-            fontSize: 11.5,
-            color: 'var(--scu-text-tertiary)',
-          }}
-        >
-          <InfoIcon size={12} />
-          <span>进阶模式：Android 有线/无线 ADB 一键直写（含强响铃提醒）将在下一阶段上线</span>
-        </div>
+            {/* ADB 工具状态与设备选择 */}
+            <div
+              className="scu-card--flat"
+              style={{ padding: '12px 14px', borderRadius: 'var(--scu-radius-lg)', display: 'flex', flexDirection: 'column', gap: 10 }}
+            >
+              {adbStatusLoading && !adbStatus ? (
+                <div style={{ fontSize: 12.5, color: 'var(--scu-text-sub)' }}>正在探测本机 ADB 工具与已连接设备...</div>
+              ) : adbStatus && !adbStatus.available ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 9 }}>
+                  <div style={{ fontSize: 12.5, color: 'var(--scu-text)', lineHeight: 1.55 }}>
+                    当前电脑未安装 <code style={{ fontFamily: 'var(--scu-font-mono)' }}>adb</code> 工具。你可以一键下载 Google 官方 Platform-Tools 到插件本地数据目录（约 6 MB），无需安装 Android Studio。
+                  </div>
+                  <button
+                    type="button"
+                    className="scu-btn scu-btn--primary scu-btn--sm"
+                    onClick={handleInstallAdb}
+                    disabled={adbInstalling}
+                  >
+                    <DownloadIcon size={13} />
+                    {adbInstalling ? '正在下载并配置 ADB 工具...' : '一键下载官方 ADB 工具 (~6 MB)'}
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <span className="scu-badge scu-badge--green">ADB 已就绪</span>
+                      {adbStatus?.version && (
+                        <span className="scu-num" style={{ fontSize: 11, color: 'var(--scu-text-tertiary)' }}>
+                          {adbStatus.version}
+                        </span>
+                      )}
+                    </div>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <button
+                        type="button"
+                        className="scu-btn scu-btn--ghost scu-btn--sm"
+                        onClick={() => setShowWirelessPanel((v) => !v)}
+                      >
+                        <WifiIcon size={12} /> 无线连接
+                      </button>
+                      <button
+                        type="button"
+                        className="scu-btn scu-btn--sm"
+                        onClick={loadAdbStatus}
+                        disabled={adbStatusLoading}
+                      >
+                        <RefreshIcon size={12} className={adbStatusLoading ? 'scu-spin' : ''} /> 刷新设备
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* 无线调试折叠面板 */}
+                  {showWirelessPanel && (
+                    <div
+                      style={{
+                        padding: '10px',
+                        borderRadius: 'var(--scu-radius-md)',
+                        border: '1px solid var(--scu-border)',
+                        background: 'var(--scu-surface-elevated)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 8,
+                      }}
+                    >
+                      <div style={{ fontSize: 12, fontWeight: 600 }}>Android 11+ 无线调试连接</div>
+                      <div style={{ display: 'grid', gridTemplateColumns: '1fr', gap: 6 }}>
+                        <input
+                          type="text"
+                          className="scu-input scu-num"
+                          placeholder="连接 IP:端口（如 192.168.1.50:39845）"
+                          value={wirelessHostPort}
+                          onChange={(e) => setWirelessHostPort(e.target.value)}
+                        />
+                        <div style={{ display: 'grid', gridTemplateColumns: '1.3fr 1fr', gap: 6 }}>
+                          <input
+                            type="text"
+                            className="scu-input scu-num"
+                            placeholder="首次配对 IP:端口（已配对可留空）"
+                            value={wirelessPairHostPort}
+                            onChange={(e) => setWirelessPairHostPort(e.target.value)}
+                          />
+                          <input
+                            type="text"
+                            className="scu-input scu-num"
+                            placeholder="6位配对码（选填）"
+                            value={wirelessPairCode}
+                            onChange={(e) => setWirelessPairCode(e.target.value)}
+                          />
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+                        <button type="button" className="scu-btn scu-btn--ghost scu-btn--sm" onClick={() => setShowWirelessPanel(false)}>
+                          收起
+                        </button>
+                        <button
+                          type="button"
+                          className="scu-btn scu-btn--primary scu-btn--sm"
+                          onClick={handleConnectWireless}
+                          disabled={wirelessConnecting}
+                        >
+                          {wirelessConnecting ? '连接中...' : '连接手机'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* 设备列表选择 */}
+                  {(adbStatus?.devices || []).length === 0 ? (
+                    <div className="scu-alert scu-alert--warn" style={{ fontSize: 12, padding: '8px 10px' }}>
+                      未检测到 Android 手机。请用数据线连接并开启「USB 调试」，或点击右上角「无线连接」输入手机无线调试地址。
+                    </div>
+                  ) : (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                      <div>
+                        <label style={{ display: 'block', fontSize: 11.5, color: 'var(--scu-text-sub)', marginBottom: 4 }}>
+                          目标 Android 设备
+                        </label>
+                        <select
+                          className="scu-select scu-num"
+                          value={selectedSerial}
+                          onChange={(e) => {
+                            setSelectedSerial(e.target.value)
+                            setAdbResult(null)
+                            setConfirmCleanup(false)
+                          }}
+                        >
+                          {(adbStatus?.devices || []).map((dev) => (
+                            <option key={dev.serial} value={dev.serial}>
+                              {dev.displayName} [{dev.serial}] — {dev.statusLabel}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      {selectedDeviceObj && !selectedDeviceObj.ready && (
+                        <div className="scu-alert scu-alert--warn" style={{ fontSize: 12, padding: '8px 10px' }}>
+                          当前设备状态：{selectedDeviceObj.statusLabel}。请在手机屏幕上勾选「一律允许使用这台计算机进行调试」并点确定，再点「刷新设备」。
+                        </div>
+                      )}
+
+                      {selectedDeviceObj?.ready && (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+                          {adbInspecting ? (
+                            <div style={{ fontSize: 12, color: 'var(--scu-text-sub)' }}>正在探测手机日历账户与提醒支持情况...</div>
+                          ) : adbInspectInfo ? (
+                            <>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                                <span className={`scu-badge ${adbInspectInfo.canDirectWrite ? 'scu-badge--green' : 'scu-badge--amber'}`}>
+                                  {adbInspectInfo.canDirectWrite ? '支持直写系统日历' : '兼容推送 .ics 模式'}
+                                </span>
+                                {adbInspectInfo.supportsForceReminder && (
+                                  <span className="scu-badge scu-badge--blue">支持 ColorOS 强响铃</span>
+                                )}
+                              </div>
+                              <div style={{ fontSize: 11.5, color: 'var(--scu-text-sub)', lineHeight: 1.5 }}>
+                                {adbInspectInfo.note}
+                              </div>
+                              {adbInspectInfo.canDirectWrite && Array.isArray(adbInspectInfo.calendars) && adbInspectInfo.calendars.length > 0 && (
+                                <div>
+                                  <label style={{ display: 'block', fontSize: 11.5, color: 'var(--scu-text-sub)', marginBottom: 4 }}>
+                                    写入目标日历账户
+                                  </label>
+                                  <select
+                                    className="scu-select"
+                                    value={selectedCalendarId}
+                                    onChange={(e) => setSelectedCalendarId(Number(e.target.value))}
+                                    style={{ fontSize: 12 }}
+                                  >
+                                    {adbInspectInfo.calendars.map((cal) => (
+                                      <option key={cal.id} value={cal.id}>
+                                        #{cal.id} {cal.displayName || cal.accountName} ({cal.accountName})
+                                      </option>
+                                    ))}
+                                  </select>
+                                </div>
+                              )}
+                            </>
+                          ) : null}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+
+            {/* 写入选项 */}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, color: 'var(--scu-text)', cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={adbForceReminder}
+                  onChange={(e) => setAdbForceReminder(e.target.checked)}
+                />
+                <span>开启强响铃提醒（适配 OPPO / realme / 一加 ColorOS 私有响铃字段）</span>
+              </label>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, color: 'var(--scu-text-sub)', cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={adbPreferFallback}
+                  onChange={(e) => setAdbPreferFallback(e.target.checked)}
+                />
+                <span>强制使用兼容模式（仅推送 .ics 并拉起系统日历导入确认页）</span>
+              </label>
+            </div>
+
+            {/* 操作按钮组 */}
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="scu-btn scu-btn--primary"
+                style={{ flex: 1, minWidth: 180 }}
+                onClick={handleAdbSync}
+                disabled={adbSyncing || adbCleaning || !selectedDeviceObj?.ready}
+              >
+                <SmartphoneIcon size={14} />
+                {adbSyncing ? '正在同步到手机...' : '一键直写到 Android 日历'}
+              </button>
+              <button
+                type="button"
+                className={`scu-btn ${confirmCleanup ? 'scu-btn--danger' : 'scu-btn--ghost'}`}
+                onClick={handleAdbCleanup}
+                disabled={adbSyncing || adbCleaning || !selectedDeviceObj?.ready}
+                title="仅删除带有 [SCU-URP同步] 标签的旧日程，不触碰个人日程"
+              >
+                <TrashIcon size={13} />
+                {adbCleaning ? '清理中...' : confirmCleanup ? '再次点击确认清理' : '清理旧日程'}
+              </button>
+            </div>
+
+            {adbResult && (
+              <div className="scu-alert scu-alert--success" style={{ fontSize: 12, lineHeight: 1.55 }}>
+                {adbResult.message}
+              </div>
+            )}
+
+            {/* 常见品牌避坑折叠指引 */}
+            <div>
+              <button
+                type="button"
+                className="scu-btn scu-btn--ghost scu-btn--sm"
+                style={{ padding: '4px 6px', fontSize: 11.5 }}
+                onClick={() => setShowBrandGuide((v) => !v)}
+              >
+                <InfoIcon size={12} />
+                <span>常见国产手机开启 USB 调试 3 步指引</span>
+                {showBrandGuide ? <ChevronUpIcon size={12} /> : <ChevronDownIcon size={12} />}
+              </button>
+              {showBrandGuide && (
+                <div
+                  className="scu-card--flat"
+                  style={{
+                    marginTop: 6,
+                    padding: '10px 12px',
+                    borderRadius: 'var(--scu-radius-md)',
+                    fontSize: 11.5,
+                    color: 'var(--scu-text-sub)',
+                    lineHeight: 1.65,
+                  }}
+                >
+                  <div>• <strong style={{ color: 'var(--scu-text)' }}>开启开发者模式</strong>：设置 → 关于手机 → 连续点击「版本号 / OS 版本」7 次，返回进入「开发者选项」打开「USB 调试」（或「无线调试」）。</div>
+                  <div>• <strong style={{ color: 'var(--scu-text)' }}>小米 / Redmi</strong>：需同时开启「USB 调试（安全设置）」，否则无法通过电脑权限校验。</div>
+                  <div>• <strong style={{ color: 'var(--scu-text)' }}>OPPO / 一加 / realme</strong>：直写会自动注入 <code style={{ fontFamily: 'var(--scu-font-mono)' }}>force_reminder=1</code> 实现响铃提醒；部分机型若系统禁止 Shell 写日历，会自动降级推送 <code style={{ fontFamily: 'var(--scu-font-mono)' }}>.ics</code> 并拉起导入页。</div>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
       </div>
     </Modal>
   )

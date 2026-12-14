@@ -93,3 +93,4 @@ export const InfoIcon = createIcon([], [{ cx: 12, cy: 12, r: 10 }], [{ x1: 12, y
 export const TerminalIcon = createIcon(['M4 17l6-6-6-6'], [], [{ x1: 12, y1: 19, x2: 20, y2: 19 }])
 export const AwardIcon = createIcon(['M12 15a7 7 0 1 0 0-14 7 7 0 0 0 0 14z', 'M8.21 13.89L7 23l5-3 5 3-1.21-9.12'])
 export const TrendingUpIcon = createIcon(['M23 6l-9.5 9.5-5-5L1 18'], [], [{ x1: 17, y1: 6, x2: 23, y2: 6 }, { x1: 23, y1: 6, x2: 23, y2: 12 }])
+export const SmartphoneIcon = createIcon([], [], [{ x1: 12, y1: 18, x2: 12.01, y2: 18 }], [{ x: 5, y: 2, w: 14, h: 20, rx: 2 }])

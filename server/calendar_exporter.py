@@ -55,6 +55,81 @@ _RE_WEEK_NUM = re.compile(r"\b(\d+)\b")
 _RE_UID_CLEAN = re.compile(r"[^A-Za-z0-9._-]")
 _RE_EXAM_DATE = re.compile(r"(\d{4})\s*[-/年.]\s*(\d{1,2})\s*[-/月.]\s*(\d{1,2})(?:日)?")
 _RE_EXAM_TIME = re.compile(r"(?<!\d)(\d{1,2})\s*[:：]\s*(\d{2})(?:\s*[:：]\s*(\d{2}))?(?!\d)")
+_SHANGHAI_TZ = datetime.timezone(datetime.timedelta(hours=8))
+
+
+def _to_shanghai_epoch_ms(dt: datetime.datetime) -> int:
+    """将本地无时区（或带时区）的 Asia/Shanghai 时间转换为毫秒级 Unix 时间戳"""
+    aware = dt.replace(tzinfo=_SHANGHAI_TZ) if dt.tzinfo is None else dt.astimezone(_SHANGHAI_TZ)
+    return int(aware.timestamp() * 1000)
+
+
+def _resolve_start_monday(start_monday_str: str) -> datetime.date:
+    try:
+        return datetime.date.fromisoformat(start_monday_str)
+    except ValueError:
+        return datetime.datetime.strptime(start_monday_str, "%Y-%m-%d").date()
+
+
+def _resolve_schedule_slot(s: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """统一解析单条排课记录的星期、节次、校区作息时钟、地点与周次"""
+    if not isinstance(s, dict):
+        return None
+    try:
+        day = int(s.get("day") or 0)
+        start_sess = int(s.get("startSession") or 0)
+        cont_sess = int(s.get("continuingSessions") or 2)
+    except (TypeError, ValueError):
+        return None
+    if day < 1 or day > 7:
+        return None
+    end_sess = min(12, max(start_sess, start_sess + cont_sess - 1))
+
+    campus = str(s.get("campus") or "")
+    building = str(s.get("building") or "")
+    classroom = str(s.get("classroom") or "")
+    location_str = " ".join(p for p in (campus, building, classroom) if p) if (campus or building or classroom) else "四川大学"
+
+    is_wj_hx = ("望江" in campus) or ("华西" in campus) or ("望江" in building) or ("华西" in building)
+    session_times_table = SCU_SESSION_TIMES_WANGJIANG_HUAXI if is_wj_hx else SCU_SESSION_TIMES_JIANGAN
+    if start_sess not in session_times_table:
+        return None
+
+    compact_table = _COMPACT_WJ_HX if is_wj_hx else _COMPACT_JA
+    start_clock = session_times_table[start_sess][0]
+    end_clock = session_times_table.get(end_sess, session_times_table[start_sess])[1]
+    start_hms = compact_table[start_sess][0]
+    end_hms = compact_table.get(end_sess, compact_table[start_sess])[1]
+
+    raw_weeks = s.get("weeks")
+    if isinstance(raw_weeks, (list, tuple)) and raw_weeks:
+        weeks = [
+            int(w)
+            for w in raw_weeks
+            if (isinstance(w, int) and w >= 1)
+            or (isinstance(w, (float, str)) and str(w).isdigit() and int(w) >= 1)
+        ]
+    elif s.get("weekDescription"):
+        weeks = list(_parse_week_description(str(s.get("weekDescription"))))
+    else:
+        weeks = []
+
+    if not weeks:
+        return None
+
+    week_desc = str(s.get("weekDescription") or f"{weeks[0]}~{weeks[-1]}周")
+    return {
+        "day": day,
+        "start_sess": start_sess,
+        "end_sess": end_sess,
+        "location_str": location_str,
+        "start_clock": start_clock,
+        "end_clock": end_clock,
+        "start_hms": start_hms,
+        "end_hms": end_hms,
+        "weeks": weeks,
+        "week_desc": week_desc,
+    }
 _ICS_ESCAPE_TABLE = str.maketrans({
     "\\": "\\\\",
     ";": "\\;",
@@ -251,54 +326,20 @@ def generate_ics(
         uid_course_prefix = f"scu-{semester_id}-{uid_code}-{course_idx}"
 
         for sched_idx, s in enumerate((c.get("schedules") or ()), 1):
-            if not isinstance(s, dict):
-                continue
-            try:
-                day = int(s.get("day") or 0)
-                start_sess = int(s.get("startSession") or 0)
-                cont_sess = int(s.get("continuingSessions") or 2)
-            except (TypeError, ValueError):
-                continue
-            if day < 1 or day > 7:
-                continue
-            end_sess = min(12, max(start_sess, start_sess + cont_sess - 1))
-
-            campus = str(s.get("campus") or "")
-            building = str(s.get("building") or "")
-            classroom = str(s.get("classroom") or "")
-            if campus or building or classroom:
-                location_str = " ".join(p for p in (campus, building, classroom) if p)
-            else:
-                location_str = "四川大学"
-
-            is_wj_hx = ("望江" in campus) or ("华西" in campus) or ("望江" in building) or ("华西" in building)
-            session_times_table = SCU_SESSION_TIMES_WANGJIANG_HUAXI if is_wj_hx else SCU_SESSION_TIMES_JIANGAN
-            if start_sess not in session_times_table:
+            slot = _resolve_schedule_slot(s)
+            if not slot:
                 continue
 
-            compact_table = _COMPACT_WJ_HX if is_wj_hx else _COMPACT_JA
-            start_clock = session_times_table[start_sess][0]
-            end_clock = session_times_table.get(end_sess, session_times_table[start_sess])[1]
-            start_hms = compact_table[start_sess][0]
-            end_hms = compact_table.get(end_sess, compact_table[start_sess])[1]
-
-            raw_weeks = s.get("weeks")
-            if isinstance(raw_weeks, (list, tuple)) and raw_weeks:
-                weeks = [
-                    int(w)
-                    for w in raw_weeks
-                    if (isinstance(w, int) and w >= 1)
-                    or (isinstance(w, (float, str)) and str(w).isdigit() and int(w) >= 1)
-                ]
-            elif s.get("weekDescription"):
-                weeks = _parse_week_description(str(s.get("weekDescription")))
-            else:
-                weeks = ()
-
-            if not weeks:
-                continue
-
-            week_desc = str(s.get("weekDescription") or (f"{weeks[0]}~{weeks[-1]}周" if weeks else "全周"))
+            day = slot["day"]
+            start_sess = slot["start_sess"]
+            end_sess = slot["end_sess"]
+            location_str = slot["location_str"]
+            start_clock = slot["start_clock"]
+            end_clock = slot["end_clock"]
+            start_hms = slot["start_hms"]
+            end_hms = slot["end_hms"]
+            weeks = slot["weeks"]
+            week_desc = slot["week_desc"]
             escaped_loc = _escape_ics_text(location_str)
             location_line = f"LOCATION:{escaped_loc}"
             escaped_week_desc = _escape_ics_text(week_desc)
@@ -604,3 +645,147 @@ def append_vevents_to_ics(
     prefix = text[:idx].rstrip("\r\n")
     suffix = text[idx:]
     return f"{prefix}\r\n{extra_block}\r\n{suffix}"
+
+
+def _resolve_exam_entry(
+    exam: Dict[str, Any],
+    include_past: bool,
+    ref_now: datetime.datetime,
+) -> Optional[Dict[str, Any]]:
+    """解析单条考试记录为规范事件字段，无法解析或已结束(且未开启include_past)返回 None"""
+    if not isinstance(exam, dict):
+        return None
+    exam_time_raw = str(exam.get("examTime") or "").strip()
+    parsed = parse_exam_time_range(exam_time_raw)
+    if not parsed:
+        return None
+    start_dt, end_dt = parsed
+    if not include_past and end_dt < ref_now:
+        return None
+
+    course_name = str(exam.get("courseName") or "未命名考试").strip() or "未命名考试"
+    location = str(exam.get("location") or "").strip() or "四川大学"
+    seat = str(exam.get("seatNumber") or "").strip()
+    seat_valid = bool(seat and seat not in ("待公布", "现场公布", "见现场", "待定", "-"))
+    exam_name = str(exam.get("examName") or "").strip()
+    exam_tip = str(exam.get("examTip") or "").strip()
+
+    title = f"【考试】{course_name}（座号 {seat}）" if seat_valid else f"【考试】{course_name}"
+    display_time = exam_time_raw or f"{start_dt:%Y-%m-%d %H:%M}~{end_dt:%H:%M}"
+    desc_parts = [f"考试科目: {course_name}"]
+    if exam_name:
+        desc_parts.append(f"考试类别: {exam_name}")
+    desc_parts.extend([
+        f"考试时间: {display_time}",
+        f"考场地点: {location}",
+        f"座位号: {seat or '现场公布'}",
+    ])
+    if exam_tip and exam_tip not in ("无", "暂无", "-"):
+        desc_parts.append(f"考试提示: {exam_tip}")
+    desc_parts.append("考前清单: 请携带身份证、学生证/一卡通及必要考试文具，提前到达考场。")
+
+    return {
+        "course_name": course_name,
+        "location": location,
+        "seat": seat,
+        "seat_valid": seat_valid,
+        "title": title,
+        "description": "\n".join(desc_parts),
+        "start_dt": start_dt,
+        "end_dt": end_dt,
+    }
+
+
+def collect_schedule_events(
+    schedule_data: Dict[str, Any],
+    start_monday_str: str = "2026-08-31",
+    alarm_minutes: int = 15,
+) -> List[Dict[str, Any]]:
+    """将课表数据提取为结构化日程事件列表（供 Android Calendar Provider 直写使用）"""
+    start_monday = _resolve_start_monday(start_monday_str)
+    base_ordinal = start_monday.toordinal()
+    alarm_min = max(0, int(alarm_minutes))
+    alarms = [alarm_min] if alarm_min > 0 else []
+
+    events: List[Dict[str, Any]] = []
+    fromordinal = datetime.date.fromordinal
+
+    for c in (schedule_data or {}).get("courses", []):
+        name = str(c.get("name") or "未命名课程").strip() or "未命名课程"
+        teacher = str(c.get("teacher") or "").strip() or "待公布"
+        prop = str(c.get("property") or "").strip()
+        credit = c.get("credit", 0.0)
+        user_note = str(c.get("userNote") or c.get("note") or "").strip()
+
+        for s in (c.get("schedules") or ()):
+            slot = _resolve_schedule_slot(s)
+            if not slot:
+                continue
+            day = slot["day"]
+            start_sess = slot["start_sess"]
+            end_sess = slot["end_sess"]
+            location_str = slot["location_str"]
+            start_clock = slot["start_clock"]
+            end_clock = slot["end_clock"]
+            week_desc = slot["week_desc"]
+
+            sh, sm = map(int, start_clock.split(":"))
+            eh, em = map(int, end_clock.split(":"))
+            start_t = datetime.time(sh, sm)
+            end_t = datetime.time(eh, em)
+            day_offset = day - 1
+
+            for w in slot["weeks"]:
+                d = fromordinal(base_ordinal + (w - 1) * 7 + day_offset)
+                start_dt = datetime.datetime.combine(d, start_t)
+                end_dt = datetime.datetime.combine(d, end_t)
+                desc_lines = [
+                    f"课程名称: {name}",
+                    f"授课教师: {teacher}",
+                    f"课程性质: {prop} · {credit}学分",
+                    f"节次安排: 第 {start_sess}~{end_sess} 节 ({start_clock}~{end_clock})",
+                    f"教学周次: 第 {w} 周 (全学期: {week_desc})",
+                ]
+                if user_note:
+                    desc_lines.append(f"备注: {user_note}")
+                events.append({
+                    "title": name,
+                    "location": location_str,
+                    "description": "\n".join(desc_lines),
+                    "startMs": _to_shanghai_epoch_ms(start_dt),
+                    "endMs": _to_shanghai_epoch_ms(end_dt),
+                    "alarms": list(alarms),
+                    "category": "schedule",
+                })
+
+    return events
+
+
+def collect_exam_events(
+    exams: List[Dict[str, Any]],
+    alarm_minutes_list: Any = (1440, 60),
+    include_past: bool = False,
+    now_dt: Optional[datetime.datetime] = None,
+) -> Tuple[List[Dict[str, Any]], int]:
+    """将考试列表提取为结构化日程事件列表，返回 (events, skipped_count)"""
+    alarms = _normalize_alarm_minutes_list(alarm_minutes_list)
+    ref_now = now_dt or datetime.datetime.now()
+    events: List[Dict[str, Any]] = []
+    skipped_count = 0
+
+    for exam in (exams or ()):
+        entry = _resolve_exam_entry(exam, include_past=include_past, ref_now=ref_now)
+        if not entry:
+            skipped_count += 1
+            continue
+        events.append({
+            "title": entry["title"],
+            "location": entry["location"],
+            "description": entry["description"],
+            "startMs": _to_shanghai_epoch_ms(entry["start_dt"]),
+            "endMs": _to_shanghai_epoch_ms(entry["end_dt"]),
+            "alarms": list(alarms),
+            "category": "exams",
+        })
+
+    return events, skipped_count

@@ -16,9 +16,19 @@ from calendar_exporter import (
     _normalize_alarm_minutes_list,
     append_vevents_to_ics,
     build_exam_vevent_lines,
+    collect_exam_events,
+    collect_schedule_events,
     generate_exams_ics,
     generate_ics,
     merge_schedule_with_customizations,
+)
+from android_calendar_sync import (
+    adb_pair_and_connect,
+    cleanup_synced_events,
+    download_platform_tools,
+    get_adb_status,
+    inspect_device_calendar,
+    sync_events_to_android,
 )
 from lan_calendar_share import lan_share_manager
 
@@ -76,6 +86,32 @@ class CustomExamUpsertRequest(BaseModel):
     location: Optional[str] = ""
     seatNumber: Optional[str] = ""
     examTip: Optional[str] = ""
+
+
+class AdbConnectRequest(BaseModel):
+    hostPort: str
+    pairHostPort: Optional[str] = None
+    pairCode: Optional[str] = None
+
+
+class AdbCalendarSyncRequest(BaseModel):
+    serial: str
+    kind: str = "schedule"
+    startDate: Optional[str] = None
+    alarmMinutes: int = 15
+    overrides: Optional[Dict[str, Any]] = None
+    customCourses: Optional[List[Dict[str, Any]]] = None
+    includeExams: bool = False
+    examAlarmMinutesList: Optional[List[int]] = None
+    includePast: bool = False
+    calendarId: Optional[int] = None
+    forceReminder: bool = True
+    preferFallback: bool = False
+
+
+class AdbCalendarCleanupRequest(BaseModel):
+    serial: str
+    scope: str = "all"
 
 
 def _get_cached_or_fetch_schedule(refresh: bool = False) -> Dict[str, Any]:
@@ -646,6 +682,167 @@ def revoke_calendar_lan_share(token: str):
     """主动销毁局域网临时分享会话"""
     removed = lan_share_manager.revoke_share(token)
     return {"success": True, "revoked": removed}
+
+
+# ================== Android 有线/无线 ADB 日历一键直写 ==================
+
+@router.get("/api/calendar/adb/status")
+def get_adb_calendar_status():
+    """探测本机 ADB 工具可用性及已连接的 Android 设备状态"""
+    try:
+        return {"success": True, **get_adb_status()}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"检测 ADB 状态失败: {str(e)}")
+
+
+@router.post("/api/calendar/adb/install")
+def install_adb_platform_tools():
+    """从官方源按需下载并解压 Android Platform-Tools 到插件本地数据目录"""
+    try:
+        return download_platform_tools()
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"安装 ADB 工具失败: {str(e)}")
+
+
+@router.post("/api/calendar/adb/connect")
+def connect_adb_wireless_device(req: AdbConnectRequest):
+    """通过无线调试 IP:端口（及可选首次 6 位配对码）连接 Android 手机"""
+    try:
+        return adb_pair_and_connect(
+            host_port=req.hostPort,
+            pair_host_port=req.pairHostPort or "",
+            pair_code=req.pairCode or "",
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/api/calendar/adb/inspect")
+def inspect_adb_device_calendar(serial: str = Query(..., description="Android 设备序列号")):
+    """探测目标 Android 设备的可写日历账户与 ColorOS 强响铃字段支持情况"""
+    try:
+        return inspect_device_calendar(serial)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"探测手机日历权限失败: {str(e)}")
+
+
+def _resolve_exams_list_for_sync() -> List[Dict[str, Any]]:
+    official_data = _get_cached_or_fetch_exams(refresh=False)
+    merged_data = _merge_official_and_custom_exams(official_data)
+    if merged_data.get("quizRequired"):
+        exams = merged_data.get("customExams") or []
+        if not exams:
+            raise HTTPException(status_code=409, detail="请先完成考风考纪测试解锁考试安排，或先手动添加自主考试后再同步")
+        return exams
+    return merged_data.get("exams") or []
+
+
+@router.post("/api/calendar/adb/sync")
+def sync_calendar_via_adb(req: AdbCalendarSyncRequest):
+    """一键将课表 / 考试 / 合并日程直写到 Android 系统日历（受限机型自动降级推送 .ics）"""
+    state.ensure_authenticated()
+    kind = (req.kind or "schedule").strip().lower()
+    if kind not in ("schedule", "exams", "combined"):
+        raise HTTPException(status_code=400, detail=f"不支持的同步类型: {req.kind}")
+
+    try:
+        if kind == "exams":
+            exams_list = _resolve_exams_list_for_sync()
+            exam_alarms = req.examAlarmMinutesList if req.examAlarmMinutesList is not None else [1440, 60]
+            events, skipped_cnt = collect_exam_events(
+                exams=exams_list,
+                alarm_minutes_list=exam_alarms,
+                include_past=req.includePast,
+            )
+            if not events:
+                raise HTTPException(status_code=400, detail="当前没有可同步的有效考试日程（可能均已结束或时间待定）")
+            ics_text, _, _, _ = _build_exams_ics_bundle(
+                alarm_minutes_list=exam_alarms,
+                alarm_minutes=None,
+                include_past=req.includePast,
+            )
+            res = sync_events_to_android(
+                serial=req.serial,
+                events=events,
+                ics_text=ics_text,
+                filename="scu_exams.ics",
+                calendar_id=req.calendarId,
+                force_reminder=req.forceReminder,
+                prefer_fallback=req.preferFallback,
+            )
+            res["skippedPastOrUndated"] = skipped_cnt
+            return res
+
+        schedule_data = _get_cached_or_fetch_schedule(refresh=False)
+        include_exams = (kind == "combined") or bool(req.includeExams)
+        ics_text, _, actual_start_date, included_exam_count = _build_schedule_ics_bundle(
+            schedule_data=schedule_data,
+            start_date=req.startDate,
+            alarm_minutes=req.alarmMinutes,
+            overrides=req.overrides,
+            custom_courses=req.customCourses,
+            include_exams=include_exams,
+            exam_alarm_minutes_list=req.examAlarmMinutesList,
+            include_past_exams=req.includePast,
+        )
+        final_schedule = (
+            merge_schedule_with_customizations(schedule_data, overrides=req.overrides, custom_courses=req.customCourses)
+            if (req.overrides or req.customCourses)
+            else schedule_data
+        )
+        events = collect_schedule_events(
+            final_schedule,
+            start_monday_str=actual_start_date,
+            alarm_minutes=req.alarmMinutes,
+        )
+
+        if include_exams:
+            try:
+                exams_list = _resolve_exams_list_for_sync()
+                exam_alarms = req.examAlarmMinutesList if req.examAlarmMinutesList is not None else [1440, 60]
+                exam_events, _ = collect_exam_events(
+                    exams=exams_list,
+                    alarm_minutes_list=exam_alarms,
+                    include_past=req.includePast,
+                )
+                events.extend(exam_events)
+            except Exception:
+                pass
+
+        if not events:
+            raise HTTPException(status_code=400, detail="当前没有可同步的课表或考试日程")
+
+        fname = f"scu_schedule_exams_{actual_start_date}.ics" if included_exam_count > 0 else f"scu_schedule_{actual_start_date}.ics"
+        return sync_events_to_android(
+            serial=req.serial,
+            events=events,
+            ics_text=ics_text,
+            filename=fname,
+            calendar_id=req.calendarId,
+            force_reminder=req.forceReminder,
+            prefer_fallback=req.preferFallback,
+        )
+    except HTTPException:
+        raise
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"同步到 Android 日历失败: {str(e)}")
+
+
+@router.post("/api/calendar/adb/cleanup")
+def cleanup_adb_synced_calendar(req: AdbCalendarCleanupRequest):
+    """清理手机日历中由本插件直写的历史课表/考试日程"""
+    try:
+        return cleanup_synced_events(serial=req.serial, scope=req.scope)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @router.get("/api/grades/export-csv")
