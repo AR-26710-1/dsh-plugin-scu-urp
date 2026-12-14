@@ -46,6 +46,17 @@ const SHORTCUT_MAP = {
   '8': 'settings',
 }
 
+const AUTO_CHECK_UPDATE_KEY = 'scu_auto_check_update_v1'
+
+function loadAutoCheckUpdate() {
+  try {
+    const raw = localStorage.getItem(AUTO_CHECK_UPDATE_KEY)
+    return raw === null ? true : raw === 'true'
+  } catch {
+    return true
+  }
+}
+
 function ScuWorkspace() {
   const [activeTab, setActiveTab] = useState('schedule')
   // 惰性挂载 + Keep-Alive 保活已访问的只读/计算视图，切换 Tab 0ms 瞬开不重建 DOM
@@ -60,9 +71,13 @@ function ScuWorkspace() {
   const [authHandshakeMissing, setAuthHandshakeMissing] = useState(false)
   const [serviceHealth, setServiceHealth] = useState(null)
   const [statusDetail, setStatusDetail] = useState(null)
+  const [autoCheckUpdate, setAutoCheckUpdate] = useState(() => loadAutoCheckUpdate())
+  const [updateInfo, setUpdateInfo] = useState(null)
+  const [checkingUpdate, setCheckingUpdate] = useState(false)
 
   const retryTimerRef = useRef(null)
   const mountedRef = useRef(true)
+  const autoCheckedOnceRef = useRef(false)
 
   useEffect(() => {
     mountedRef.current = true
@@ -135,6 +150,40 @@ function ScuWorkspace() {
     }, 4000)
     return () => clearInterval(timer)
   }, [statusChecked, serviceReachable, checkStatus])
+
+  const checkForUpdates = useCallback(async (force = false) => {
+    setCheckingUpdate(true)
+    try {
+      const resp = await apiFetch(`/api/system/check-update${force ? '?refresh=true' : ''}`, { timeoutMs: 8000 })
+      if (!resp.ok) return null
+      const d = await resp.json()
+      if (!mountedRef.current) return d
+      setUpdateInfo(d)
+      return d
+    } catch {
+      return null
+    } finally {
+      if (mountedRef.current) setCheckingUpdate(false)
+    }
+  }, [])
+
+  const toggleAutoCheckUpdate = useCallback((nextVal) => {
+    const val = Boolean(nextVal)
+    setAutoCheckUpdate(val)
+    try {
+      localStorage.setItem(AUTO_CHECK_UPDATE_KEY, val ? 'true' : 'false')
+    } catch {}
+  }, [])
+
+  // 首次服务就绪且完成安全握手后，延迟异步静默检查一次插件更新（零阻塞首屏）
+  useEffect(() => {
+    if (!serviceReachable || authHandshakeMissing || !autoCheckUpdate || autoCheckedOnceRef.current) return
+    autoCheckedOnceRef.current = true
+    const timer = setTimeout(() => {
+      checkForUpdates(false)
+    }, 1500)
+    return () => clearTimeout(timer)
+  }, [serviceReachable, authHandshakeMissing, autoCheckUpdate, checkForUpdates])
 
   const switchTab = useCallback((nextTab) => {
     setActiveTab(nextTab)
@@ -252,6 +301,22 @@ function ScuWorkspace() {
         </div>
 
         <div className="scu-header-actions">
+          {updateInfo?.hasUpdate && (
+            <button
+              type="button"
+              className="scu-status-pill"
+              onClick={() => setActiveTab('settings')}
+              title={`发现新版本 v${updateInfo.latestVersion}，点击查看更新详情`}
+              style={{
+                borderColor: 'var(--scu-green-border)',
+                background: 'var(--scu-green-soft)',
+                color: 'var(--scu-green)',
+              }}
+            >
+              <span className="scu-dot is-online" />
+              <span className="scu-num">新版本 v{updateInfo.latestVersion}</span>
+            </button>
+          )}
           <button
             type="button"
             className={`scu-status-pill ${isSettingsActive ? 'is-active' : ''}`}
@@ -301,6 +366,11 @@ function ScuWorkspace() {
             studentName={studentName}
             serviceHealth={serviceHealth}
             statusDetail={statusDetail}
+            updateInfo={updateInfo}
+            checkingUpdate={checkingUpdate}
+            autoCheckUpdate={autoCheckUpdate}
+            onToggleAutoCheckUpdate={toggleAutoCheckUpdate}
+            onCheckUpdate={checkForUpdates}
             onLoginSuccess={handleLoginSuccess}
             onLogoutSuccess={handleLogoutSuccess}
             onRefreshStatus={() => checkStatus(0, { silent: true })}

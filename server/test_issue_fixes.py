@@ -822,6 +822,105 @@ console.log(JSON.stringify({ sentHeaders, diskSecretAfter }));
         self.assertEqual(SCUUrpClient._parse_min_count_from_text("核心课（多选一）"), 1)
         self.assertEqual(SCUUrpClient._parse_min_count_from_text("限选课（至少选2门）"), 2)
 
+    def test_13_plugin_update_checker_and_route(self):
+        """验证插件自动检查更新引擎（语义化版本、多级降级、6h缓存、优雅离线）及鉴权路由"""
+        from fastapi.testclient import TestClient
+        import app as app_module
+        import update_checker
+        from auth_security import get_secret_token
+
+        # 1) 语义化版本解析与比较边界
+        self.assertTrue(update_checker.is_newer_version("v1.10.0", "1.2.1"))
+        self.assertTrue(update_checker.is_newer_version("1.3.0", "v1.3.0-beta.1"))
+        self.assertFalse(update_checker.is_newer_version("v1.3.0", "1.3.0"))
+        self.assertFalse(update_checker.is_newer_version("1.2.1", "1.3.0"))
+        self.assertIsNotNone(update_checker.get_local_plugin_meta().get("version"))
+
+        update_checker.clear_update_cache()
+        fake_meta = {"version": "1.2.1", "repo": "AR-26710-1/dsh-plugin-scu-urp", "repoUrl": "https://github.com/AR-26710-1/dsh-plugin-scu-urp"}
+
+        # 2) Release API 命中 + 缓存命中 + force_refresh
+        call_urls = []
+
+        def fake_get_release(url, **kwargs):
+            call_urls.append(url)
+            return _DummyResp(json_data={
+                "tag_name": "v1.3.0",
+                "name": "v1.3.0 培养方案与自动更新",
+                "body": "支持 N选1 课组自动免修",
+                "html_url": "https://github.com/AR-26710-1/dsh-plugin-scu-urp/releases/tag/v1.3.0",
+                "published_at": "2026-12-14T13:45:00Z",
+            })
+
+        with mock.patch.object(update_checker, "get_local_plugin_meta", return_value=fake_meta), mock.patch.object(
+            update_checker.requests, "get", side_effect=fake_get_release
+        ):
+            r1 = update_checker.check_plugin_update(force_refresh=False)
+            r2 = update_checker.check_plugin_update(force_refresh=False)
+            r3 = update_checker.check_plugin_update(force_refresh=True)
+
+        self.assertTrue(r1["checked"])
+        self.assertTrue(r1["hasUpdate"])
+        self.assertEqual(r1["latestVersion"], "1.3.0")
+        self.assertEqual(r1["source"], "release")
+        self.assertFalse(r1["cached"])
+        self.assertTrue(r2["cached"])
+        self.assertFalse(r3["cached"])
+        self.assertEqual(len(call_urls), 2)
+
+        # 3) Release 404 时降级到 Tags API 并选出最高语义化版本
+        update_checker.clear_update_cache()
+
+        def fake_get_tags(url, **kwargs):
+            if "releases/latest" in url:
+                return _DummyResp(status_code=404, json_data={"message": "Not Found"})
+            if "/tags" in url:
+                return _DummyResp(json_data=[{"name": "v1.2.1"}, {"name": "v1.10.0"}, {"name": "v1.3.0"}])
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with mock.patch.object(update_checker, "get_local_plugin_meta", return_value=fake_meta), mock.patch.object(
+            update_checker.requests, "get", side_effect=fake_get_tags
+        ):
+            r_tag = update_checker.check_plugin_update(force_refresh=True)
+
+        self.assertTrue(r_tag["checked"])
+        self.assertTrue(r_tag["hasUpdate"])
+        self.assertEqual(r_tag["latestVersion"], "1.10.0")
+        self.assertEqual(r_tag["source"], "tag")
+
+        # 4) 网络全失败时优雅降级不抛异常
+        update_checker.clear_update_cache()
+        with mock.patch.object(update_checker, "get_local_plugin_meta", return_value=fake_meta), mock.patch.object(
+            update_checker.requests, "get", side_effect=requests.ConnectionError("offline")
+        ):
+            r_err = update_checker.check_plugin_update(force_refresh=True)
+
+        self.assertTrue(r_err["success"])
+        self.assertFalse(r_err["checked"])
+        self.assertFalse(r_err["hasUpdate"])
+        self.assertEqual(r_err["source"], "error")
+        self.assertTrue(bool(r_err["error"]))
+
+        # 5) FastAPI 路由鉴权与响应契约
+        client = TestClient(app_module.app)
+        self.assertEqual(client.get("/api/system/check-update").status_code, 401)
+        headers = {"X-Auth-Token": get_secret_token()}
+        with mock.patch.object(
+            update_checker,
+            "get_local_plugin_meta",
+            return_value=fake_meta,
+        ), mock.patch.object(
+            update_checker.requests,
+            "get",
+            side_effect=fake_get_release,
+        ):
+            resp = client.get("/api/system/check-update?refresh=true", headers=headers)
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertTrue(body["hasUpdate"])
+        self.assertEqual(body["latestVersion"], "1.3.0")
+        update_checker.clear_update_cache()
+
 
 if __name__ == "__main__":
     unittest.main()

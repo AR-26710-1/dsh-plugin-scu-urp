@@ -1,6 +1,7 @@
 """
 认证、健康探针、令牌引导与短时效 Ticket 领域路由
 """
+import asyncio
 import os
 import threading
 import time
@@ -21,6 +22,7 @@ from auth_security import (
     verify_request_session,
     verify_token,
 )
+from update_checker import check_plugin_update
 
 router = APIRouter()
 
@@ -468,3 +470,9 @@ def logout():
     """清除本地保存的凭据、各子系统会话、缓存、待支付订单及一次性票据池"""
     state.logout_all_sessions()
     return {"success": True, "message": "已成功清除本地凭据并退出所有系统"}
+
+
+@router.get("/api/system/check-update")
+async def check_system_update(refresh: bool = Query(default=False, description="是否跳过 6 小时缓存强制联网检查")):
+    """检查 GitHub 上是否有可用的插件新版本"""
+    return await asyncio.to_thread(check_plugin_update, force_refresh=refresh)

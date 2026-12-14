@@ -1,13 +1,40 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react'
 import { apiFetch } from '../api.js'
-import { ShieldIcon, KeyIcon, QrCodeIcon, EyeIcon, EyeOffIcon, RefreshIcon } from '../icons.jsx'
+import { ShieldIcon, KeyIcon, QrCodeIcon, EyeIcon, EyeOffIcon, RefreshIcon, ExternalLinkIcon, CheckCircleIcon } from '../icons.jsx'
 import { useToast } from '../components/UiPrimitives.jsx'
+
+async function copyTextCompat(text) {
+  if (navigator?.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text)
+      return true
+    } catch {}
+  }
+  try {
+    const ta = document.createElement('textarea')
+    ta.value = text
+    ta.style.position = 'fixed'
+    ta.style.opacity = '0'
+    document.body.appendChild(ta)
+    ta.select()
+    const ok = document.execCommand('copy')
+    document.body.removeChild(ta)
+    return ok
+  } catch {
+    return false
+  }
+}
 
 export function SettingsView({
   isLoggedIn,
   studentName,
   serviceHealth,
   statusDetail,
+  updateInfo,
+  checkingUpdate,
+  autoCheckUpdate,
+  onToggleAutoCheckUpdate,
+  onCheckUpdate,
   onLoginSuccess,
   onLogoutSuccess,
   onRefreshStatus,
@@ -557,6 +584,141 @@ export function SettingsView({
                 </button>
               </div>
             )}
+          </div>
+        )}
+      </div>
+
+      {/* 插件版本与自动更新卡片 */}
+      <div className="scu-card" style={{ marginBottom: 14, padding: '14px 16px' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <CheckCircleIcon
+              size={15}
+              style={{ color: updateInfo?.hasUpdate ? 'var(--scu-green)' : 'var(--scu-text-sub)' }}
+            />
+            <span style={{ fontWeight: 600, fontSize: 13 }}>插件版本与更新</span>
+            <span className="scu-badge scu-num">
+              当前 v{updateInfo?.currentVersion || '1.3.0'}
+            </span>
+            {updateInfo?.hasUpdate ? (
+              <span className="scu-badge scu-badge--green scu-num">
+                发现新版本 v{updateInfo.latestVersion}
+              </span>
+            ) : updateInfo?.checked ? (
+              <span className="scu-badge">已是最新版本</span>
+            ) : updateInfo?.error ? (
+              <span className="scu-badge scu-badge--amber">{updateInfo.error}</span>
+            ) : null}
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, color: 'var(--scu-text-sub)', cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={Boolean(autoCheckUpdate)}
+                onChange={(e) => onToggleAutoCheckUpdate?.(e.target.checked)}
+              />
+              <span>启动时自动检查</span>
+            </label>
+            <button
+              type="button"
+              className="scu-btn scu-btn--sm"
+              disabled={checkingUpdate}
+              onClick={async () => {
+                const res = await onCheckUpdate?.(true)
+                if (!res) {
+                  toast.warning('检查更新请求失败，请确认本地服务在线')
+                } else if (!res.checked) {
+                  toast.warning(res.error || '暂时无法连接 GitHub 检查更新')
+                } else if (res.hasUpdate) {
+                  toast.success(`发现新版本 v${res.latestVersion}`)
+                } else {
+                  toast.success(`当前 v${res.currentVersion} 已是最新版本`)
+                }
+              }}
+            >
+              <RefreshIcon size={12} className={checkingUpdate ? 'scu-spin' : ''} /> 检查更新
+            </button>
+          </div>
+        </div>
+
+        {updateInfo?.hasUpdate ? (
+          <div
+            style={{
+              marginTop: 12,
+              padding: '10px 12px',
+              background: 'var(--scu-surface-sub)',
+              borderRadius: 'var(--scu-radius-md)',
+              border: '1px solid var(--scu-border-subtle)',
+            }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 6 }}>
+              <span style={{ fontSize: 12.5, fontWeight: 600 }}>
+                {updateInfo.releaseName || `v${updateInfo.latestVersion}`}
+              </span>
+              {updateInfo.checkedAt && (
+                <span style={{ fontSize: 11, color: 'var(--scu-text-sub)' }} className="scu-num">
+                  检测于 {updateInfo.checkedAt}
+                </span>
+              )}
+            </div>
+            {updateInfo.releaseNotes && (
+              <div
+                style={{
+                  fontSize: 12,
+                  color: 'var(--scu-text-sub)',
+                  lineHeight: 1.55,
+                  whiteSpace: 'pre-wrap',
+                  maxHeight: 160,
+                  overflowY: 'auto',
+                  marginBottom: 10,
+                }}
+              >
+                {updateInfo.releaseNotes}
+              </div>
+            )}
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="scu-btn scu-btn--primary scu-btn--sm"
+                onClick={async () => {
+                  const cmdText =
+                    '请帮我更新四川大学教务插件：进入插件所在本地仓库目录，先执行 git pull 拉取最新代码；若 server/requirements.txt 有新增依赖则同步安装到对应 Python 环境（优先 server/.venv）；最后调用 plugin_manager 的 install_bundle 工具重新安装该插件目录并确认生效。'
+                  const ok = await copyTextCompat(cmdText)
+                  if (ok) {
+                    toast.success('已复制 AI 一键更新指令，粘贴到对话框发送给 DeepSeek Harness 即可完成更新')
+                  } else {
+                    toast.warning('剪贴板复制受限，请前往 GitHub 查看更新后手动 git pull')
+                  }
+                }}
+              >
+                复制 AI 更新指令
+              </button>
+              <a
+                href={updateInfo.releaseUrl || updateInfo.repoUrl || 'https://github.com/AR-26710-1/dsh-plugin-scu-urp'}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="scu-btn scu-btn--sm"
+                style={{ textDecoration: 'none' }}
+              >
+                <ExternalLinkIcon size={12} /> 前往 GitHub 查看
+              </a>
+            </div>
+          </div>
+        ) : (
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginTop: 8, fontSize: 11.5, color: 'var(--scu-text-sub)' }}>
+            <span>
+              {updateInfo?.checkedAt ? `最近检查: ${updateInfo.checkedAt}${updateInfo.cached ? ' (缓存)' : ''}` : '开启自动检查后，每次启动插件将静默比对 GitHub 最新版本'}
+            </span>
+            <a
+              href={updateInfo?.repoUrl || 'https://github.com/AR-26710-1/dsh-plugin-scu-urp'}
+              target="_blank"
+              rel="noopener noreferrer"
+              style={{ color: 'var(--scu-link)', textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: 4 }}
+            >
+              <span>GitHub 仓库</span>
+              <ExternalLinkIcon size={11} />
+            </a>
           </div>
         )}
       </div>
