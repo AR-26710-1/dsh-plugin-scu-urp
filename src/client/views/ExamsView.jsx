@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react'
-import { apiFetch, SCU_CACHE } from '../api.js'
+import { apiFetch, formatApiError, SCU_CACHE } from '../api.js'
 import {
   ClockIcon,
   MapPinIcon,
@@ -123,8 +123,8 @@ export function ExamsView({ onRequireLogin }) {
       try {
         const resp = await apiFetch(`/api/exams${force ? '?refresh=true' : ''}`)
         if (resp.status === 401) return onRequireLogin()
-        const d = await resp.json()
-        if (!resp.ok) throw new Error(d.detail || '获取考试安排失败')
+        const d = await resp.json().catch(() => ({}))
+        if (!resp.ok) throw new Error(formatApiError(d, '获取考试安排失败'))
 
         if (d.quizRequired) {
           applyQuizPayload(d.quiz)
@@ -208,8 +208,8 @@ export function ExamsView({ onRequireLogin }) {
     try {
       const resp = await apiFetch('/api/exams/discipline-quiz/refresh', { method: 'POST' })
       if (resp.status === 401) return onRequireLogin()
-      const d = await resp.json()
-      if (!resp.ok) throw new Error(d.detail || '刷新题目失败')
+      const d = await resp.json().catch(() => ({}))
+      if (!resp.ok) throw new Error(formatApiError(d, '刷新题目失败'))
       if (!d.quizRequired) {
         setQuizRequired(false)
         setQuiz(null)
@@ -251,8 +251,8 @@ export function ExamsView({ onRequireLogin }) {
         },
       })
       if (resp.status === 401) return onRequireLogin()
-      const d = await resp.json()
-      if (!resp.ok) throw new Error(d.detail || d.message || '提交考风考纪测试失败')
+      const d = await resp.json().catch(() => ({}))
+      if (!resp.ok) throw new Error(formatApiError(d, '提交考风考纪测试失败'))
 
       if (d.passed) {
         setQuizRequired(false)
@@ -282,7 +282,7 @@ export function ExamsView({ onRequireLogin }) {
       if (d.tokenValue && quiz) {
         setQuiz((prev) => (prev ? { ...prev, tokenValue: d.tokenValue } : prev))
       }
-      const errMsg = d.message || '答题未通过，请结合考务规定原文核对后重试'
+      const errMsg = formatApiError(d, '答题未通过，请结合考务规定原文核对后重试')
       setQuizError(errMsg)
       toast.error(errMsg)
     } catch (e) {

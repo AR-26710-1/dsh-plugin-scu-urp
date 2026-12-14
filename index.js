@@ -298,6 +298,29 @@ export function apply(ctx, config) {
     }
   }
 
+  function getLatestServerPyMtimeSec(serverDir) {
+    let maxMtimeSec = 0
+    for (const sub of ['', 'routers']) {
+      const dir = sub ? path.resolve(serverDir, sub) : serverDir
+      let entries = []
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true })
+      } catch (_) {
+        continue
+      }
+      for (const entry of entries) {
+        if (!entry.isFile()) continue
+        if (!entry.name.endsWith('.py') || entry.name.startsWith('test_')) continue
+        try {
+          const st = fs.statSync(path.resolve(dir, entry.name))
+          const mtimeSec = st.mtimeMs / 1000
+          if (mtimeSec > maxMtimeSec) maxMtimeSec = mtimeSec
+        } catch (_) {}
+      }
+    }
+    return maxMtimeSec
+  }
+
   function readPidFile(serverDir) {
     try {
       const pidFile = path.resolve(serverDir, 'data', 'service.pid')
@@ -512,13 +535,24 @@ export function apply(ctx, config) {
       if (healthInfo) {
         const authed = await isServiceAuthorized()
         if (authed) {
-          hasManagedBackend = true
-          return true
-        }
-        // 端口存活但主密钥不匹配，清理旧版僵尸进程后再重启
-        const cleared = await terminateStaleBackendIfUnauthorized(serverDir, healthInfo)
-        if (!cleared && await isServiceAlive()) {
-          return false
+          const latestMtime = getLatestServerPyMtimeSec(serverDir)
+          if (typeof healthInfo.startedAt === 'number' && latestMtime > healthInfo.startedAt + 1) {
+            console.log('[SCU-URP] 检测到后端代码已更新，自动平滑重启旧版守护进程...')
+            const stopped = await tryRestartLegacyBackend()
+            if (!stopped && await isServiceAlive()) {
+              hasManagedBackend = true
+              return true
+            }
+          } else {
+            hasManagedBackend = true
+            return true
+          }
+        } else {
+          // 端口存活但主密钥不匹配，清理旧版僵尸进程后再重启
+          const cleared = await terminateStaleBackendIfUnauthorized(serverDir, healthInfo)
+          if (!cleared && await isServiceAlive()) {
+            return false
+          }
         }
       }
 

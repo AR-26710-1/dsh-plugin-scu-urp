@@ -192,6 +192,39 @@ export async function getAuthToken(forceRefresh = false) {
   return tokenPromise
 }
 
+function isPlainJsonBody(body) {
+  if (body == null || typeof body !== 'object') return false
+  if (typeof FormData !== 'undefined' && body instanceof FormData) return false
+  if (typeof Blob !== 'undefined' && body instanceof Blob) return false
+  if (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams) return false
+  if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) return false
+  return true
+}
+
+export function formatApiError(data, fallback = '请求失败') {
+  const detail = data?.detail
+  if (typeof detail === 'string' && detail.trim()) return detail
+  if (Array.isArray(detail) && detail.length > 0) {
+    const msgs = detail
+      .map((item) => {
+        if (typeof item === 'string') return item
+        if (item && typeof item === 'object') {
+          const loc = Array.isArray(item.loc) ? item.loc.slice(1).join('.') : ''
+          const msg = item.msg || item.message || JSON.stringify(item)
+          return loc ? `${loc}: ${msg}` : msg
+        }
+        return String(item)
+      })
+      .filter(Boolean)
+    if (msgs.length > 0) return msgs.join('；')
+  }
+  if (detail && typeof detail === 'object') {
+    return detail.message || detail.msg || JSON.stringify(detail)
+  }
+  if (typeof data?.message === 'string' && data.message.trim()) return data.message
+  return fallback
+}
+
 export async function apiFetch(path, options = {}) {
   const url = path.startsWith('http') ? path : `${SERVICE_URL}${path}`
   const method = (options.method || 'GET').toUpperCase()
@@ -207,6 +240,17 @@ export async function apiFetch(path, options = {}) {
   const doRequest = async () => {
     const { timeoutMs, _noDedupe, _retried, ...fetchOpts } = options
     const headers = new Headers(fetchOpts.headers || {})
+    if (isPlainJsonBody(fetchOpts.body)) {
+      fetchOpts.body = JSON.stringify(fetchOpts.body)
+      if (!headers.has('Content-Type')) {
+        headers.set('Content-Type', 'application/json')
+      }
+    } else if (typeof fetchOpts.body === 'string' && !headers.has('Content-Type')) {
+      const trimmed = fetchOpts.body.trim()
+      if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+        headers.set('Content-Type', 'application/json')
+      }
+    }
     if (!isPublicEndpoint) {
       const clientId = getClientId()
       headers.set('X-Client-Id', clientId)
@@ -305,21 +349,12 @@ export async function apiJson(path, options = {}) {
   const resp = await apiFetch(path, options)
   const data = await resp.json().catch(() => ({}))
   if (!resp.ok) {
-    const err = new Error(data?.detail || data?.message || `HTTP ${resp.status}`)
+    const err = new Error(formatApiError(data, `HTTP ${resp.status}`))
     err.status = resp.status
     err.data = data
     throw err
   }
   return data
-}
-
-function isPlainJsonBody(body) {
-  if (body == null || typeof body !== 'object') return false
-  if (typeof FormData !== 'undefined' && body instanceof FormData) return false
-  if (typeof Blob !== 'undefined' && body instanceof Blob) return false
-  if (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams) return false
-  if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) return false
-  return true
 }
 
 function parseFilenameFromDisposition(disposition, fallbackFilename) {
@@ -362,7 +397,7 @@ export async function downloadWithAuth(path, fallbackFilename, fetchOptions = {}
   const resp = await apiFetch(path, options)
   if (!resp.ok) {
     const data = await resp.json().catch(() => ({}))
-    throw new Error(data?.detail || data?.message || `导出失败 (${resp.status})`)
+    throw new Error(formatApiError(data, `导出失败 (${resp.status})`))
   }
   const blob = await resp.blob()
   const disposition = resp.headers.get('Content-Disposition') || ''

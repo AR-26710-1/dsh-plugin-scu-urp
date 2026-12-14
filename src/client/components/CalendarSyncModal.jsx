@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react'
-import { apiFetch, downloadWithAuth } from '../api.js'
+import { apiFetch, downloadWithAuth, formatApiError } from '../api.js'
 import { DownloadIcon, QrCodeIcon, RefreshIcon, InfoIcon, CheckCircleIcon } from '../icons.jsx'
 import { Modal, ErrorBanner, useToast } from './UiPrimitives.jsx'
 
@@ -117,7 +117,7 @@ export function CalendarSyncModal({
         })
         const data = await resp.json().catch(() => ({}))
         if (!resp.ok || !data?.success) {
-          throw new Error(data?.detail || data?.message || '生成扫码分享失败')
+          throw new Error(formatApiError(data, '生成扫码分享失败'))
         }
         activeTokenRef.current = data.token || ''
         setShareData(data)
@@ -183,7 +183,7 @@ export function CalendarSyncModal({
       })
       const data = await resp.json().catch(() => ({}))
       if (!resp.ok || !data?.success) {
-        throw new Error(data?.detail || '切换网卡 IP 失败')
+        throw new Error(formatApiError(data, '切换网卡 IP 失败'))
       }
       setShareData(data)
       toast.success(`已切换局域网地址为 ${data.selectedIp}`)

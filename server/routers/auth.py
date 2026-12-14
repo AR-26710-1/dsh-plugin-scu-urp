@@ -59,6 +59,7 @@ async def get_health():
         "service": "scu-urp-bridge",
         "version": state.APP_VERSION,
         "pid": os.getpid(),
+        "startedAt": int(state.SERVER_START_TIME),
         "uptimeSeconds": round(time.time() - state.SERVER_START_TIME, 1),
     }
 
