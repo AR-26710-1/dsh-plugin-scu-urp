@@ -157,6 +157,15 @@ class TestStandaloneEnv(unittest.TestCase):
                 auth_security._CACHED_TOKEN = orig_cached
                 auth_security._CACHED_TOKEN_MTIME_NS = orig_mtime
 
+    def test_update_checker_uses_scu_app_version_when_manifest_missing(self):
+        """独立安装包缺少 package.json 时，应通过 SCU_APP_VERSION 读取真实版本而不回退 0.0.0"""
+        with tempfile.TemporaryDirectory(prefix="scu_ver_env_") as tmpdir:
+            with patch.object(update_checker, "_get_repo_root", return_value=Path(tmpdir)):
+                with patch.dict(os.environ, {"SCU_APP_VERSION": "v1.3.0"}, clear=False):
+                    meta = update_checker.get_local_plugin_meta()
+                    self.assertEqual(meta["version"], "1.3.0")
+                    self.assertFalse(update_checker.is_newer_version("1.2.1", meta["version"]))
+
 
 if __name__ == "__main__":
     unittest.main()

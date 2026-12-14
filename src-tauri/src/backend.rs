@@ -427,6 +427,7 @@ impl BackendManager {
                 .env("SCU_AUTH_TOKEN", &self.master_token)
                 .env("SCU_PORT", active_port.to_string())
                 .env("SCU_DATA_DIR", &self.data_dir)
+                .env("SCU_APP_VERSION", env!("CARGO_PKG_VERSION"))
                 .env("PYTHONIOENCODING", "utf-8")
                 .env("PYTHONUTF8", "1")
                 .stdin(Stdio::null())

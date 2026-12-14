@@ -7,6 +7,7 @@
 """
 import datetime
 import json
+import os
 import re
 import threading
 import time
@@ -74,6 +75,11 @@ def get_local_plugin_meta() -> Dict[str, str]:
             repo_slug = _extract_repo_slug(payload["repository"])
         if version:
             break
+
+    if not version:
+        env_version = os.environ.get("SCU_APP_VERSION", "").strip().lstrip("vV")
+        if env_version:
+            version = env_version
 
     if not version:
         version = "0.0.0"
