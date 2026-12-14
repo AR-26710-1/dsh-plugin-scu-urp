@@ -273,7 +273,11 @@ export async function getAuthToken(forceRefresh = false) {
       await initBackendConfig(forceRefresh)
       for (let attempt = 0; attempt < 2; attempt++) {
         const viaTauri = await requestTokenViaTauriIpc(clientId, origin)
-        if (viaTauri) return viaTauri
+        if (viaTauri) {
+          // issue_client_token 内部可能触发后端自动避让端口，完成后同步刷新 SERVICE_URL
+          await initBackendConfig(true)
+          return viaTauri
+        }
         if (attempt === 0) await new Promise((r) => setTimeout(r, 350))
       }
       return ''

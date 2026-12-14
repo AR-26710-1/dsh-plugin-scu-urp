@@ -1,10 +1,13 @@
 //! Python 后端进程生命周期管理：随机主密钥生成、环境配置、4 级路径发现、
 //! Windows Job Object 托管、健康探针轮询、受保护客户端令牌代理与优雅退出。
 
+use std::fs::OpenOptions;
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -31,15 +34,48 @@ pub fn generate_master_token() -> String {
     hex
 }
 
+/// 解析显式指定的 `SCU_PORT` 环境变量（合法范围 1..=65535）。
+pub fn parse_explicit_port(env_val: Option<&str>) -> Option<u16> {
+    match env_val.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => raw.parse::<u16>().ok().filter(|&p| p >= 1),
+        None => None,
+    }
+}
+
 /// 解析 `SCU_PORT` 环境变量（合法范围 1..=65535，无效或缺失时回退 48080）。
 pub fn resolve_port(env_val: Option<&str>) -> u16 {
-    match env_val.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw) => match raw.parse::<u16>() {
-            Ok(port) if port >= 1 => port,
-            _ => DEFAULT_PORT,
-        },
-        None => DEFAULT_PORT,
+    parse_explicit_port(env_val).unwrap_or(DEFAULT_PORT)
+}
+
+/// 检测本地回环端口当前是否可绑定。
+pub fn is_port_available(port: u16) -> bool {
+    port >= 1 && TcpListener::bind(("127.0.0.1", port)).is_ok()
+}
+
+/// 选择可用后端端口：
+/// - 若显式指定了 `SCU_PORT` (`allow_fallback == false`)，严格沿用 `preferred`
+/// - 否则优先使用 `preferred`，若被其他进程占用则自动顺延扫描空闲端口
+pub fn pick_available_port(preferred: u16, allow_fallback: bool) -> u16 {
+    let base = if preferred >= 1 { preferred } else { DEFAULT_PORT };
+    if !allow_fallback || is_port_available(base) {
+        return base;
     }
+
+    let max_scan = base.saturating_add(100);
+    for candidate in base.saturating_add(1)..=max_scan {
+        if candidate >= 1 && is_port_available(candidate) {
+            return candidate;
+        }
+    }
+
+    if let Ok(listener) = TcpListener::bind(("127.0.0.1", 0)) {
+        if let Ok(addr) = listener.local_addr() {
+            if addr.port() >= 1 {
+                return addr.port();
+            }
+        }
+    }
+    base
 }
 
 /// 解析 `SCU_DATA_DIR`：若环境变量已设置且非空则优先沿用，否则默认 `%APPDATA%\scu-urp`。
@@ -234,13 +270,20 @@ struct ErrorDetail {
     detail: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct HealthPayload {
+    pid: Option<u64>,
+}
+
 struct ManagedProcess {
     child: Child,
     job: Option<JobObject>,
+    health_pid: Option<u32>,
 }
 
 pub struct BackendManager {
-    port: u16,
+    port: AtomicU16,
+    explicit_port: bool,
     data_dir: PathBuf,
     master_token: String,
     resource_dir: Mutex<Option<PathBuf>>,
@@ -251,7 +294,9 @@ pub struct BackendManager {
 
 impl BackendManager {
     pub fn new() -> Result<Self, String> {
-        let port = resolve_port(std::env::var("SCU_PORT").ok().as_deref());
+        let explicit = parse_explicit_port(std::env::var("SCU_PORT").ok().as_deref());
+        let explicit_port = explicit.is_some();
+        let initial_port = pick_available_port(explicit.unwrap_or(DEFAULT_PORT), !explicit_port);
         let data_dir = resolve_data_dir(
             std::env::var("SCU_DATA_DIR").ok().as_deref(),
             std::env::var("APPDATA").ok().as_deref(),
@@ -269,7 +314,8 @@ impl BackendManager {
             .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
 
         Ok(Self {
-            port,
+            port: AtomicU16::new(initial_port),
+            explicit_port,
             data_dir,
             master_token,
             resource_dir: Mutex::new(None),
@@ -286,11 +332,11 @@ impl BackendManager {
     }
 
     pub fn port(&self) -> u16 {
-        self.port
+        self.port.load(Ordering::SeqCst)
     }
 
     pub fn service_url(&self) -> String {
-        format!("http://127.0.0.1:{}", self.port)
+        format!("http://127.0.0.1:{}", self.port())
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -303,30 +349,38 @@ impl BackendManager {
     }
 
     fn has_live_child(&self) -> bool {
+        self.live_child_info().is_some()
+    }
+
+    fn live_child_info(&self) -> Option<(u32, Option<u32>)> {
         let mut guard = match self.process.lock() {
             Ok(g) => g,
-            Err(_) => return false,
+            Err(_) => return None,
         };
         if let Some(managed) = guard.as_mut() {
             match managed.child.try_wait() {
-                Ok(None) => return true,
+                Ok(None) => return Some((managed.child.id(), managed.health_pid)),
                 _ => {
                     *guard = None;
                 }
             }
         }
-        false
+        None
     }
 
     pub async fn check_health(&self) -> bool {
-        check_health_url(&self.http, &self.service_url()).await
+        if let Some((child_pid, recorded_health_pid)) = self.live_child_info() {
+            let expected = recorded_health_pid.unwrap_or(child_pid);
+            return check_health_owned_url(&self.http, &self.service_url(), expected).await;
+        }
+        false
     }
 
-    /// 确保本地 Python 后端处于存活且就绪状态（按需拉起并轮询 `/api/health`）。
+    /// 确保本地 Python 后端处于存活且就绪状态（自动避让占用端口，严格校验归属 PID）。
     pub async fn ensure_running(&self) -> Result<(), String> {
         let _guard = self.lifecycle_lock.lock().await;
 
-        if self.has_live_child() && self.check_health().await {
+        if self.check_health().await {
             return Ok(());
         }
 
@@ -335,69 +389,126 @@ impl BackendManager {
 
         let ctx = self.discovery_context();
         let spec = discover_python_launch(&ctx)?;
+        let log_dir = self.data_dir.join("data");
+        let _ = std::fs::create_dir_all(&log_dir);
+        let err_log_path = log_dir.join("backend-tauri.err.log");
 
-        let mut cmd = Command::new(&spec.program);
-        cmd.args(&spec.args)
-            .current_dir(&spec.working_dir)
-            .env("SCU_AUTH_TOKEN", &self.master_token)
-            .env("SCU_PORT", self.port.to_string())
-            .env("SCU_DATA_DIR", &self.data_dir)
-            .env("PYTHONIOENCODING", "utf-8")
-            .env("PYTHONUTF8", "1")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+        let max_attempts = if self.explicit_port { 1 } else { 2 };
+        let mut last_err = String::new();
 
-        #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
-
-        let job = JobObject::new_kill_on_close()
-            .map_err(|e| format!("创建 Windows Job Object 失败: {e}"))?;
-
-        let mut child = cmd.spawn().map_err(|e| {
-            format!(
-                "启动 Python 后端失败 (strategy={}, program={}): {e}",
-                spec.strategy,
-                spec.program.display()
-            )
-        })?;
-
-        if let Err(e) = job.assign_child(&child) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!("将后端子进程绑定到 Job Object 失败: {e}"));
-        }
-
-        {
-            let mut proc_guard = self
-                .process
-                .lock()
-                .map_err(|_| "后端进程锁已损坏".to_string())?;
-            *proc_guard = Some(ManagedProcess {
-                child,
-                job: Some(job),
-            });
-        }
-
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while Instant::now() < deadline {
-            if self.check_health().await {
-                return Ok(());
+        for attempt in 0..max_attempts {
+            let mut active_port = self.port();
+            if !self.explicit_port && (!is_port_available(active_port) || attempt > 0) {
+                let preferred = if attempt == 0 {
+                    active_port
+                } else {
+                    active_port.saturating_add(1)
+                };
+                active_port = pick_available_port(preferred, true);
+                self.port.store(active_port, Ordering::SeqCst);
             }
-            if !self.has_live_child() {
-                return Err(format!(
-                    "Python 后端启动后提前退出 (strategy={}, port={})",
-                    spec.strategy, self.port
-                ));
+
+            let pre_existing_pid = if spec.strategy == "py_launcher_3_12" {
+                fetch_health_pid(&self.http, &self.service_url()).await
+            } else {
+                None
+            };
+
+            let stderr_cfg = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&err_log_path)
+                .map(Stdio::from)
+                .unwrap_or_else(|_| Stdio::null());
+
+            let mut cmd = Command::new(&spec.program);
+            cmd.args(&spec.args)
+                .current_dir(&spec.working_dir)
+                .env("SCU_AUTH_TOKEN", &self.master_token)
+                .env("SCU_PORT", active_port.to_string())
+                .env("SCU_DATA_DIR", &self.data_dir)
+                .env("PYTHONIOENCODING", "utf-8")
+                .env("PYTHONUTF8", "1")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(stderr_cfg);
+
+            #[cfg(windows)]
+            cmd.creation_flags(CREATE_NO_WINDOW);
+
+            let job = JobObject::new_kill_on_close()
+                .map_err(|e| format!("创建 Windows Job Object 失败: {e}"))?;
+
+            let mut child = cmd.spawn().map_err(|e| {
+                format!(
+                    "启动 Python 后端失败 (strategy={}, program={}): {e}",
+                    spec.strategy,
+                    spec.program.display()
+                )
+            })?;
+            let child_pid = child.id();
+
+            if let Err(e) = job.assign_child(&child) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("将后端子进程绑定到 Job Object 失败: {e}"));
             }
-            tokio::time::sleep(Duration::from_millis(200)).await;
+
+            {
+                let mut proc_guard = self
+                    .process
+                    .lock()
+                    .map_err(|_| "后端进程锁已损坏".to_string())?;
+                *proc_guard = Some(ManagedProcess {
+                    child,
+                    job: Some(job),
+                    health_pid: None,
+                });
+            }
+
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut exited_early = false;
+            while Instant::now() < deadline {
+                if let Some(observed_pid) = fetch_health_pid(&self.http, &self.service_url()).await {
+                    let owned = if spec.strategy == "py_launcher_3_12" {
+                        Some(observed_pid) != pre_existing_pid
+                    } else {
+                        observed_pid == child_pid
+                    };
+                    if owned {
+                        if let Ok(mut proc_guard) = self.process.lock() {
+                            if let Some(managed) = proc_guard.as_mut() {
+                                managed.health_pid = Some(observed_pid);
+                            }
+                        }
+                        return Ok(());
+                    }
+                }
+                if self.live_child_info().is_none() {
+                    exited_early = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+
+            self.terminate_child_sync();
+            last_err = if exited_early {
+                format!(
+                    "Python 后端启动后提前退出 (strategy={}, port={}, log={})",
+                    spec.strategy,
+                    active_port,
+                    err_log_path.display()
+                )
+            } else {
+                format!(
+                    "等待 Python 后端健康检查超时 ({}/api/health, log={})",
+                    self.service_url(),
+                    err_log_path.display()
+                )
+            };
         }
 
-        self.terminate_child_sync();
-        Err(format!(
-            "等待 Python 后端健康检查超时 ({}/api/health)",
-            self.service_url()
-        ))
+        Err(last_err)
     }
 
     /// 通过内存中的 Master Token 向后端请求签发绑定客户端令牌 (`cli_*`)，绝不向前端暴露 Master Token。
@@ -460,6 +571,29 @@ impl Drop for BackendManager {
     fn drop(&mut self) {
         self.terminate_child_sync();
     }
+}
+
+pub async fn fetch_health_pid(http: &reqwest::Client, base_url: &str) -> Option<u32> {
+    let url = format!("{}/api/health", base_url.trim_end_matches('/'));
+    let resp = http
+        .get(&url)
+        .timeout(Duration::from_millis(1000))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let payload = resp.json::<HealthPayload>().await.ok()?;
+    payload.pid.and_then(|p| u32::try_from(p).ok())
+}
+
+pub async fn check_health_owned_url(
+    http: &reqwest::Client,
+    base_url: &str,
+    expected_pid: u32,
+) -> bool {
+    fetch_health_pid(http, base_url).await == Some(expected_pid)
 }
 
 pub async fn check_health_url(http: &reqwest::Client, base_url: &str) -> bool {
@@ -733,5 +867,53 @@ mod tests {
         assert!(serialized.get("expires_at").is_none());
 
         server_task.await.expect("mock server task");
+    }
+
+    #[test]
+    fn pick_available_port_skips_occupied_port() {
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("bind occupied port");
+        let occupied_port = occupied.local_addr().expect("local addr").port();
+
+        // allow_fallback=false 时严格保留显式指定端口
+        assert_eq!(pick_available_port(occupied_port, false), occupied_port);
+
+        // allow_fallback=true 时跳过已被占用的端口
+        let picked = pick_available_port(occupied_port, true);
+        assert_ne!(picked, occupied_port);
+        assert!(picked >= 1);
+    }
+
+    #[tokio::test]
+    async fn fetch_health_pid_parses_pid_and_matches_expected() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock health server");
+        let addr = listener.local_addr().expect("local addr");
+
+        let server_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let mut buf = vec![0u8; 1024];
+                let _ = socket.read(&mut buf).await.expect("read request");
+                let body = r#"{"status":"ok","pid":42424}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                socket.write_all(resp.as_bytes()).await.expect("write");
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("http client");
+        let base_url = format!("http://{addr}");
+
+        assert_eq!(fetch_health_pid(&client, &base_url).await, Some(42424));
+        assert!(check_health_owned_url(&client, &base_url, 42424).await);
+
+        server_task.await.expect("mock health task");
     }
 }
