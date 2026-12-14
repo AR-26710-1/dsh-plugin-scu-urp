@@ -435,7 +435,10 @@ class SCUUrpClient:
         仅在检测到会话失效需要重登时进入 _session_lock Single-Flight 保护。
         """
         url = path if path.startswith("http") else f"{self.BASE_URL}{path}"
-        resp = self.session.request(method, url, headers=self.headers, timeout=15, **kwargs)
+        extra_headers = kwargs.pop("headers", None)
+        req_headers = {**self.headers, **extra_headers} if isinstance(extra_headers, dict) else self.headers
+        req_timeout = kwargs.pop("timeout", 15)
+        resp = self.session.request(method, url, headers=req_headers, timeout=req_timeout, **kwargs)
 
         # 检查是否重定向到登录页或返回未登录状态
         if "/login" in resp.url or resp.status_code in (302, 401) or "登录" in resp.text[:400]:
@@ -443,7 +446,7 @@ class SCUUrpClient:
                 self.is_logged_in = False
                 ok, msg = self.login()
                 if ok:
-                    resp = self.session.request(method, url, headers=self.headers, timeout=15, **kwargs)
+                    resp = self.session.request(method, url, headers=req_headers, timeout=req_timeout, **kwargs)
                 else:
                     raise RuntimeError(f"教务系统会话失效且自动重登失败: {msg}")
 
@@ -1377,7 +1380,6 @@ class SCUUrpClient:
                     q_resp = self.request(
                         "POST",
                         "/student/examinationManagement/examPlan/getRandomQuestions",
-                        headers={"X-Requested-With": "XMLHttpRequest"},
                     )
                     q_data = q_resp.json()
                     if not isinstance(q_data, dict):
@@ -1553,7 +1555,6 @@ class SCUUrpClient:
             "POST",
             "/student/examinationManagement/examPlan/tijiao",
             data={"das": das_str, "tokenValue": actual_token},
-            headers={"X-Requested-With": "XMLHttpRequest"},
         )
         try:
             payload = resp.json()

@@ -146,7 +146,7 @@ export function ExamsView({ onRequireLogin }) {
           setQuizRequired(false)
           setExams(cached.data.exams)
           setCacheNotice(`离线快照 · ${cached.updatedAt}`)
-          if (force) toast.warning('网络同步失败，已保留本地缓存快照')
+          if (force) toast.warning(`同步失败（${e.message || '网络异常'}），已保留本地缓存快照`)
         } else {
           setError(e.message || '获取考试安排异常')
         }

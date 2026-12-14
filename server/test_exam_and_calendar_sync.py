@@ -49,6 +49,10 @@ class _FakeResp:
             raise ValueError("No JSON")
         return self._json_data
 
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
 
 SAMPLE_QUIZ_HTML = """
 <html><body>
@@ -230,6 +234,45 @@ class TestExamQuizProtocol(unittest.TestCase):
             self.assertFalse(r_ok["quizRequired"])
             self.assertEqual(len(r_ok["exams"]), 2)
             self.assertEqual(r_ok["exams"][0]["courseName"], "量子力学")
+
+    def test_request_merges_custom_headers_without_type_error(self):
+        """回归测试：直接走真实 SCUUrpClient.request，确保传 headers=/timeout= 不会触发重复关键字参数错误"""
+        client = SCUUrpClient("2024141400001", "dummy")
+        captured_headers = []
+        stage = {"unlocked": False}
+
+        def fake_session_request(method, url, *, headers=None, timeout=None, **kwargs):
+            captured_headers.append((method, url, dict(headers or {}), timeout))
+            if "/examPlan/index" in url:
+                return _FakeResp(text=SAMPLE_UNLOCKED_HTML if stage["unlocked"] else SAMPLE_QUIZ_HTML)
+            if "/examPlan/getRandomQuestions" in url:
+                return _FakeResp(json_data=SAMPLE_QUIZ_JSON)
+            if "/examPlan/tijiao" in url:
+                stage["unlocked"] = True
+                return _FakeResp(json_data={"data": {"result": "ok", "token": "tok_ok"}})
+            if "/examPlan/detail" in url:
+                return _FakeResp(json_data=SAMPLE_EXAMS_DETAIL)
+            raise AssertionError(f"Unexpected url: {method} {url}")
+
+        with patch.object(client.session, "request", side_effect=fake_session_request):
+            # 1. 验证显式传入 headers 和 timeout 正常合并且不抛 TypeError
+            r_custom = client.request(
+                "GET",
+                "/student/examinationManagement/examPlan/index",
+                headers={"X-Custom-Probe": "1"},
+                timeout=9,
+            )
+            self.assertEqual(r_custom.status_code, 200)
+            self.assertEqual(captured_headers[-1][2].get("X-Custom-Probe"), "1")
+            self.assertEqual(captured_headers[-1][2].get("X-Requested-With"), "XMLHttpRequest")
+            self.assertEqual(captured_headers[-1][3], 9)
+
+            # 2. 完整跑通 get_exams -> submit_exam_discipline_quiz 真实 request() 链路
+            quiz_res = client.get_exams()
+            self.assertTrue(quiz_res["quizRequired"])
+            submit_res = client.submit_exam_discipline_quiz(auto_fill=True)
+            self.assertTrue(submit_res["passed"])
+            self.assertEqual(len(submit_res["exams"]), 2)
 
 
 class TestExamCalendarExporter(unittest.TestCase):
