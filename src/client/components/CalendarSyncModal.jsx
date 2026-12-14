@@ -730,7 +730,7 @@ export function CalendarSyncModal({
                     {Array.isArray(shareData.candidateIps) && shareData.candidateIps.length > 0 && (
                       <div>
                         <label style={{ display: 'block', fontSize: 11.5, color: 'var(--scu-text-sub)', marginBottom: 3 }}>
-                          局域网网卡 IP（手机需与电脑同一 Wi-Fi）
+                          局域网网卡 IP（推荐电脑连接手机热点或同一路由器 Wi-Fi）
                         </label>
                         <select
                           className="scu-select scu-num"
@@ -770,10 +770,13 @@ export function CalendarSyncModal({
                   </div>
                 )}
 
+                <div className="scu-alert scu-alert--info" style={{ fontSize: 12, padding: '8px 10px', lineHeight: 1.55 }}>
+                  <strong>校园网提示：</strong>川大校园网存在终端隔离，手机与电脑同连校园网无法互通；推荐手机开启热点让电脑连接（或连同一宿舍路由器）后再扫码，若不方便切换网络可直接使用「下载 .ics」或有线「Android 直写」。
+                </div>
+
                 <div style={{ fontSize: 11.5, color: 'var(--scu-text-sub)', lineHeight: 1.6 }}>
                   <div>• <strong style={{ color: 'var(--scu-text)' }}>iPhone / iPad</strong>：自带相机扫码用 Safari 打开，点按钮即弹出系统「添加到日历」。</div>
                   <div>• <strong style={{ color: 'var(--scu-text)' }}>Android / 鸿蒙</strong>：系统相机或浏览器扫码下载后用「日历」打开（微信扫码请点右上角「在浏览器打开」）。</div>
-                  <div>• 若校园网 Wi-Fi 开启了设备隔离导致扫码打不开，可改连手机热点或使用「下载 .ics 文件」。</div>
                 </div>
               </div>
             ) : (
@@ -891,6 +894,9 @@ export function CalendarSyncModal({
                             onChange={(e) => setWirelessPairCode(e.target.value)}
                           />
                         </div>
+                      </div>
+                      <div style={{ fontSize: 11.5, color: 'var(--scu-text-sub)', lineHeight: 1.5 }}>
+                        提示：校园网同样会拦截无线调试连接，建议电脑连接手机热点，或直接插 USB 数据线同步。
                       </div>
                       <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
                         <button type="button" className="scu-btn scu-btn--ghost scu-btn--sm" onClick={() => setShowWirelessPanel(false)}>
