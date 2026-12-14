@@ -2,3 +2,4 @@ target/
 gen/
 resources/python-runtime/
 resources/server/
+resources/scu-mcp.exe

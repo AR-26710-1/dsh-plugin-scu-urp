@@ -64,3 +64,4 @@ src-tauri/target/
 src-tauri/gen/
 src-tauri/resources/python-runtime/
 src-tauri/resources/server/
+src-tauri/resources/scu-mcp.exe
