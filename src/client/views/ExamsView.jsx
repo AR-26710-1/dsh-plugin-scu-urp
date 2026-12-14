@@ -13,9 +13,47 @@ import {
   CheckCircleIcon,
   ChevronDownIcon,
   ChevronUpIcon,
+  PlusIcon,
+  EditIcon,
+  TrashIcon,
 } from '../icons.jsx'
-import { SkeletonCards, ErrorBanner, EmptyState, useToast } from '../components/UiPrimitives.jsx'
+import { Modal, SkeletonCards, ErrorBanner, EmptyState, useToast } from '../components/UiPrimitives.jsx'
 import { CalendarSyncModal } from '../components/CalendarSyncModal.jsx'
+
+const CUSTOM_EXAM_CATEGORIES = ['自主安排', '随堂考', '期中考试', '期末考试', '实验考核', '课程答辩']
+
+const EMPTY_CUSTOM_EXAM_FORM = {
+  id: '',
+  courseName: '',
+  examName: '自主安排',
+  examDate: '',
+  startTime: '',
+  endTime: '',
+  location: '',
+  seatNumber: '',
+  examTip: '',
+}
+
+function parseFormDateTimes(ex) {
+  let examDate = ex?.examDate || ''
+  let startTime = ex?.startTime || ''
+  let endTime = ex?.endTime || ''
+  const raw = String(ex?.examTime || '')
+  if (!examDate) {
+    const dm = raw.match(/(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})/)
+    if (dm) {
+      examDate = `${dm[1]}-${String(dm[2]).padStart(2, '0')}-${String(dm[3]).padStart(2, '0')}`
+    }
+  }
+  if (!startTime || !endTime) {
+    const matches = [...raw.matchAll(/(\d{1,2}):(\d{2})/g)].map(
+      (m) => `${String(m[1]).padStart(2, '0')}:${m[2]}`
+    )
+    if (!startTime && matches[0]) startTime = matches[0]
+    if (!endTime && matches[1]) endTime = matches[1]
+  }
+  return { examDate, startTime, endTime }
+}
 
 function parseExamDateInfo(examTime) {
   if (!examTime || typeof examTime !== 'string') {
@@ -106,10 +144,26 @@ export function ExamsView({ onRequireLogin }) {
   const [quizRefreshing, setQuizRefreshing] = useState(false)
   const [quizError, setQuizError] = useState('')
   const [showSyncModal, setShowSyncModal] = useState(false)
+  const [customExamsWhenLocked, setCustomExamsWhenLocked] = useState([])
+  const [showCustomModal, setShowCustomModal] = useState(false)
+  const [customForm, setCustomForm] = useState(EMPTY_CUSTOM_EXAM_FORM)
+  const [customSaving, setCustomSaving] = useState(false)
+  const [deletingId, setDeletingId] = useState('')
 
-  const applyQuizPayload = useCallback((quizObj) => {
+  const syncExamsCache = useCallback((nextExams) => {
+    SCU_CACHE.set('exams', {
+      quizRequired: false,
+      quiz: null,
+      totalExams: nextExams.length,
+      exams: nextExams,
+      message: nextExams.length ? '获取成功' : '当前区间暂无已排定的考试安排',
+    })
+  }, [])
+
+  const applyQuizPayload = useCallback((quizObj, customList = []) => {
     setQuizRequired(true)
     setQuiz(quizObj || null)
+    setCustomExamsWhenLocked(Array.isArray(customList) ? customList : [])
     setQuizAnswers({})
     setExpandedTips({})
     setQuizError('')
@@ -127,7 +181,7 @@ export function ExamsView({ onRequireLogin }) {
         if (!resp.ok) throw new Error(formatApiError(d, '获取考试安排失败'))
 
         if (d.quizRequired) {
-          applyQuizPayload(d.quiz)
+          applyQuizPayload(d.quiz, d.customExams || [])
           setExams([])
           setCacheNotice('')
           return
@@ -135,6 +189,7 @@ export function ExamsView({ onRequireLogin }) {
 
         setQuizRequired(false)
         setQuiz(null)
+        setCustomExamsWhenLocked([])
         setQuizError('')
         setExams(d.exams || [])
         SCU_CACHE.set('exams', d)
@@ -213,11 +268,12 @@ export function ExamsView({ onRequireLogin }) {
       if (!d.quizRequired) {
         setQuizRequired(false)
         setQuiz(null)
+        setCustomExamsWhenLocked([])
         setExams(d.exams || [])
         SCU_CACHE.set('exams', d)
         toast.success('当前账号已通过考风考纪测试')
       } else {
-        applyQuizPayload(d.quiz)
+        applyQuizPayload(d.quiz, d.customExams || [])
         toast.success('已抽取一组新的考风考纪测试题')
       }
     } catch (e) {
@@ -257,6 +313,7 @@ export function ExamsView({ onRequireLogin }) {
       if (d.passed) {
         setQuizRequired(false)
         setQuiz(null)
+        setCustomExamsWhenLocked([])
         setQuizAnswers({})
         setExpandedTips({})
         setExams(d.exams || [])
@@ -273,7 +330,7 @@ export function ExamsView({ onRequireLogin }) {
       }
 
       if (d.expired && d.quiz) {
-        applyQuizPayload(d.quiz)
+        applyQuizPayload(d.quiz, customExamsWhenLocked)
         setQuizError(d.message || '答题页面已过期，已自动刷新题目，请重新提交')
         toast.warning('页面已刷新，请重新核对提交')
         return
@@ -291,6 +348,103 @@ export function ExamsView({ onRequireLogin }) {
       toast.error(msg)
     } finally {
       setQuizSubmitting(false)
+    }
+  }
+
+  const openAddCustomModal = () => {
+    setCustomForm(EMPTY_CUSTOM_EXAM_FORM)
+    setShowCustomModal(true)
+  }
+
+  const openEditCustomModal = (ex) => {
+    const { examDate, startTime, endTime } = parseFormDateTimes(ex)
+    setCustomForm({
+      id: ex.id || '',
+      courseName: ex.courseName || '',
+      examName: ex.examName || '自主安排',
+      examDate,
+      startTime,
+      endTime,
+      location: ex.location || '',
+      seatNumber: ex.seatNumber || '',
+      examTip: ex.examTip || '',
+    })
+    setShowCustomModal(true)
+  }
+
+  const handleSaveCustomExam = async (e) => {
+    e?.preventDefault?.()
+    if (!customForm.courseName.trim()) {
+      toast.warning('请填写考试课程名称')
+      return
+    }
+    setCustomSaving(true)
+    try {
+      const resp = await apiFetch('/api/exams/custom', {
+        method: 'POST',
+        body: {
+          id: customForm.id || undefined,
+          courseName: customForm.courseName.trim(),
+          examName: customForm.examName || '自主安排',
+          examDate: customForm.examDate,
+          startTime: customForm.startTime,
+          endTime: customForm.endTime,
+          location: customForm.location.trim(),
+          seatNumber: customForm.seatNumber.trim(),
+          examTip: customForm.examTip.trim(),
+        },
+      })
+      if (resp.status === 401) return onRequireLogin()
+      const d = await resp.json().catch(() => ({}))
+      if (!resp.ok || !d?.success) {
+        throw new Error(formatApiError(d, '保存自主考试失败'))
+      }
+      const saved = d.exam
+      if (quizRequired) {
+        setCustomExamsWhenLocked(d.customExams || [])
+      } else {
+        setExams((prev) => {
+          const officialOnly = prev.filter((item) => !item.isCustom)
+          const nextList = [...officialOnly, ...(d.customExams || [saved])]
+          syncExamsCache(nextList)
+          return nextList
+        })
+      }
+      setShowCustomModal(false)
+      toast.success(customForm.id ? `已更新《${saved.courseName}》考试安排` : `已添加自主考试《${saved.courseName}》`)
+    } catch (err) {
+      toast.error(err.message || '保存自主考试失败')
+    } finally {
+      setCustomSaving(false)
+    }
+  }
+
+  const handleDeleteCustomExam = async (ex) => {
+    if (!ex?.id) return
+    setDeletingId(ex.id)
+    try {
+      const resp = await apiFetch(`/api/exams/custom/${encodeURIComponent(ex.id)}`, {
+        method: 'DELETE',
+      })
+      if (resp.status === 401) return onRequireLogin()
+      const d = await resp.json().catch(() => ({}))
+      if (!resp.ok || !d?.success) {
+        throw new Error(formatApiError(d, '删除自主考试失败'))
+      }
+      if (quizRequired) {
+        setCustomExamsWhenLocked(d.customExams || [])
+      } else {
+        setExams((prev) => {
+          const nextList = prev.filter((item) => !(item.isCustom && item.id === ex.id))
+          syncExamsCache(nextList)
+          return nextList
+        })
+      }
+      toast.success(`已删除《${ex.courseName}》`)
+    } catch (err) {
+      toast.error(err.message || '删除自主考试失败')
+    } finally {
+      setDeletingId('')
     }
   }
 
@@ -328,7 +482,7 @@ export function ExamsView({ onRequireLogin }) {
 
   const renderExamCard = (ex, isPast = false) => (
     <div
-      key={`${ex.courseName || ''}_${ex.examTime || ''}_${ex._idx}`}
+      key={ex.id ? `custom_${ex.id}` : `${ex.courseName || ''}_${ex.examTime || ''}_${ex._idx}`}
       className={isPast ? 'scu-card--flat' : 'scu-card'}
       style={{
         padding: '15px 16px',
@@ -341,8 +495,9 @@ export function ExamsView({ onRequireLogin }) {
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10, marginBottom: 10 }}>
         <div style={{ minWidth: 0 }}>
           <div style={{ fontSize: 14.5, fontWeight: 650, lineHeight: 1.35 }}>{ex.courseName || '未命名课程'}</div>
-          {(ex.courseCode || ex.examName) && (
+          {(ex.courseCode || ex.examName || ex.isCustom) && (
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 4, flexWrap: 'wrap' }}>
+              {ex.isCustom && <span className="scu-badge scu-badge--green" style={{ fontSize: 11 }}>手动添加</span>}
               {ex.examName && <span className="scu-badge" style={{ fontSize: 11 }}>{ex.examName}</span>}
               {ex.courseCode && (
                 <span className="scu-num" style={{ fontSize: 11.5, color: 'var(--scu-text-tertiary)' }}>
@@ -381,12 +536,35 @@ export function ExamsView({ onRequireLogin }) {
             提示：{ex.examTip}
           </div>
         )}
+        {ex.isCustom && (
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6, marginTop: 4, paddingTop: 6, borderTop: '1px solid var(--scu-border-subtle)' }}>
+            <button
+              type="button"
+              className="scu-btn scu-btn--ghost scu-btn--sm"
+              style={{ padding: '3px 8px', fontSize: 11.5 }}
+              onClick={() => openEditCustomModal(ex)}
+            >
+              <EditIcon size={11.5} /> 编辑
+            </button>
+            <button
+              type="button"
+              className="scu-btn scu-btn--danger scu-btn--sm"
+              style={{ padding: '3px 8px', fontSize: 11.5 }}
+              disabled={deletingId === ex.id}
+              onClick={() => handleDeleteCustomExam(ex)}
+            >
+              <TrashIcon size={11.5} /> {deletingId === ex.id ? '删除中...' : '删除'}
+            </button>
+          </div>
+        )}
       </div>
     </div>
   )
 
   const quizQuestions = quiz?.questions || []
   const answeredCount = quizQuestions.filter((q) => (quizAnswers[q.id] || []).length > 0).length
+  const customExamCount = quizRequired ? customExamsWhenLocked.length : exams.filter((e) => e.isCustom).length
+  const syncableExamCount = quizRequired ? customExamsWhenLocked.length : exams.length
 
   return (
     <div className="scu-fade-in">
@@ -394,20 +572,31 @@ export function ExamsView({ onRequireLogin }) {
         <div className="scu-toolbar-group" style={{ gap: 8, flexWrap: 'wrap' }}>
           <span style={{ fontSize: 14, fontWeight: 650 }}>考试日程安排</span>
           {quizRequired ? (
-            <span className="scu-badge scu-badge--amber">需先完成考风考纪测试</span>
+            <>
+              <span className="scu-badge scu-badge--amber">需先完成考风考纪测试</span>
+              {customExamCount > 0 && <span className="scu-badge scu-badge--green scu-num">已手动添加 {customExamCount} 门</span>}
+            </>
           ) : (
             <>
               <span className="scu-badge scu-num">共 {exams.length} 门</span>
               {upcomingExams.length > 0 && (
                 <span className="scu-badge scu-badge--blue scu-num">待考 {upcomingExams.length} 门</span>
               )}
+              {customExamCount > 0 && <span className="scu-badge scu-badge--green scu-num">手动 {customExamCount} 门</span>}
               {pastExams.length > 0 && <span className="scu-badge scu-num">已结束 {pastExams.length} 门</span>}
               {cacheNotice && <span className="scu-badge">{cacheNotice}</span>}
             </>
           )}
         </div>
         <div className="scu-toolbar-group" style={{ gap: 8 }}>
-          {!quizRequired && exams.length > 0 && (
+          <button
+            type="button"
+            className="scu-btn scu-btn--sm"
+            onClick={openAddCustomModal}
+          >
+            <PlusIcon size={13} /> 手动添加
+          </button>
+          {syncableExamCount > 0 && (
             <button
               type="button"
               className="scu-btn scu-btn--primary scu-btn--sm"
@@ -614,11 +803,16 @@ export function ExamsView({ onRequireLogin }) {
           </div>
         </div>
       ) : exams.length === 0 ? (
-        <EmptyState
-          icon={<FileTextIcon size={28} />}
-          title="近期暂无已排定的考试安排"
-          subtitle="教务处发布考场与座位信息后将在此自动汇总倒计时"
-        />
+        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 12 }}>
+          <EmptyState
+            icon={<FileTextIcon size={28} />}
+            title="近期暂无已排定的考试安排"
+            subtitle="教务处发布考场与座位信息后将自动汇总，自主安排或随堂考试可点击下方按钮手动添加"
+          />
+          <button type="button" className="scu-btn scu-btn--primary scu-btn--sm" onClick={openAddCustomModal}>
+            <PlusIcon size={13} /> 手动添加自主考试
+          </button>
+        </div>
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
           {/* 最临近考试克制聚焦提示条 */}
@@ -708,8 +902,136 @@ export function ExamsView({ onRequireLogin }) {
         open={showSyncModal}
         onClose={() => setShowSyncModal(false)}
         mode="exams"
-        examCount={exams.length}
+        examCount={syncableExamCount}
       />
+
+      <Modal
+        open={showCustomModal}
+        onClose={() => setShowCustomModal(false)}
+        title={customForm.id ? '编辑自主考试安排' : '手动添加自主考试'}
+        subtitle="支持学院自主安排、随堂测验或实验考核，将自动合并进考试倒计时与手机日历导出"
+        maxWidth={480}
+      >
+        <form onSubmit={handleSaveCustomExam} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 130px', gap: 10 }}>
+            <div>
+              <label style={{ display: 'block', fontSize: 12, color: 'var(--scu-text-sub)', marginBottom: 4 }}>
+                课程名称 <span style={{ color: 'var(--scu-red)' }}>*</span>
+              </label>
+              <input
+                type="text"
+                className="scu-input"
+                placeholder="例如：普通物理实验 / 专业选修课"
+                value={customForm.courseName}
+                onChange={(e) => setCustomForm((p) => ({ ...p, courseName: e.target.value }))}
+                required
+                data-autofocus
+              />
+            </div>
+            <div>
+              <label style={{ display: 'block', fontSize: 12, color: 'var(--scu-text-sub)', marginBottom: 4 }}>
+                考试类别
+              </label>
+              <select
+                className="scu-select"
+                value={customForm.examName}
+                onChange={(e) => setCustomForm((p) => ({ ...p, examName: e.target.value }))}
+              >
+                {CUSTOM_EXAM_CATEGORIES.map((cat) => (
+                  <option key={cat} value={cat}>
+                    {cat}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: '1.2fr 1fr 1fr', gap: 10 }}>
+            <div>
+              <label style={{ display: 'block', fontSize: 12, color: 'var(--scu-text-sub)', marginBottom: 4 }}>
+                考试日期
+              </label>
+              <input
+                type="date"
+                className="scu-input scu-num"
+                value={customForm.examDate}
+                onChange={(e) => setCustomForm((p) => ({ ...p, examDate: e.target.value }))}
+              />
+            </div>
+            <div>
+              <label style={{ display: 'block', fontSize: 12, color: 'var(--scu-text-sub)', marginBottom: 4 }}>
+                开始时间
+              </label>
+              <input
+                type="time"
+                className="scu-input scu-num"
+                value={customForm.startTime}
+                onChange={(e) => setCustomForm((p) => ({ ...p, startTime: e.target.value }))}
+              />
+            </div>
+            <div>
+              <label style={{ display: 'block', fontSize: 12, color: 'var(--scu-text-sub)', marginBottom: 4 }}>
+                结束时间
+              </label>
+              <input
+                type="time"
+                className="scu-input scu-num"
+                value={customForm.endTime}
+                onChange={(e) => setCustomForm((p) => ({ ...p, endTime: e.target.value }))}
+              />
+            </div>
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 120px', gap: 10 }}>
+            <div>
+              <label style={{ display: 'block', fontSize: 12, color: 'var(--scu-text-sub)', marginBottom: 4 }}>
+                考场地点（选填）
+              </label>
+              <input
+                type="text"
+                className="scu-input"
+                placeholder="例如：江安 一教A座 A204"
+                value={customForm.location}
+                onChange={(e) => setCustomForm((p) => ({ ...p, location: e.target.value }))}
+              />
+            </div>
+            <div>
+              <label style={{ display: 'block', fontSize: 12, color: 'var(--scu-text-sub)', marginBottom: 4 }}>
+                座位号（选填）
+              </label>
+              <input
+                type="text"
+                className="scu-input scu-num"
+                placeholder="留空按现场"
+                value={customForm.seatNumber}
+                onChange={(e) => setCustomForm((p) => ({ ...p, seatNumber: e.target.value }))}
+              />
+            </div>
+          </div>
+
+          <div>
+            <label style={{ display: 'block', fontSize: 12, color: 'var(--scu-text-sub)', marginBottom: 4 }}>
+              考试提示 / 备注（选填）
+            </label>
+            <input
+              type="text"
+              className="scu-input"
+              placeholder="例如：开卷考试，可携带纸质教材与笔记"
+              value={customForm.examTip}
+              onChange={(e) => setCustomForm((p) => ({ ...p, examTip: e.target.value }))}
+            />
+          </div>
+
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
+            <button type="button" className="scu-btn scu-btn--ghost" onClick={() => setShowCustomModal(false)}>
+              取消
+            </button>
+            <button type="submit" className="scu-btn scu-btn--primary" disabled={customSaving}>
+              {customSaving ? '保存中...' : customForm.id ? '保存修改' : '确认添加'}
+            </button>
+          </div>
+        </form>
+      </Modal>
     </div>
   )
 }

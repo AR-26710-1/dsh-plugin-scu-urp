@@ -212,8 +212,10 @@ try:
     from path_utils import get_data_dir
 
     TODOS_FILE = os.path.join(get_data_dir(), "todos.json")
+    CUSTOM_EXAMS_FILE = os.path.join(get_data_dir(), "custom_exams.json")
 except Exception:
     TODOS_FILE = os.path.join(os.path.dirname(__file__), "..", "data", "todos.json")
+    CUSTOM_EXAMS_FILE = os.path.join(os.path.dirname(__file__), "..", "data", "custom_exams.json")
 
 
 def load_todos() -> List[Dict[str, Any]]:
@@ -225,6 +227,17 @@ def load_todos() -> List[Dict[str, Any]]:
 def save_todos(todos: List[Dict[str, Any]]) -> bool:
     """线程安全原子保存随堂待办列表"""
     return write_json_atomic(TODOS_FILE, todos if isinstance(todos, list) else [])
+
+
+def load_custom_exams() -> List[Dict[str, Any]]:
+    """线程安全高速读取用户手动添加的自主安排考试列表"""
+    data = read_json_file_cached(CUSTOM_EXAMS_FILE, default=[])
+    return data if isinstance(data, list) else []
+
+
+def save_custom_exams(exams: List[Dict[str, Any]]) -> bool:
+    """线程安全原子保存用户手动添加的自主安排考试列表"""
+    return write_json_atomic(CUSTOM_EXAMS_FILE, exams if isinstance(exams, list) else [])
 
 
 # ================== 凭据初始化与测试隔离辅助 ==================

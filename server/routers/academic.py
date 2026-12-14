@@ -5,6 +5,7 @@ import asyncio
 import csv
 import datetime
 import io
+import uuid
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Body, HTTPException, Query, Response
@@ -64,6 +65,19 @@ class CalendarLanShareSwitchIpRequest(BaseModel):
     ip: str
 
 
+class CustomExamUpsertRequest(BaseModel):
+    id: Optional[str] = None
+    courseName: str
+    examName: Optional[str] = "自主安排"
+    examDate: Optional[str] = ""
+    startTime: Optional[str] = ""
+    endTime: Optional[str] = ""
+    examTime: Optional[str] = ""
+    location: Optional[str] = ""
+    seatNumber: Optional[str] = ""
+    examTip: Optional[str] = ""
+
+
 def _get_cached_or_fetch_schedule(refresh: bool = False) -> Dict[str, Any]:
     """优先复用 3 分钟内存缓存获取课表数据（内置 Per-Key Single-Flight 防并发击穿）"""
     return state.api_cache.get_or_fetch(
@@ -82,6 +96,74 @@ def _get_cached_or_fetch_grades(refresh: bool = False) -> Dict[str, Any]:
         fetcher=state.client.get_grades,
         force_refresh=refresh,
     )
+
+
+def _normalize_custom_exam_record(req: CustomExamUpsertRequest, existing_id: Optional[str] = None) -> Dict[str, Any]:
+    course_name = (req.courseName or "").strip()
+    if not course_name:
+        raise HTTPException(status_code=400, detail="请填写考试课程名称")
+
+    exam_date = (req.examDate or "").strip()
+    if exam_date:
+        try:
+            datetime.date.fromisoformat(exam_date)
+        except ValueError:
+            raise HTTPException(status_code=400, detail=f"无效的考试日期格式: {exam_date}，需为 YYYY-MM-DD")
+
+    start_time = (req.startTime or "").strip()
+    end_time = (req.endTime or "").strip()
+    exam_time = (req.examTime or "").strip()
+
+    if not exam_time and exam_date:
+        if start_time and end_time:
+            exam_time = f"{exam_date} {start_time}-{end_time}"
+        elif start_time:
+            exam_time = f"{exam_date} {start_time}"
+        else:
+            exam_time = exam_date
+
+    exam_name = (req.examName or "").strip() or "自主安排"
+    record_id = (existing_id or req.id or "").strip() or f"custom_exam_{uuid.uuid4().hex[:10]}"
+
+    return {
+        "id": record_id,
+        "courseName": course_name,
+        "courseCode": "",
+        "unitNumber": "",
+        "termName": "",
+        "examName": exam_name,
+        "examDate": exam_date,
+        "startTime": start_time,
+        "endTime": end_time,
+        "examTime": exam_time,
+        "location": (req.location or "").strip(),
+        "seatNumber": (req.seatNumber or "").strip(),
+        "admissionNumber": "",
+        "examTip": (req.examTip or "").strip(),
+        "status": exam_name,
+        "isCustom": True,
+        "updatedAt": int(datetime.datetime.now().timestamp()),
+    }
+
+
+def _merge_official_and_custom_exams(official_data: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """将官方考试日程与本地自主添加的考试安排安全合并（不修改缓存原对象）"""
+    merged = dict(official_data or {})
+    custom_exams = [dict(item, isCustom=True) for item in state.load_custom_exams() if isinstance(item, dict)]
+
+    if merged.get("quizRequired"):
+        merged["customExams"] = custom_exams
+        merged["customCount"] = len(custom_exams)
+        return merged
+
+    official_list = [dict(item, isCustom=False) for item in (merged.get("exams") or []) if isinstance(item, dict)]
+    combined = official_list + custom_exams
+    merged["exams"] = combined
+    merged["officialCount"] = len(official_list)
+    merged["customCount"] = len(custom_exams)
+    merged["totalExams"] = len(combined)
+    merged["message"] = "当前区间暂无已排定的考试安排" if not combined else "获取成功"
+    return merged
 
 
 def _get_cached_or_fetch_exams(refresh: bool = False) -> Dict[str, Any]:
@@ -134,11 +216,17 @@ def _build_schedule_ics_bundle(
     included_exam_count = 0
     if include_exams:
         try:
-            exam_data = _get_cached_or_fetch_exams(refresh=False)
-            if not exam_data.get("quizRequired") and exam_data.get("exams"):
+            official_data = _get_cached_or_fetch_exams(refresh=False)
+            merged_exam_data = _merge_official_and_custom_exams(official_data)
+            exams_for_export = (
+                merged_exam_data.get("customExams") or []
+                if merged_exam_data.get("quizRequired")
+                else merged_exam_data.get("exams") or []
+            )
+            if exams_for_export:
                 alarms = exam_alarm_minutes_list if exam_alarm_minutes_list is not None else [1440, 60]
                 exam_lines, exam_cnt, _ = build_exam_vevent_lines(
-                    exams=exam_data["exams"],
+                    exams=exams_for_export,
                     alarm_minutes_list=alarms,
                     include_past=include_past_exams,
                 )
@@ -161,9 +249,14 @@ def _build_exams_ics_bundle(
     alarm_minutes: Optional[int] = None,
     include_past: bool = False,
 ) -> tuple[str, int, int, List[int]]:
-    exam_data = _get_cached_or_fetch_exams(refresh=False)
-    if exam_data.get("quizRequired"):
-        raise HTTPException(status_code=409, detail="请先完成考风考纪测试解锁考试安排后再导出")
+    official_data = _get_cached_or_fetch_exams(refresh=False)
+    merged_data = _merge_official_and_custom_exams(official_data)
+    if merged_data.get("quizRequired"):
+        exams_to_export = merged_data.get("customExams") or []
+        if not exams_to_export:
+            raise HTTPException(status_code=409, detail="请先完成考风考纪测试解锁考试安排，或先手动添加自主考试后再导出")
+    else:
+        exams_to_export = merged_data.get("exams") or []
 
     raw_alarms: Any = alarm_minutes_list
     if raw_alarms is None:
@@ -172,7 +265,7 @@ def _build_exams_ics_bundle(
 
     owner_tag = state.client.student_name or state.client.username or "川大学子"
     ics_text, exported_count, skipped_count = generate_exams_ics(
-        exams=exam_data.get("exams") or [],
+        exams=exams_to_export,
         alarm_minutes_list=alarms_used,
         include_past=include_past,
         calendar_name=f"川大考试日程 ({owner_tag})",
@@ -255,18 +348,55 @@ async def get_grades(refresh: bool = Query(default=False, description="是否跳
 
 @router.get("/api/exams")
 async def get_exams(refresh: bool = Query(default=False, description="是否跳过本地缓存强制刷新")):
-    """获取考试日程（命中 5 分钟已解锁内存缓存时直出；考风考纪测试拦截态不缓存）"""
+    """获取考试日程（自动合并本地自主安排考试；命中 5 分钟已解锁内存缓存时零上游请求直出）"""
     if state.client.is_logged_in and not refresh:
         cached = state.api_cache.get("exams", ttl_seconds=300)
         if isinstance(cached, dict) and not cached.get("quizRequired"):
-            raw_bytes = state.api_cache.get_json_bytes("exams", ttl_seconds=300)
-            if raw_bytes is not None:
-                return Response(content=raw_bytes, media_type="application/json")
+            return _merge_official_and_custom_exams(cached)
     await asyncio.to_thread(state.ensure_authenticated)
     try:
-        return await asyncio.to_thread(_get_cached_or_fetch_exams, refresh)
+        official_data = await asyncio.to_thread(_get_cached_or_fetch_exams, refresh)
+        return _merge_official_and_custom_exams(official_data)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"获取考试日程失败: {str(e)}")
+
+
+@router.get("/api/exams/custom")
+async def list_custom_exams():
+    """读取所有手动添加的自主安排考试"""
+    items = [dict(item, isCustom=True) for item in state.load_custom_exams() if isinstance(item, dict)]
+    return {"success": True, "customExams": items}
+
+
+@router.post("/api/exams/custom")
+def upsert_custom_exam(req: CustomExamUpsertRequest):
+    """新增或更新一条手动自主安排考试"""
+    existing = [dict(item) for item in state.load_custom_exams() if isinstance(item, dict)]
+    req_id = (req.id or "").strip()
+    target_idx = next((idx for idx, item in enumerate(existing) if str(item.get("id") or "") == req_id), -1) if req_id else -1
+
+    record = _normalize_custom_exam_record(req, existing_id=req_id if target_idx >= 0 else None)
+    if target_idx >= 0:
+        existing[target_idx] = record
+    else:
+        existing.append(record)
+
+    ok = state.save_custom_exams(existing)
+    if not ok:
+        raise HTTPException(status_code=500, detail="保存自主考试记录失败")
+    return {"success": True, "exam": record, "customExams": existing}
+
+
+@router.delete("/api/exams/custom/{exam_id}")
+def delete_custom_exam(exam_id: str):
+    """删除一条手动添加的自主安排考试"""
+    clean_id = (exam_id or "").strip()
+    existing = [dict(item) for item in state.load_custom_exams() if isinstance(item, dict)]
+    next_items = [item for item in existing if str(item.get("id") or "") != clean_id]
+    deleted = len(next_items) != len(existing)
+    if deleted and not state.save_custom_exams(next_items):
+        raise HTTPException(status_code=500, detail="删除自主考试记录失败")
+    return {"success": True, "deleted": deleted, "customExams": next_items}
 
 
 @router.post("/api/exams/discipline-quiz/refresh")
@@ -279,14 +409,14 @@ async def refresh_exam_discipline_quiz():
             state.api_cache.set("exams", data)
         else:
             state.api_cache.invalidate("exams")
-        return data
+        return _merge_official_and_custom_exams(data)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"刷新考风考纪题目失败: {str(e)}")
 
 
 @router.post("/api/exams/discipline-quiz/submit")
 async def submit_exam_discipline_quiz(req: ExamQuizSubmitRequest = Body(default=ExamQuizSubmitRequest())):
-    """提交考风考纪测试答案，通过后自动解锁并同步最新考试安排"""
+    """提交考风考纪测试答案，通过后自动解锁并同步最新考试安排（含自主安排合并）"""
     await asyncio.to_thread(state.ensure_authenticated)
     try:
         res = await asyncio.to_thread(
@@ -298,13 +428,16 @@ async def submit_exam_discipline_quiz(req: ExamQuizSubmitRequest = Body(default=
         if res.get("passed"):
             state.api_cache.invalidate("exams")
             if not res.get("quizRequired"):
-                state.api_cache.set("exams", {
+                official_snapshot = {
                     "quizRequired": False,
                     "quiz": None,
                     "totalExams": res.get("totalExams", 0),
                     "exams": res.get("exams", []),
                     "message": res.get("message", "获取成功"),
-                })
+                }
+                state.api_cache.set("exams", official_snapshot)
+                merged = _merge_official_and_custom_exams(official_snapshot)
+                return {**res, **merged}
         return res
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))

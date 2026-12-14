@@ -954,7 +954,7 @@ export function apply(ctx, config) {
         }
         const exams = value.data.exams || []
         if (exams.length === 0) return [{ type: 'text', text: '近期暂无已排定的考试安排。' }]
-        const list = exams.map(e => `• **${e.courseName}**\n  时间: ${e.examTime}\n  考场: ${e.location || '待定'} (座位: ${e.seatNumber || '见现场'})`).join('\n')
+        const list = exams.map(e => `• **${e.courseName}**${e.isCustom ? ' `[手动添加]`' : ''}\n  时间: ${e.examTime || '时间待定'}\n  考场: ${e.location || '待定'} (座位: ${e.seatNumber || '见现场'})`).join('\n')
         return [{ type: 'text', text: `**已排定考试安排 (${exams.length} 门)**:\n${list}` }]
       },
       execute: () => callBackend('/api/exams'),

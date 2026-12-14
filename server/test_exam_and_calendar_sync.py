@@ -529,7 +529,9 @@ class TestAcademicExamAndShareRoutes(unittest.TestCase):
     def setUpClass(cls):
         cls._tmpdir = tempfile.TemporaryDirectory(prefix="scu_exam_route_test_")
         cls._orig_cred_store = state.cred_store
+        cls._orig_custom_exams_file = state.CUSTOM_EXAMS_FILE
         tmp_root = Path(cls._tmpdir.name)
+        state.CUSTOM_EXAMS_FILE = str(tmp_root / "custom_exams.json")
         cls.test_cred_store = CredentialStore(
             file_path=tmp_root / ".credentials.json",
             master_key_path=tmp_root / ".cred_master.secret",
@@ -542,11 +544,13 @@ class TestAcademicExamAndShareRoutes(unittest.TestCase):
     def tearDownClass(cls):
         lan_share_manager.shutdown()
         state.api_cache.invalidate()
+        state.CUSTOM_EXAMS_FILE = cls._orig_custom_exams_file
         state.set_cred_store(cls._orig_cred_store)
         cls._tmpdir.cleanup()
 
     def setUp(self):
         state.api_cache.invalidate()
+        state.save_custom_exams([])
         state.client.is_logged_in = True
         with state.client._exam_quiz_lock:
             state.client._exam_quiz_state = None
@@ -662,6 +666,101 @@ class TestAcademicExamAndShareRoutes(unittest.TestCase):
             r_del = self.api.delete(f"/api/calendar/lan-share/{d_share['token']}", headers=self.headers)
             self.assertEqual(r_del.status_code, 200)
             self.assertTrue(r_del.json()["revoked"])
+
+    def test_custom_exams_crud_merge_and_calendar_export(self):
+        """验证自主安排考试的增删改查、必填校验、与官方考试合并以及同步日历/扫码导出"""
+        def fake_req(method, path, **kwargs):
+            if method == "GET" and path.startswith("/student/examinationManagement/examPlan/index"):
+                return _FakeResp(text=SAMPLE_TIMELINE_UNLOCKED_HTML)
+            raise AssertionError(f"Unexpected call: {method} {path}")
+
+        with patch.object(state, "ensure_authenticated", return_value=True), \
+             patch.object(state.client, "request", side_effect=fake_req):
+
+            # 1. 空课程名校验返回 400
+            r_bad = self.api.post(
+                "/api/exams/custom",
+                json={"courseName": "   ", "examDate": "2027-01-10"},
+                headers=self.headers,
+            )
+            self.assertEqual(r_bad.status_code, 400)
+
+            # 2. 新增自主考试
+            r_add = self.api.post(
+                "/api/exams/custom",
+                json={
+                    "courseName": "普通物理实验",
+                    "examName": "实验考核",
+                    "examDate": "2027-01-10",
+                    "startTime": "09:00",
+                    "endTime": "11:00",
+                    "location": "江安 二基楼B301",
+                    "seatNumber": "09",
+                    "examTip": "开卷，可携带实验报告",
+                },
+                headers=self.headers,
+            )
+            self.assertEqual(r_add.status_code, 200)
+            d_add = r_add.json()
+            self.assertTrue(d_add["success"])
+            custom_id = d_add["exam"]["id"]
+            self.assertTrue(d_add["exam"]["isCustom"])
+            self.assertEqual(d_add["exam"]["examTime"], "2027-01-10 09:00-11:00")
+
+            # 3. 查询列表应包含官方(2门) + 自主(1门) = 3门
+            r_list = self.api.get("/api/exams", headers=self.headers)
+            self.assertEqual(r_list.status_code, 200)
+            d_list = r_list.json()
+            self.assertEqual(d_list["totalExams"], 3)
+            self.assertEqual(d_list["officialCount"], 2)
+            self.assertEqual(d_list["customCount"], 1)
+
+            # 4. 按 id 编辑自主考试
+            r_edit = self.api.post(
+                "/api/exams/custom",
+                json={
+                    "id": custom_id,
+                    "courseName": "普通物理实验（修订）",
+                    "examName": "自主安排",
+                    "examDate": "2027-01-11",
+                    "startTime": "14:00",
+                    "endTime": "16:00",
+                    "location": "江安 二基楼B302",
+                    "seatNumber": "15",
+                },
+                headers=self.headers,
+            )
+            self.assertEqual(r_edit.status_code, 200)
+            self.assertEqual(len(r_edit.json()["customExams"]), 1)
+            self.assertEqual(r_edit.json()["exam"]["courseName"], "普通物理实验（修订）")
+
+            # 5. 导出 .ics 与扫码分享应自动包含自主考试 (共 3 场)
+            r_ics = self.api.post(
+                "/api/exams/export-ics",
+                json={"alarmMinutesList": [1440, 60], "includePast": True, "download": True},
+                headers=self.headers,
+            )
+            self.assertEqual(r_ics.status_code, 200)
+            self.assertIn("【考试】普通物理实验（修订）（座号 15）", r_ics.text)
+
+            r_share = self.api.post(
+                "/api/calendar/lan-share",
+                json={"kind": "exams", "includePast": True},
+                headers=self.headers,
+            )
+            self.assertEqual(r_share.status_code, 200)
+            self.assertEqual(r_share.json()["eventCount"], 3)
+            self.api.delete(f"/api/calendar/lan-share/{r_share.json()['token']}", headers=self.headers)
+
+            # 6. 删除后立即反映到 /api/exams (仅剩官方 2 门)
+            r_del = self.api.delete(f"/api/exams/custom/{custom_id}", headers=self.headers)
+            self.assertEqual(r_del.status_code, 200)
+            self.assertTrue(r_del.json()["deleted"])
+
+            r_after = self.api.get("/api/exams", headers=self.headers)
+            self.assertEqual(r_after.status_code, 200)
+            self.assertEqual(r_after.json()["totalExams"], 2)
+            self.assertEqual(r_after.json()["customCount"], 0)
 
 
 if __name__ == "__main__":
