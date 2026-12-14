@@ -56,3 +56,11 @@ data/
 
 # Promo video rendered outputs
 promo-video/*.mp4
+
+# Standalone Web, Tauri 2 & MCP Server build outputs
+dist-web/
+mcp/target/
+src-tauri/target/
+src-tauri/gen/
+src-tauri/resources/python-runtime/
+src-tauri/resources/server/
