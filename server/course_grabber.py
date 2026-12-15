@@ -33,20 +33,29 @@ from storage_utils import write_json_atomic
 _RE_TOKEN_VAL_32 = re.compile(r'value=["\']([a-zA-Z0-9]{32})["\']')
 _RE_NON_ALNUM = re.compile(r"[^a-zA-Z0-9]")
 _FAJHH_PATTERNS = tuple(
-    re.compile(p)
+    re.compile(p, re.IGNORECASE)
     for p in (
-        r"fajhh=(\d+)",
-        r"name[\"']fajhh[\"']\s+value[\"'](\d+)[\"']",
-        r"value[\"'](\d+)[\"']\s+name[\"']fajhh[\"']",
-        r"fajhh\s*=\s*[\"'](\d+)[\"']",
-        r"fajhh[\"']?\s*:\s*[\"']?(\d+)[\"']?",
+        r'(?:id|name)=["\']fajhh["\'][^>]*value=["\'](\d+)["\']',
+        r'value=["\'](\d+)["\'][^>]*(?:id|name)=["\']fajhh["\']',
+        r'fajhh=(\d+)',
+        r'fajhh\s*=\s*["\'](\d+)["\']',
+        r'["\']?fajhh["\']?\s*:\s*["\']?(\d+)["\']?',
+    )
+)
+_SJ_PATTERNS = tuple(
+    re.compile(p, re.IGNORECASE)
+    for p in (
+        r'(?:id|name)=["\']sj["\'][^>]*value=["\']([^"\']+)["\']',
+        r'value=["\']([^"\']+)["\'][^>]*(?:id|name)=["\']sj["\']',
     )
 )
 
 
 @functools.lru_cache(maxsize=512)
 def _encode_course_name_cached(name_with_seq: str) -> str:
-    return ",".join(str(ord(ch)) for ch in name_with_seq)
+    if not name_with_seq:
+        return ""
+    return ",".join(str(ord(ch)) for ch in name_with_seq) + ","
 
 logger = logging.getLogger("CourseGrabber")
 
@@ -57,6 +66,8 @@ PLAN_COURSE_SELECT_URL = f"{BASE_URL}/student/courseSelect/planCourse/courseList
 DEPART_COURSE_SELECT_URL = f"{BASE_URL}/student/courseSelect/departCourse/courseList"
 SCHOOL_COURSE_SELECT_URL = f"{BASE_URL}/student/courseSelect/schoolCourse/courseList"
 COURSE_SUBMIT_URL = f"{BASE_URL}/student/courseSelect/selectCourse/checkInputCodeAndSubmit"
+COURSE_WAITING_URL = f"{BASE_URL}/student/courseSelect/selectCourse/waitingfor"
+COURSE_RESULT_QUERY_URL = f"{BASE_URL}/student/courseSelect/selectResult/query"
 YZM_PIC_URL = f"{BASE_URL}/student/courseSelect/selectCourse/getYzmPic.jpg"
 
 HTTP_HEADERS = {
@@ -73,6 +84,7 @@ PHASE_META = {
         "id": "free",
         "name": "自由选课(补退选)",
         "dealType": "5",
+        "indexUrl": f"{BASE_URL}/student/courseSelect/freeCourse/index",
         "url": FREE_COURSE_SELECT_URL,
         "listKey": "rwRxkZlList",
         "needMajorId": False,
@@ -81,6 +93,7 @@ PHASE_META = {
         "id": "plan",
         "name": "培养方案选课",
         "dealType": "2",
+        "indexUrl": f"{BASE_URL}/student/courseSelect/planCourse/index",
         "url": PLAN_COURSE_SELECT_URL,
         "listKey": "rwfalist",
         "needMajorId": True,
@@ -89,6 +102,7 @@ PHASE_META = {
         "id": "depart",
         "name": "院系课程",
         "dealType": "4",
+        "indexUrl": f"{BASE_URL}/student/courseSelect/departCourse/index",
         "url": DEPART_COURSE_SELECT_URL,
         "listKey": "rwXirxkZlList",
         "needMajorId": True,
@@ -97,6 +111,7 @@ PHASE_META = {
         "id": "school",
         "name": "校级公选课",
         "dealType": "3",
+        "indexUrl": f"{BASE_URL}/student/courseSelect/schoolCourse/index",
         "url": SCHOOL_COURSE_SELECT_URL,
         "listKey": "rwXarxkZlList",
         "needMajorId": False,
@@ -109,7 +124,412 @@ class GrabStatus(str, Enum):
     GRABBING = "GRABBING"      # 抢课轮询中
     SUCCESS = "SUCCESS"        # 已成功抢到
     FAILED = "FAILED"          # 失败 (达上限熔断或不可选)
-    CANCELLED = "CANCELLED"    # 已取消 (手动取消或备选组同组触发)
+    CANCELLED = "CANCELLED"    # 已取消 (手动取消、硬性校验错误自动取消或备选组同组触发)
+
+
+class GrabOutcomeKind(str, Enum):
+    SUCCESS = "SUCCESS"        # 明确选课/预选成功
+    FATAL_STOP = "FATAL_STOP"  # 不可重试硬性校验失败 (时间冲突/院系专业不符/已选/规则限制等)
+    SEATS_FULL = "SEATS_FULL"  # 课余量不足/人数已满 (正常等待捡漏，不触发连续失败熔断)
+    RETRYABLE = "RETRYABLE"    # 验证码/Token/网络/排队超时等临时异常 (计入连续失败熔断)
+
+
+ERROR_CATEGORY_LABELS: Dict[str, str] = {
+    "TIME_CONFLICT": "上课时间冲突",
+    "RESTRICTION_MISMATCH": "选课限制不符",
+    "ALREADY_ENROLLED": "课程已选/已修",
+    "RULE_LIMIT": "选课规则限制",
+    "COURSE_ABNORMAL": "课程/选课参数异常",
+    "SEATS_FULL": "课余量不足",
+    "CAPTCHA_OR_TOKEN": "验证码或Token校验异常",
+    "NETWORK_OR_TIMEOUT": "网络或排队异常",
+}
+
+_DAY_CHAR_MAP: Dict[str, int] = {
+    "一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "日": 7, "天": 7,
+    "1": 1, "2": 2, "3": 3, "4": 4, "5": 5, "6": 6, "7": 7,
+}
+_DAY_NUM_CN: Dict[int, str] = {
+    1: "周一", 2: "周二", 3: "周三", 4: "周四", 5: "周五", 6: "周六", 7: "周日",
+}
+_RE_WEEK_RANGE = re.compile(r"(?:第)?(\d+)(?:[-~至到](\d+))?周(?:\(([单双])\)|([单双]))?")
+_RE_WEEK_LIST = re.compile(r"((?:\d+[、,，\s]+)+\d+)周")
+_RE_DIGITS = re.compile(r"\d+")
+_RE_HTML_TAGS = re.compile(r"<[^>]+>")
+_RE_MULTI_WS = re.compile(r"[ \t\r\n]+")
+_RE_TEXT_SCHED_SEG = re.compile(
+    r"(?:周|星期)([一二三四五六日天1-7])\s*(?:第)?(\d+)(?:[-~至到](\d+))?节?"
+)
+_RE_STUDENT_ID_13 = re.compile(r"\b(\d{13})\b")
+_RE_REDIS_KEY_1 = re.compile(r"redisKey\s*[:=]\s*['\"]([^'\"]+)['\"]", re.IGNORECASE)
+_RE_REDIS_KEY_2 = re.compile(r"(?:id|name)=['\"]redisKey['\"][^>]*value=['\"]([^'\"]+)['\"]", re.IGNORECASE)
+_RE_REDIS_KEY_3 = re.compile(r"value=['\"]([^'\"]+)['\"][^>]*(?:id|name)=['\"]redisKey['\"]", re.IGNORECASE)
+_RE_SPLIT_DELIM = re.compile(r"[,;；/\n]|<br\s*/?>", re.IGNORECASE)
+
+
+def parse_class_weeks(bitmap: str) -> List[int]:
+    """解析 24 位周次位图字符串"""
+    if not bitmap or not isinstance(bitmap, str):
+        return []
+    return [idx + 1 for idx, ch in enumerate(bitmap.strip()[:30]) if ch == "1"]
+
+
+def parse_weeks_from_description(desc: str) -> List[int]:
+    """从周次文字描述（如 '1-16周', '1-15周(单)', '1,3,5周'）解析整型周次列表"""
+    if not desc or not isinstance(desc, str):
+        return []
+    weeks = set()
+    for m in _RE_WEEK_RANGE.finditer(desc):
+        try:
+            start = int(m.group(1))
+            end = int(m.group(2)) if m.group(2) else start
+            odd_even = m.group(3) or m.group(4) or ""
+            if not odd_even:
+                tail = desc[m.end():m.end() + 4]
+                if "单" in tail:
+                    odd_even = "单"
+                elif "双" in tail:
+                    odd_even = "双"
+            if 1 <= start <= 30 and 1 <= end <= 30:
+                lo, hi = min(start, end), max(start, end)
+                for w in range(lo, hi + 1):
+                    if odd_even == "单" and w % 2 == 0:
+                        continue
+                    if odd_even == "双" and w % 2 == 1:
+                        continue
+                    weeks.add(w)
+        except Exception:
+            continue
+
+    m_list = _RE_WEEK_LIST.search(desc)
+    if m_list:
+        for num_s in _RE_DIGITS.findall(m_list.group(1)):
+            try:
+                w = int(num_s)
+                if 1 <= w <= 30:
+                    weeks.add(w)
+            except Exception:
+                pass
+    return sorted(weeks)
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    if val is None or val == "":
+        return default
+    try:
+        return int(float(str(val).strip()))
+    except Exception:
+        return default
+
+
+def _parse_day_value(val: Any) -> int:
+    if isinstance(val, int):
+        return val if 1 <= val <= 7 else 0
+    s = str(val or "").strip()
+    if not s:
+        return 0
+    s = s.replace("星期", "").replace("周", "").strip()
+    return _DAY_CHAR_MAP.get(s, 0)
+
+
+def _normalize_campus_name(raw_campus: Any) -> str:
+    s = str(raw_campus or "").strip()
+    if not s:
+        return ""
+    if s == "01":
+        return "望江"
+    if s == "02":
+        return "华西"
+    if s == "03":
+        return "江安"
+    if s.endswith("校区") and len(s) > 2:
+        s = s[:-2].strip()
+    return s
+
+
+def format_building_room(building: str = "", classroom: str = "") -> str:
+    """将教学楼与教室号规范拼接（如 '综合楼B座 B114'、'一教B座 B203'）"""
+    b = str(building or "").strip()
+    r = str(classroom or "").strip()
+    if b and r:
+        if b in r:
+            return r
+        return f"{b} {r}"
+    return b or r
+
+
+def format_full_location(campus: str = "", building: str = "", classroom: str = "") -> str:
+    """将校区、教学楼与教室号拼接为完整可读地点（如 '江安 · 综合楼B座 B114'）"""
+    c = _normalize_campus_name(campus)
+    br = format_building_room(building, classroom)
+    if c and br:
+        if br.startswith(c):
+            return br
+        return f"{c} · {br}"
+    return c or br
+
+
+def summarize_location_from_schedules(
+    schedules: List[Dict[str, Any]],
+    fallback_campus: str = "",
+    fallback_building: str = "",
+    fallback_classroom: str = "",
+) -> Tuple[str, str, str]:
+    """
+    基于排课片段汇总去重后的 (校区汇总, 含教学楼的教室汇总, 完整地点汇总)。
+    """
+    campuses: List[str] = []
+    rooms: List[str] = []
+    full_locs: List[str] = []
+    fb_c = _normalize_campus_name(fallback_campus)
+    fb_b = str(fallback_building or "").strip()
+    fb_r = str(fallback_classroom or "").strip()
+
+    for s in schedules or []:
+        if not isinstance(s, dict):
+            continue
+        sc = _normalize_campus_name(s.get("campus") or fb_c)
+        sb = str(s.get("building") or "").strip()
+        sr = str(s.get("classroom") or "").strip()
+        if sc and sc not in campuses:
+            campuses.append(sc)
+        br = format_building_room(sb, sr)
+        if br and br not in rooms:
+            rooms.append(br)
+        fl = format_full_location(sc, sb or fb_b, sr or fb_r)
+        if fl and fl not in full_locs:
+            full_locs.append(fl)
+
+    if not campuses and fb_c:
+        campuses.append(fb_c)
+    if not rooms:
+        fb_br = format_building_room(fb_b, fb_r)
+        if fb_br:
+            rooms.append(fb_br)
+    if not full_locs:
+        fb_fl = format_full_location(fb_c, fb_b, fb_r)
+        if fb_fl:
+            full_locs.append(fb_fl)
+
+    return "/".join(campuses), " / ".join(rooms), " / ".join(full_locs)
+
+
+def _dedup_schedules(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """按时段与地点（含校区与教学楼）去重并规范化排课片段"""
+    merged: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        day = _safe_int(item.get("day"), 0)
+        start_sess = _safe_int(item.get("startSession"), 0)
+        cont_sess = max(1, _safe_int(item.get("continuingSessions"), 1))
+        if not (1 <= day <= 7 and 1 <= start_sess <= 12):
+            continue
+        cont_sess = min(13 - start_sess, cont_sess)
+        weeks = sorted({int(w) for w in (item.get("weeks") or []) if isinstance(w, (int, float)) or str(w).isdigit()})
+        week_desc = str(item.get("weekDescription") or "").strip()
+        campus = _normalize_campus_name(item.get("campus") or "")
+        building = str(item.get("building") or "").strip()
+        classroom = str(item.get("classroom") or "").strip()
+
+        key = (day, start_sess, cont_sess, tuple(weeks), week_desc, campus, building, classroom)
+        if key not in merged:
+            merged[key] = {
+                "day": day,
+                "startSession": start_sess,
+                "continuingSessions": cont_sess,
+                "weeks": weeks,
+                "weekDescription": week_desc,
+                "campus": campus,
+                "building": building,
+                "classroom": classroom,
+            }
+    return sorted(merged.values(), key=lambda x: (x["day"], x["startSession"], x["continuingSessions"]))
+
+
+def parse_course_schedules(raw: dict) -> List[Dict[str, Any]]:
+    """
+    将教务处课程/已选课程原始记录解析为标准排课列表：
+    [{"day": int, "startSession": int, "continuingSessions": int, "weeks": [...],
+      "weekDescription": str, "campus": str, "building": str, "classroom": str}]
+    """
+    if not isinstance(raw, dict):
+        return []
+
+    parsed: List[Dict[str, Any]] = []
+
+    # 1. 优先解析 timeAndPlaceList（选课 yxkclist 或检索详情常见字段）
+    tp_list = raw.get("timeAndPlaceList") or raw.get("TIMEANDPLACELIST")
+    if isinstance(tp_list, str) and tp_list.strip().startswith("["):
+        try:
+            tp_list = json.loads(tp_list)
+        except Exception:
+            tp_list = []
+
+    if isinstance(tp_list, list) and len(tp_list) > 0:
+        for tp in tp_list:
+            if not isinstance(tp, dict):
+                continue
+            day = _parse_day_value(tp.get("classDay") or tp.get("skxq") or tp.get("day"))
+            start_sess = _safe_int(tp.get("classSessions") or tp.get("skjc") or tp.get("startSession"), 0)
+            cont_sess = _safe_int(tp.get("continuingSession") or tp.get("continuingSessions") or tp.get("cxjc"), 2) or 2
+            bitmap = str(tp.get("classWeek") or tp.get("skzc") or "").strip()
+            week_desc = str(tp.get("weekDescription") or tp.get("zcsm") or raw.get("zcsm") or "").strip()
+            weeks = parse_class_weeks(bitmap)
+            if not weeks and week_desc:
+                weeks = parse_weeks_from_description(week_desc)
+            if 1 <= day <= 7 and 1 <= start_sess <= 12:
+                parsed.append({
+                    "day": day,
+                    "startSession": start_sess,
+                    "continuingSessions": max(1, min(13 - start_sess, cont_sess)),
+                    "weeks": weeks,
+                    "weekDescription": week_desc,
+                    "campus": _normalize_campus_name(
+                        tp.get("campusName")
+                        or tp.get("xqm")
+                        or tp.get("XQM")
+                        or tp.get("xq")
+                        or raw.get("xqm")
+                        or raw.get("XQM")
+                        or raw.get("kkxqm")
+                        or raw.get("KKXQM")
+                        or raw.get("campusName")
+                        or raw.get("xq")
+                        or raw.get("XQ")
+                        or raw.get("kkxqh")
+                        or raw.get("KKXQH")
+                    ),
+                    "building": str(tp.get("teachingBuildingName") or tp.get("jxlm") or raw.get("jxlm") or raw.get("JXLM") or "").strip(),
+                    "classroom": str(tp.get("classroomName") or tp.get("jasm") or raw.get("jasm") or raw.get("JASM") or "").strip(),
+                })
+        if parsed:
+            return _dedup_schedules(parsed)
+
+    # 2. 扁平字段 skxq / skjc / cxjc / zcsm / skzc（选课列表接口常见格式，支持多段拼接）
+    raw_day = raw.get("skxq") or raw.get("SKXQ") or raw.get("classDay") or ""
+    raw_start = raw.get("skjc") or raw.get("SKJC") or raw.get("classSessions") or ""
+    raw_cont = raw.get("cxjc") or raw.get("CXJC") or raw.get("continuingSession") or ""
+    raw_weeks_desc = str(raw.get("zcsm") or raw.get("ZCSM") or raw.get("weekDescription") or "").strip()
+    raw_bitmap = str(raw.get("skzc") or raw.get("SKZC") or raw.get("classWeek") or "").strip()
+    raw_campus_val = (
+        raw.get("xqm")
+        or raw.get("XQM")
+        or raw.get("kkxqm")
+        or raw.get("KKXQM")
+        or raw.get("campusName")
+        or raw.get("xq")
+        or raw.get("XQ")
+        or raw.get("kkxqh")
+        or raw.get("KKXQH")
+        or ""
+    )
+    raw_campus = _normalize_campus_name(raw_campus_val)
+    raw_building = str(raw.get("jxlm") or raw.get("JXLM") or raw.get("teachingBuildingName") or "").strip()
+    raw_room = str(raw.get("jasm") or raw.get("JASM") or raw.get("classroomName") or "").strip()
+
+    days_parts = [p.strip() for p in _RE_SPLIT_DELIM.split(str(raw_day)) if p.strip()]
+    starts_parts = [p.strip() for p in _RE_SPLIT_DELIM.split(str(raw_start)) if p.strip()]
+    conts_parts = [p.strip() for p in _RE_SPLIT_DELIM.split(str(raw_cont)) if p.strip()]
+    wdesc_parts = [p.strip() for p in _RE_SPLIT_DELIM.split(raw_weeks_desc) if p.strip()]
+    bitmap_parts = [p.strip() for p in _RE_SPLIT_DELIM.split(raw_bitmap) if p.strip()]
+    campus_parts = [_normalize_campus_name(p) for p in _RE_SPLIT_DELIM.split(str(raw_campus_val)) if p.strip()]
+    building_parts = [p.strip() for p in _RE_SPLIT_DELIM.split(raw_building) if p.strip()]
+    room_parts = [p.strip() for p in _RE_SPLIT_DELIM.split(raw_room) if p.strip()]
+
+    seg_count = min(len(days_parts), len(starts_parts))
+    if seg_count > 0:
+        for i in range(seg_count):
+            day = _parse_day_value(days_parts[i])
+            start_sess = _safe_int(starts_parts[i], 0)
+            cont_val = conts_parts[i] if i < len(conts_parts) else (conts_parts[0] if conts_parts else "1")
+            cont_sess = max(1, _safe_int(cont_val, 1))
+            w_desc = wdesc_parts[i] if i < len(wdesc_parts) else (wdesc_parts[0] if wdesc_parts else raw_weeks_desc)
+            bm = bitmap_parts[i] if i < len(bitmap_parts) else (bitmap_parts[0] if bitmap_parts else "")
+            seg_campus = campus_parts[i] if i < len(campus_parts) else (campus_parts[0] if campus_parts else raw_campus)
+            seg_building = building_parts[i] if i < len(building_parts) else (building_parts[0] if building_parts else raw_building)
+            room = room_parts[i] if i < len(room_parts) else (room_parts[0] if room_parts else raw_room)
+
+            weeks = parse_class_weeks(bm)
+            if not weeks and w_desc:
+                weeks = parse_weeks_from_description(w_desc)
+            if 1 <= day <= 7 and 1 <= start_sess <= 12:
+                parsed.append({
+                    "day": day,
+                    "startSession": start_sess,
+                    "continuingSessions": max(1, min(13 - start_sess, cont_sess)),
+                    "weeks": weeks,
+                    "weekDescription": w_desc,
+                    "campus": seg_campus,
+                    "building": seg_building,
+                    "classroom": room,
+                })
+        if parsed:
+            return _dedup_schedules(parsed)
+
+    # 3. 文本兜底解析（sksj / sjdd / sksjdd / pkbz）
+    combined_text = " ".join(
+        str(raw.get(k) or "").strip()
+        for k in ("sksj", "SKSJ", "sjdd", "SJDD", "sksjdd", "SKSJDD", "pkbz", "PKBZ")
+        if raw.get(k)
+    ).strip()
+    if combined_text:
+        default_weeks = parse_weeks_from_description(raw_weeks_desc or combined_text)
+        for m in _RE_TEXT_SCHED_SEG.finditer(combined_text):
+            day = _parse_day_value(m.group(1))
+            start_sess = _safe_int(m.group(2), 0)
+            end_sess = _safe_int(m.group(3), start_sess) if m.group(3) else start_sess
+            if 1 <= day <= 7 and 1 <= start_sess <= 12:
+                cont_sess = max(1, min(13 - start_sess, end_sess - start_sess + 1))
+                seg_prefix = combined_text[max(0, m.start() - 24):m.start()]
+                seg_weeks = parse_weeks_from_description(seg_prefix) or default_weeks
+                parsed.append({
+                    "day": day,
+                    "startSession": start_sess,
+                    "continuingSessions": cont_sess,
+                    "weeks": seg_weeks,
+                    "weekDescription": raw_weeks_desc,
+                    "campus": raw_campus,
+                    "building": raw_building,
+                    "classroom": raw_room,
+                })
+        if parsed:
+            return _dedup_schedules(parsed)
+
+    return []
+
+
+def format_schedules_text(schedules: List[Dict[str, Any]]) -> str:
+    """将结构化排课列表格式化为简洁可读的中文上课时间串"""
+    if not schedules:
+        return ""
+    parts: List[str] = []
+    for s in schedules:
+        day = _safe_int(s.get("day"), 0)
+        start = _safe_int(s.get("startSession"), 0)
+        cont = max(1, _safe_int(s.get("continuingSessions"), 1))
+        if not (1 <= day <= 7 and 1 <= start <= 12):
+            continue
+        day_name = _DAY_NUM_CN.get(day, f"周{day}")
+        end = min(12, start + cont - 1)
+        sec_str = f"第{start}节" if end == start else f"第{start}-{end}节"
+        w_desc = str(s.get("weekDescription") or "").strip()
+        piece = f"{day_name} {sec_str}"
+        if w_desc:
+            piece = f"{piece} {w_desc}"
+        if piece not in parts:
+            parts.append(piece)
+    return "；".join(parts)
+
+
+@dataclass
+class GrabAttemptResult:
+    ok: bool
+    message: str
+    outcome: GrabOutcomeKind
+    error_category: str = ""
+    raw_result: str = ""
+    new_token: str = ""
 
 
 @dataclass
@@ -127,6 +547,7 @@ class CourseItem:
     campus: str = ""         # xq 校区
     course_category: str = ""# kclbmc 课程类别
     restriction: str = ""    # xkxzsm 选课限制说明
+    schedules: List[Dict[str, Any]] = field(default_factory=list)
     raw: dict = field(default_factory=dict)
 
     @property
@@ -148,43 +569,61 @@ class CourseItem:
         name = str(raw.get("kcm") or raw.get("KCM") or "").strip()
         teacher = str(raw.get("skjs") or raw.get("SKJS") or "").strip().rstrip("*")
 
-        # 课余量与容量解析
-        try:
-            free = int(raw.get("bkskyl") or raw.get("BKSKYL") or 0)
-        except (ValueError, TypeError):
-            free = 0
+        # 课余量与容量解析（保留负数等真实值，避免 0 被 or 吞掉）
+        raw_free = raw.get("bkskyl") if raw.get("bkskyl") is not None else raw.get("BKSKYL")
+        free = _safe_int(raw_free, 0)
+
+        raw_cap = raw.get("bkskrl") if raw.get("bkskrl") is not None else raw.get("BKSKRL")
+        cap = _safe_int(raw_cap, 0)
 
         try:
-            cap = int(raw.get("bkskrl") or raw.get("BKSKRL") or 0)
-        except (ValueError, TypeError):
-            cap = 0
-
-        try:
-            credit = float(raw.get("xf") or raw.get("XF") or 0.0)
+            raw_xf = raw.get("xf") if raw.get("xf") is not None else raw.get("XF")
+            credit = float(raw_xf if raw_xf not in (None, "") else 0.0)
         except (ValueError, TypeError):
             credit = 0.0
 
-        classroom = str(raw.get("jasm") or raw.get("JASM") or "").strip()
+        raw_room = str(raw.get("jasm") or raw.get("JASM") or raw.get("classroomName") or "").strip()
+        raw_building = str(raw.get("jxlm") or raw.get("JXLM") or raw.get("teachingBuildingName") or "").strip()
         plan_id = str(raw.get("zxjxjhh") or raw.get("ZXJXJHH") or raw.get("termCode") or "").strip()
-        campus = str(raw.get("xq") or raw.get("XQ") or raw.get("campusName") or "").strip()
+        raw_campus = _normalize_campus_name(
+            raw.get("xqm")
+            or raw.get("XQM")
+            or raw.get("kkxqm")
+            or raw.get("KKXQM")
+            or raw.get("campusName")
+            or raw.get("xq")
+            or raw.get("XQ")
+            or raw.get("kkxqh")
+            or raw.get("KKXQH")
+            or ""
+        )
         cat = str(raw.get("kclbmc") or raw.get("KCLBMC") or "").strip()
         restriction = str(raw.get("xkxzsm") or raw.get("XKXZSM") or "").strip()
 
-        # 上课时间格式化解析
-        schedule = ""
-        day = raw.get("skxq") or raw.get("SKXQ") or ""
-        start = raw.get("skjc") or raw.get("SKJC") or ""
-        cont = raw.get("cxjc") or raw.get("CXJC") or ""
-        weeks = raw.get("zcsm") or raw.get("ZCSM") or ""
-        if day and start:
-            day_map = {"1": "周一", "2": "周二", "3": "周三", "4": "周四", "5": "周五", "6": "周六", "7": "周日"}
-            day_name = day_map.get(str(day), f"周{day}")
-            try:
-                duration = int(str(cont)) if cont else 1
-                end = int(str(start)) + duration - 1
-                schedule = f"{day_name} 第{start}-{end}节 {weeks}".strip()
-            except Exception:
-                schedule = f"{day_name} 第{start}节 {weeks}".strip()
+        schedules = parse_course_schedules(raw)
+        schedule = format_schedules_text(schedules)
+
+        if not schedule:
+            day = raw.get("skxq") or raw.get("SKXQ") or ""
+            start = raw.get("skjc") or raw.get("SKJC") or ""
+            cont = raw.get("cxjc") or raw.get("CXJC") or ""
+            weeks = raw.get("zcsm") or raw.get("ZCSM") or ""
+            if day and start:
+                day_map = {"1": "周一", "2": "周二", "3": "周三", "4": "周四", "5": "周五", "6": "周六", "7": "周日"}
+                day_name = day_map.get(str(day), f"周{day}")
+                try:
+                    duration = int(str(cont)) if cont else 1
+                    end = int(str(start)) + duration - 1
+                    schedule = f"{day_name} 第{start}-{end}节 {weeks}".strip()
+                except Exception:
+                    schedule = f"{day_name} 第{start}节 {weeks}".strip()
+
+        campus, classroom, _ = summarize_location_from_schedules(
+            schedules,
+            fallback_campus=raw_campus,
+            fallback_building=raw_building,
+            fallback_classroom=raw_room,
+        )
 
         return cls(
             course_id=c_id,
@@ -200,6 +639,7 @@ class CourseItem:
             campus=campus,
             course_category=cat,
             restriction=restriction,
+            schedules=schedules,
             raw=raw,
         )
 
@@ -211,6 +651,8 @@ class GrabTask:
     group_id: int = 0          # 0 表示独立抢课; >0 表示同组备选 (同组任意一门抢中其余自动取消)
     attempts: int = 0          # 尝试轮询次数
     last_message: str = ""     # 最近一次执行结果描述
+    error_category: str = ""   # 最近一次失败/自动取消的错误分类
+    auto_cancelled: bool = False  # 是否因硬性校验错误被系统自动取消
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
 
@@ -223,10 +665,11 @@ class GrabTask:
 class GrabConfig:
     sleep_time: float = 2.0        # 轮询基础等待秒数
     sleep_jitter: float = 0.5      # 抖动随机浮动秒数
-    max_failures: int = 5          # 单门课程连续提交失败上限（熔断）
+    max_failures: int = 5          # 单门课程连续临时失败上限（熔断）
     phase: str = "free"            # 默认选课批次 (free, plan, depart, school)
     major_id: str = ""             # 专业方案计划号 (fajhh)
     scheduled_time: str = ""       # 定时开抢时间 (如 "13:00:00" 或 "2026-09-18 13:00:00")
+    ignore_seats_limit: bool = False  # 预选/抽签模式：允许课余量 <= 0 直接提交
 
 
 class CourseGrabberManager:
@@ -424,6 +867,7 @@ class CourseGrabberManager:
                         phase=str(d.get("phase", "free")),
                         major_id=str(d.get("major_id", "")),
                         scheduled_time=sch_time,
+                        ignore_seats_limit=bool(d.get("ignore_seats_limit", False)),
                     )
                     if sch_time:
                         self.scheduled_epoch = self.parse_scheduled_epoch(sch_time)
@@ -446,6 +890,26 @@ class CourseGrabberManager:
                     loaded = []
                     for item in raw_list:
                         c_dict = item.get("course", {})
+                        raw_dict = c_dict.get("raw", {}) or {}
+                        schedules_val = c_dict.get("schedules")
+                        if not isinstance(schedules_val, list) or not schedules_val:
+                            schedules_val = parse_course_schedules(raw_dict)
+                        # 自动从 schedules / raw 补全历史任务缺失的校区或教学楼信息
+                        fb_campus = (
+                            c_dict.get("campus", "")
+                            or raw_dict.get("xqm")
+                            or raw_dict.get("kkxqm")
+                            or raw_dict.get("xq")
+                            or ""
+                        )
+                        fb_building = str(raw_dict.get("jxlm") or raw_dict.get("teachingBuildingName") or "").strip()
+                        fb_room = str(c_dict.get("classroom", "") or raw_dict.get("jasm") or "").strip()
+                        summ_campus, summ_classroom, _ = summarize_location_from_schedules(
+                            schedules_val,
+                            fallback_campus=fb_campus,
+                            fallback_building=fb_building,
+                            fallback_classroom=fb_room,
+                        )
                         course = CourseItem(
                             course_id=c_dict.get("course_id", ""),
                             seq_no=c_dict.get("seq_no", ""),
@@ -453,14 +917,15 @@ class CourseGrabberManager:
                             teacher=c_dict.get("teacher", ""),
                             seats_free=int(c_dict.get("seats_free", 0)),
                             capacity=int(c_dict.get("capacity", 0)),
-                            classroom=c_dict.get("classroom", ""),
+                            classroom=summ_classroom or fb_room,
                             plan_id=c_dict.get("plan_id", ""),
-                            schedule=c_dict.get("schedule", ""),
+                            schedule=c_dict.get("schedule", "") or format_schedules_text(schedules_val),
                             credit=float(c_dict.get("credit", 0.0)),
-                            campus=c_dict.get("campus", ""),
+                            campus=summ_campus or _normalize_campus_name(fb_campus),
                             course_category=c_dict.get("course_category", ""),
                             restriction=c_dict.get("restriction", ""),
-                            raw=c_dict.get("raw", {}),
+                            schedules=schedules_val,
+                            raw=raw_dict,
                         )
                         st_str = item.get("status", "WAITING")
                         # 如果退出前正在抢课，恢复为等待中
@@ -472,6 +937,8 @@ class CourseGrabberManager:
                             group_id=int(item.get("group_id", 0)),
                             attempts=int(item.get("attempts", 0)),
                             last_message=str(item.get("last_message", "")),
+                            error_category=str(item.get("error_category", "")),
+                            auto_cancelled=bool(item.get("auto_cancelled", False)),
                             created_at=float(item.get("created_at", time.time())),
                             updated_at=float(item.get("updated_at", time.time())),
                         )
@@ -491,6 +958,8 @@ class CourseGrabberManager:
                         "group_id": t.group_id,
                         "attempts": t.attempts,
                         "last_message": t.last_message,
+                        "error_category": t.error_category,
+                        "auto_cancelled": t.auto_cancelled,
                         "created_at": t.created_at,
                         "updated_at": t.updated_at,
                     })
@@ -508,41 +977,161 @@ class CourseGrabberManager:
         """
         return _encode_course_name_cached(name_with_seq)
 
-    def extract_token_from_page(self, session: requests.Session) -> str:
-        """从选课主页抓取 32 位动态 security tokenValue"""
+    @staticmethod
+    def _extract_token_from_html(html: str) -> str:
+        if not html:
+            return ""
+        idx = html.find('id="tokenValue"')
+        if idx == -1:
+            idx = html.find('name="tokenValue"')
+        if idx == -1:
+            idx = html.find("id='tokenValue'")
+        if idx == -1:
+            idx = html.find("name='tokenValue'")
+        if idx != -1:
+            val_m = _RE_TOKEN_VAL_32.search(html[max(0, idx - 20) : idx + 80])
+            if val_m:
+                return val_m.group(1)
+            return html[idx + 23 : idx + 55].strip('"\'> ')
+        return ""
+
+    @staticmethod
+    def _extract_fajhh_from_html(html: str) -> str:
+        if not html:
+            return ""
+        for pat in _FAJHH_PATTERNS:
+            m = pat.search(html)
+            if m and m.group(1).strip():
+                return m.group(1).strip()
+        return ""
+
+    @staticmethod
+    def _extract_sj_from_html(html: str) -> str:
+        if not html:
+            return ""
+        for pat in _SJ_PATTERNS:
+            m = pat.search(html)
+            if m and m.group(1).strip():
+                return m.group(1).strip()
+        return ""
+
+    def extract_token_from_page(self, session: requests.Session, phase: str = "") -> str:
+        """从选课主页（或指定阶段页）抓取 32 位动态 security tokenValue"""
+        if phase and phase in PHASE_META:
+            ctx = self.extract_select_context(session, phase=phase)
+            if ctx.get("token"):
+                return ctx["token"]
+            raise RuntimeError("选课页面未找到动态 tokenValue 标识")
         try:
             resp = session.get(COURSE_SELECT_URL, headers=HTTP_HEADERS, timeout=12)
             self._select_page_warm_at[id(session)] = time.monotonic()
             html = resp.text
-            idx = html.find('id="tokenValue"')
-            if idx == -1:
-                idx = html.find('name="tokenValue"')
-            if idx != -1:
-                val_m = _RE_TOKEN_VAL_32.search(html[max(0, idx - 20) : idx + 80])
-                if val_m:
-                    return val_m.group(1)
-                # 兼容旧式切片
-                return html[idx + 23 : idx + 55].strip('"\'> ')
+            fajhh = self._extract_fajhh_from_html(html)
+            if fajhh and fajhh != self.config.major_id:
+                self.config.major_id = fajhh
+                self.save_config()
+            token = self._extract_token_from_html(html)
+            if token:
+                return token
             raise RuntimeError("选课页面未找到动态 tokenValue 标识")
         except Exception as e:
             raise RuntimeError(f"提取选课页面安全 Token 失败: {e}")
 
-    def fetch_major_id(self, session: requests.Session, auto_save: bool = True) -> Optional[str]:
-        """从选课主页或个人信息中探测并自动更新方案计划号 (fajhh)"""
-        try:
-            resp = session.get(COURSE_SELECT_URL, headers=HTTP_HEADERS, timeout=12)
-            self._select_page_warm_at[id(session)] = time.monotonic()
-            html = resp.text
-            for pat in _FAJHH_PATTERNS:
-                m = pat.search(html)
-                if m:
-                    fajhh = m.group(1)
-                    if auto_save and fajhh:
+    def extract_select_context(self, session: requests.Session, phase: str = "free") -> Dict[str, str]:
+        """
+        依次预热选课主页及当前选课阶段入口页，提取完整动态提交上下文：
+        token / fajhh / sj / student_id / referer
+        """
+        meta = PHASE_META.get(phase, PHASE_META["free"])
+        ctx: Dict[str, str] = {
+            "token": "",
+            "fajhh": self.config.major_id or "",
+            "sj": "0_0",
+            "student_id": "",
+            "referer": meta.get("indexUrl") or COURSE_SELECT_URL,
+        }
+
+        urls_to_probe: List[Tuple[str, Dict[str, str]]] = [(COURSE_SELECT_URL, HTTP_HEADERS)]
+        index_url = meta.get("indexUrl") or ""
+        if index_url and index_url != COURSE_SELECT_URL:
+            urls_to_probe.append((index_url, {**HTTP_HEADERS, "Referer": COURSE_SELECT_URL}))
+
+        last_err: Optional[Exception] = None
+        for url, req_headers in urls_to_probe:
+            try:
+                resp = session.get(url, headers=req_headers, timeout=12)
+                self._select_page_warm_at[id(session)] = time.monotonic()
+                if resp.status_code != 200 or "login" in (resp.url or ""):
+                    continue
+                html = resp.text or ""
+                tok = self._extract_token_from_html(html)
+                if tok:
+                    ctx["token"] = tok
+                fajhh = self._extract_fajhh_from_html(html)
+                if fajhh:
+                    ctx["fajhh"] = fajhh
+                sj_val = self._extract_sj_from_html(html)
+                if sj_val:
+                    ctx["sj"] = sj_val
+                stu_m = _RE_STUDENT_ID_13.search(html)
+                if stu_m:
+                    ctx["student_id"] = stu_m.group(1)
+            except Exception as e:
+                last_err = e
+
+        # 若仍缺 fajhh，补探一次 planCourse/index（部分账号方案号仅在培养方案选课页输出）
+        if not ctx["fajhh"]:
+            plan_index = PHASE_META["plan"]["indexUrl"]
+            if plan_index not in [u for u, _ in urls_to_probe]:
+                try:
+                    resp = session.get(plan_index, headers={**HTTP_HEADERS, "Referer": COURSE_SELECT_URL}, timeout=10)
+                    if resp.status_code == 200 and "login" not in (resp.url or ""):
+                        fajhh = self._extract_fajhh_from_html(resp.text or "")
+                        if fajhh:
+                            ctx["fajhh"] = fajhh
+                except Exception:
+                    pass
+
+        if ctx["fajhh"] and ctx["fajhh"] != self.config.major_id:
+            self.config.major_id = ctx["fajhh"]
+            self.save_config()
+
+        if not ctx["token"]:
+            if last_err is not None:
+                raise RuntimeError(f"提取选课页面安全 Token 失败: {last_err}")
+            raise RuntimeError("选课页面未找到动态 tokenValue 标识")
+
+        return ctx
+
+    def fetch_major_id(
+        self,
+        session: requests.Session,
+        auto_save: bool = True,
+        phase: str = "",
+    ) -> Optional[str]:
+        """从选课主页及各选课阶段入口页中探测并自动更新方案计划号 (fajhh)"""
+        probe_urls: List[str] = [COURSE_SELECT_URL]
+        if phase and phase in PHASE_META and PHASE_META[phase].get("indexUrl"):
+            probe_urls.append(PHASE_META[phase]["indexUrl"])
+        for ph in ("plan", "free", "depart", "school"):
+            u = PHASE_META.get(ph, {}).get("indexUrl")
+            if u and u not in probe_urls:
+                probe_urls.append(u)
+
+        for url in probe_urls:
+            try:
+                resp = session.get(url, headers=HTTP_HEADERS, timeout=12)
+                self._select_page_warm_at[id(session)] = time.monotonic()
+                if resp.status_code != 200 or "login" in (resp.url or ""):
+                    continue
+                fajhh = self._extract_fajhh_from_html(resp.text or "")
+                if fajhh:
+                    if auto_save:
                         self.config.major_id = fajhh
                         self.save_config()
                     return fajhh
-        except Exception as e:
-            logger.warning(f"自动抓取专业计划号异常: {e}")
+            except Exception as e:
+                logger.warning(f"自动抓取专业计划号异常({url}): {e}")
         return self.config.major_id or None
 
     def search_courses(
@@ -616,7 +1205,50 @@ class CourseGrabberManager:
         if not isinstance(raw_list, list):
             raw_list = []
 
-        results = [CourseItem.from_raw(item) for item in raw_list if isinstance(item, dict)]
+        raw_items = [CourseItem.from_raw(item) for item in raw_list if isinstance(item, dict)]
+
+        # 对相同 kc_id（课程号+课序号+计划号）的多条原始记录合并排课与信息并去重
+        merged_map: Dict[str, CourseItem] = {}
+        results: List[CourseItem] = []
+        for c in raw_items:
+            merge_key = c.kc_id if (c.course_id or c.seq_no) else ""
+            if not merge_key:
+                results.append(c)
+                continue
+            if merge_key not in merged_map:
+                merged_map[merge_key] = c
+                results.append(c)
+            else:
+                ex = merged_map[merge_key]
+                combined_scheds = _dedup_schedules(list(ex.schedules) + list(c.schedules))
+                ex.schedules = combined_scheds
+                sched_txt = format_schedules_text(combined_scheds)
+                if sched_txt:
+                    ex.schedule = sched_txt
+                elif c.schedule and c.schedule not in ex.schedule:
+                    ex.schedule = f"{ex.schedule}；{c.schedule}" if ex.schedule else c.schedule
+                if not ex.teacher and c.teacher:
+                    ex.teacher = c.teacher
+                if not ex.restriction and c.restriction:
+                    ex.restriction = c.restriction
+                if not ex.course_category and c.course_category:
+                    ex.course_category = c.course_category
+                summ_campus, summ_classroom, _ = summarize_location_from_schedules(
+                    combined_scheds,
+                    fallback_campus=ex.campus or c.campus,
+                    fallback_classroom=ex.classroom or c.classroom,
+                )
+                if summ_campus:
+                    ex.campus = summ_campus
+                if summ_classroom:
+                    ex.classroom = summ_classroom
+                elif c.classroom and c.classroom not in ex.classroom:
+                    ex.classroom = f"{ex.classroom} / {c.classroom}" if ex.classroom else c.classroom
+                ex.seats_free = c.seats_free
+                if c.capacity > ex.capacity:
+                    ex.capacity = c.capacity
+                if c.credit > ex.credit:
+                    ex.credit = c.credit
 
         # 如果是按关键词模糊搜，且接口返回全量时做本地双重过滤
         if not clean_kw.replace(" ", "").isdigit():
@@ -628,98 +1260,581 @@ class CourseGrabberManager:
 
         return results
 
-    def verify_enrollment(self, session: requests.Session, course: CourseItem) -> bool:
-        """
-        防 BUG-01 误报核心机制:
-        提交选课返回 'ok' 后，重新查询已选课程列表 (yxkclist)，
-        必须确认 selectCourseStatusCode == '001' (选中状态) 才判定真正抢到
-        """
+    def _extract_student_id(self, session: requests.Session, urp_client: Any = None) -> str:
+        """提取当前登录学生 13 位学号（用于构造 selectResult/query 的默认 redisKey）"""
+        if urp_client is not None:
+            uname = str(getattr(urp_client, "username", "") or "").strip()
+            if uname:
+                return uname
         try:
-            payload = {
-                "kkxsh": "",
-                "kch": "",
-                "kcm": "",
-                "skjs": "",
-                "kclbdm": "",
-                "xq": "0",
-                "jc": "0",
-            }
-            resp = session.post(FREE_COURSE_SELECT_URL, data=payload, headers=HTTP_HEADERS, timeout=10)
-            if resp.status_code != 200:
-                return False
+            resp = session.get(COURSE_SELECT_URL, headers=HTTP_HEADERS, timeout=10)
+            self._select_page_warm_at[id(session)] = time.monotonic()
+            m = _RE_STUDENT_ID_13.search(resp.text or "")
+            if m:
+                return m.group(1)
+        except Exception:
+            pass
+        return ""
 
-            data = json.loads(resp.text)
-            raw_selected = data.get("yxkclist", "")
-            if isinstance(raw_selected, str) and raw_selected:
-                selected_list = json.loads(raw_selected)
-            elif isinstance(raw_selected, list):
-                selected_list = raw_selected
-            else:
-                return False
+    @staticmethod
+    def _clean_urp_result_text(raw_val: Any) -> str:
+        """清洗教务处 selectResult/query 返回的 HTML/制表符文本"""
+        if raw_val is None:
+            return ""
+        if isinstance(raw_val, list):
+            parts = [CourseGrabberManager._clean_urp_result_text(x) for x in raw_val]
+            return "；".join(p for p in parts if p)
+        if isinstance(raw_val, dict):
+            for k in ("msg", "message", "result", "errorMsg", "info"):
+                if raw_val.get(k):
+                    return CourseGrabberManager._clean_urp_result_text(raw_val[k])
+            return json.dumps(raw_val, ensure_ascii=False)
+        txt = str(raw_val)
+        txt = _RE_HTML_TAGS.sub(" ", txt)
+        txt = txt.replace("\t", " ")
+        txt = _RE_MULTI_WS.sub(" ", txt).strip()
+        return txt
 
-            for item in selected_list:
-                id_obj = item.get("id", {})
-                if isinstance(id_obj, dict):
-                    c_num = str(id_obj.get("coureNumber") or "")
-                    c_seq = str(id_obj.get("coureSequenceNumber") or "")
-                else:
-                    c_num = str(item.get("coureNumber") or "")
-                    c_seq = str(item.get("coureSequenceNumber") or "")
-
-                status_code = str(item.get("selectCourseStatusCode") or "")
-                if c_num == course.course_id and c_seq == course.seq_no and status_code == "001":
-                    return True
-        except Exception as e:
-            logger.warning(f"二次校验已选课程异常: {e}")
-        return False
-
-    def get_selected_courses(self, session: requests.Session) -> List[Dict[str, Any]]:
-        """获取当前已成功选修的全部课程列表（用于周课表冲突排查与对照）"""
+    def _probe_waitingfor_redis_key(
+        self,
+        session: requests.Session,
+        deal_type: str,
+        referer: str = "",
+    ) -> str:
+        """只读轻量探测 /student/courseSelect/selectCourse/waitingfor 页面中的 redisKey（避免 POST 干扰队列）"""
         try:
-            payload = {
-                "kkxsh": "",
-                "kch": "",
-                "kcm": "",
-                "skjs": "",
-                "kclbdm": "",
-                "xq": "0",
-                "jc": "0",
-            }
-            resp = session.post(FREE_COURSE_SELECT_URL, data=payload, headers=HTTP_HEADERS, timeout=12)
+            req_headers = {**HTTP_HEADERS, "Referer": referer or COURSE_SELECT_URL}
+            resp = session.get(
+                COURSE_WAITING_URL,
+                params={"dealType": deal_type},
+                headers=req_headers,
+                timeout=8,
+            )
             if resp.status_code != 200:
-                return []
-            data = json.loads(resp.text)
-            raw_selected = data.get("yxkclist", "")
-            if isinstance(raw_selected, str) and raw_selected:
-                selected_list = json.loads(raw_selected)
-            elif isinstance(raw_selected, list):
-                selected_list = raw_selected
-            else:
-                return []
+                return ""
+            html = resp.text or ""
+            if html.lstrip().startswith("{"):
+                try:
+                    j = json.loads(html)
+                    rk = str(j.get("redisKey") or "").strip()
+                    if rk:
+                        return rk
+                except Exception:
+                    pass
+            for pat in (_RE_REDIS_KEY_1, _RE_REDIS_KEY_2, _RE_REDIS_KEY_3):
+                m = pat.search(html)
+                if m and m.group(1).strip():
+                    return m.group(1).strip()
+        except Exception:
+            pass
+        return ""
 
-            results = []
-            for item in selected_list:
-                if not isinstance(item, dict):
+    def _poll_select_result(
+        self,
+        session: requests.Session,
+        redis_key: str,
+        kc_num: int = 1,
+    ) -> Optional[str]:
+        """轮询 /student/courseSelect/selectResult/query 获取教务处真实异步选课结果文本"""
+        clean_key = str(redis_key or "").strip()
+        if not clean_key:
+            return None
+
+        delays = (0.4, 0.5, 0.6, 0.7, 0.8, 0.8, 1.0, 1.0)
+        for wait_sec in delays:
+            if self._stop_event.is_set():
+                return None
+            time.sleep(wait_sec)
+            if self._stop_event.is_set():
+                return None
+            try:
+                resp = session.post(
+                    COURSE_RESULT_QUERY_URL,
+                    data={"kcNum": str(kc_num), "redisKey": clean_key},
+                    headers=HTTP_HEADERS,
+                    timeout=10,
+                )
+                if resp.status_code != 200 or "login" in (resp.url or ""):
+                    return None
+                raw_text = (resp.text or "").strip()
+                if not raw_text or "login" in raw_text[:200]:
+                    return None
+                data = json.loads(raw_text)
+                if not isinstance(data, dict):
                     continue
-                id_obj = item.get("id", {})
-                if isinstance(id_obj, dict):
-                    c_num = str(id_obj.get("coureNumber") or "")
-                    c_seq = str(id_obj.get("coureSequenceNumber") or "")
-                else:
-                    c_num = str(item.get("coureNumber") or "")
-                    c_seq = str(item.get("coureSequenceNumber") or "")
+                is_finish_raw = data.get("isFinish")
+                if is_finish_raw is None:
+                    is_finish_raw = data.get("isfinish")
+                if is_finish_raw is None:
+                    is_finish_raw = data.get("finish")
+                is_finish = (
+                    is_finish_raw is True
+                    or str(is_finish_raw).strip().lower() in ("true", "1", "yes")
+                )
+                result_val = data.get("result")
+                if result_val is None:
+                    result_val = data.get("msg") or data.get("message")
+                cleaned = self._clean_urp_result_text(result_val)
+                if cleaned:
+                    return cleaned
+                if is_finish:
+                    return ""
+            except Exception as e:
+                logger.debug(f"轮询选课异步结果异常: {e}")
+                continue
+        return None
 
-                results.append({
+    @staticmethod
+    def classify_grab_message(message: str) -> Tuple[GrabOutcomeKind, str]:
+        """
+        将教务处返回的消息精确分类为：
+        - SUCCESS: 选课/预选成功
+        - FATAL_STOP: 不可重试硬性校验错误（时间冲突/院系专业限制/已选/规则限制）
+        - SEATS_FULL: 课余量不足/人数已满（等待名额，不计入连续失败熔断）
+        - RETRYABLE: 验证码/Token/网络排队等临时错误
+        """
+        msg = str(message or "").strip()
+        if not msg:
+            return GrabOutcomeKind.RETRYABLE, "NETWORK_OR_TIMEOUT"
+
+        low = msg.lower()
+
+        # 1. 硬性不可重试校验错误（优先判冲突与限制）
+        if (
+            "时间冲突" in msg
+            or "上课时间冲突" in msg
+            or "实验课程的上课时间冲突" in msg
+            or "节次冲突" in msg
+            or ("冲突" in msg and any(k in msg for k in ("已选", "实验", "上课", "课程")))
+        ):
+            return GrabOutcomeKind.FATAL_STOP, "TIME_CONFLICT"
+
+        if any(
+            k in msg
+            for k in (
+                "选课限制", "允许院系", "允许专业", "院系专业", "非本专业", "非本院",
+                "专业不符", "院系不符", "年级不符", "校区不符", "修读类型", "不允许修读",
+                "无选课权限", "不在选课范围", "限制条件", "面向专业", "不能选修",
+                "限选", "不可选", "不允许选",
+                "不满足课程", "学生院系", "院系的要求", "专业的要求", "年级的要求",
+                "修读类型的要求", "校区的要求", "性别的要求", "班级的要求",
+            )
+        ) or (
+            ("不符合" in msg or "不满足" in msg)
+            and any(k in msg for k in ("条件", "要求", "院系", "专业", "年级", "校区", "修读", "班级"))
+        ):
+            return GrabOutcomeKind.FATAL_STOP, "RESTRICTION_MISMATCH"
+
+        if any(
+            k in msg
+            for k in (
+                "已选过", "已经选", "不能重复选", "重复选", "已修读",
+                "已通过", "已获得学分", "同类课程已选",
+            )
+        ):
+            return GrabOutcomeKind.FATAL_STOP, "ALREADY_ENROLLED"
+
+        if any(
+            k in msg
+            for k in (
+                "学分上限", "超过最大", "门数已达", "先修课程", "前置课程",
+                "未通过前置", "需先修", "不允许网上", "停开", "已取消开课", "不可跨校区",
+                "选课已结束", "本轮选课已结束",
+            )
+        ) or ("超出" in msg and "学分" in msg) or ("门数" in msg and "上限" in msg):
+            return GrabOutcomeKind.FATAL_STOP, "RULE_LIMIT"
+
+        if any(k in msg for k in ("课程异常", "请联系管理员", "联系管理员")):
+            return GrabOutcomeKind.FATAL_STOP, "COURSE_ABNORMAL"
+
+        # 2. 课余量不足 / 人数已满（非硬性致命错误，继续蹲守捡漏）
+        if any(
+            k in msg
+            for k in ("课余量不足", "人数已满", "名额已满", "没有课余量", "无课余量", "余量为0", "已达上限人数")
+        ) or ("已满" in msg and "学分" not in msg and "门数" not in msg):
+            return GrabOutcomeKind.SEATS_FULL, "SEATS_FULL"
+
+        # 3. 明确成功
+        negatives = ("未成功", "不成功", "失败", "对不起", "不能", "无法", "错误", "冲突", "不足", "已满", "不符合", "不满足")
+        if any(k in msg for k in ("选课成功", "预选成功", "提交成功", "成功")) and not any(n in msg for n in negatives):
+            return GrabOutcomeKind.SUCCESS, ""
+        if "志愿" in msg and "成功" in msg and not any(n in msg for n in negatives):
+            return GrabOutcomeKind.SUCCESS, ""
+
+        # 4. 验证码 / Token / 非法请求
+        if any(k in msg for k in ("验证码", "非法请求", "重复提交")) or "token" in low:
+            return GrabOutcomeKind.RETRYABLE, "CAPTCHA_OR_TOKEN"
+
+        return GrabOutcomeKind.RETRYABLE, "NETWORK_OR_TIMEOUT"
+
+    @staticmethod
+    def _parse_yxkclist_from_payload(data: Any) -> Optional[List[Dict[str, Any]]]:
+        if not isinstance(data, dict):
+            return None
+        if "yxkclist" not in data:
+            return None
+        raw_selected = data.get("yxkclist")
+        if isinstance(raw_selected, str):
+            raw_selected = raw_selected.strip()
+            if not raw_selected:
+                return []
+            try:
+                parsed = json.loads(raw_selected)
+                return parsed if isinstance(parsed, list) else []
+            except Exception:
+                return None
+        if isinstance(raw_selected, list):
+            return raw_selected
+        return None
+
+    @staticmethod
+    def _resolve_selected_status(item: Dict[str, Any]) -> Tuple[str, str, bool]:
+        """解析已选课程状态码、状态标签以及是否属于有效选中/预选状态"""
+        code = str(item.get("selectCourseStatusCode") or "").strip()
+        raw_name = str(
+            item.get("selectCourseStatusName")
+            or item.get("xkzt")
+            or item.get("statusName")
+            or ""
+        ).strip()
+
+        if code == "001":
+            return code, raw_name or "已选中", True
+
+        if raw_name:
+            is_valid = (
+                any(k in raw_name for k in ("选中", "预选", "待抽签", "抽签", "志愿", "已选"))
+                and not any(bad in raw_name for bad in ("退选", "失败", "未中"))
+            )
+            return code, raw_name, is_valid
+
+        if code in ("002", "003", "004"):
+            return code, "预选中(待抽签)" if code == "002" else "处理中", True
+
+        return code, "处理中", False
+
+    def _verify_enrollment_detail(
+        self,
+        session: requests.Session,
+        course: CourseItem,
+        phase: str = "free",
+    ) -> Tuple[bool, str]:
+        """
+        防误报二次校验：
+        优先向当前选课批次接口（兜底 freeCourse）查询 yxkclist，
+        支持正式选课 ('001') 与预选/抽签阶段 ('002'/'003'/'004' 或含预选/志愿状态名)。
+        """
+        candidate_phases: List[str] = []
+        if phase and phase in PHASE_META:
+            candidate_phases.append(phase)
+        if "free" not in candidate_phases:
+            candidate_phases.append("free")
+
+        base_payload = {
+            "kkxsh": "",
+            "kch": "",
+            "kcm": "",
+            "skjs": "",
+            "kclbdm": "",
+            "xq": "0",
+            "jc": "0",
+        }
+
+        for ph in candidate_phases:
+            meta = PHASE_META.get(ph, PHASE_META["free"])
+            payload = dict(base_payload)
+            if meta.get("needMajorId") and self.config.major_id:
+                payload["fajhh"] = self.config.major_id
+            try:
+                resp = session.post(meta["url"], data=payload, headers=HTTP_HEADERS, timeout=10)
+                if resp.status_code != 200:
+                    continue
+                data = json.loads(resp.text)
+                selected_list = self._parse_yxkclist_from_payload(data)
+                if selected_list is None:
+                    continue
+                for item in selected_list:
+                    if not isinstance(item, dict):
+                        continue
+                    id_obj = item.get("id", {})
+                    if isinstance(id_obj, dict):
+                        c_num = str(id_obj.get("coureNumber") or item.get("coureNumber") or "").strip()
+                        c_seq = str(id_obj.get("coureSequenceNumber") or item.get("coureSequenceNumber") or "").strip()
+                    else:
+                        c_num = str(item.get("coureNumber") or "").strip()
+                        c_seq = str(item.get("coureSequenceNumber") or "").strip()
+
+                    if c_num == course.course_id and c_seq == course.seq_no:
+                        status_code, status_name, is_valid = self._resolve_selected_status(item)
+                        if is_valid:
+                            return True, f"抢课成功！教务处已确认状态：{status_name} ({status_code or '已登记'})"
+            except Exception as e:
+                logger.warning(f"二次校验已选课程异常({ph}): {e}")
+        return False, ""
+
+    def verify_enrollment(self, session: requests.Session, course: CourseItem, phase: str = "free") -> bool:
+        """向后兼容的布尔版二次校验"""
+        ok, _ = self._verify_enrollment_detail(session, course, phase=phase)
+        return ok
+
+    def get_selected_courses_snapshot(
+        self,
+        session: requests.Session,
+        phase: str = "",
+        major_id: str = "",
+        source: str = "auto",
+        fallback_schedule_fn: Any = None,
+    ) -> Dict[str, Any]:
+        """
+        获取当前已选/预选课程快照（含结构化排课 schedules 与数据源元数据）。
+        source 支持:
+        - 'auto': 优先实时选课结果 yxkclist，若不可用且提供 fallback_schedule_fn 则自动回退学期课表
+        - 'selection': 仅查询选课系统实时 yxkclist
+        - 'schedule': 直接查询学期个人课表
+        """
+        src_mode = (source or "auto").strip().lower()
+        target_phase = phase.strip() if (phase and phase in PHASE_META) else self.config.phase
+        if target_phase not in PHASE_META:
+            target_phase = "free"
+
+        def _build_from_semester_schedule() -> Optional[Dict[str, Any]]:
+            if fallback_schedule_fn is None:
+                return None
+            try:
+                sch_data = fallback_schedule_fn()
+            except Exception as e:
+                logger.warning(f"回退拉取当前学期课表失败: {e}")
+                return None
+            raw_courses = (sch_data or {}).get("courses") or []
+            norm_courses: List[Dict[str, Any]] = []
+            total_credits = 0.0
+            for c in raw_courses:
+                if not isinstance(c, dict):
+                    continue
+                c_num = str(c.get("courseNumber") or c.get("coureNumber") or "").strip()
+                c_seq = str(c.get("unitNumber") or c.get("coureSequenceNumber") or "").strip()
+                c_name = str(c.get("name") or c.get("courseName") or "").strip()
+                if not c_name:
+                    continue
+                try:
+                    credit = float(c.get("credit") or 0.0)
+                except (ValueError, TypeError):
+                    credit = 0.0
+                total_credits += credit
+                scheds = _dedup_schedules(c.get("schedules") or [])
+                sched_text = format_schedules_text(scheds)
+                c_campus, _, c_location = summarize_location_from_schedules(
+                    scheds,
+                    fallback_campus=c.get("campus") or "",
+                    fallback_classroom=c.get("classroom") or "",
+                )
+                norm_courses.append({
+                    "kcId": f"{c_num}_{c_seq}" if c_num else c_name,
                     "courseId": c_num,
                     "seqNo": c_seq,
-                    "name": str(item.get("courseName") or ""),
-                    "teacher": str(item.get("attendClassTeacher") or "").rstrip("*"),
-                    "credit": float(item.get("unit") or 0.0),
-                    "status": str(item.get("selectCourseStatusCode") or ""),
-                    "statusName": "已选中" if str(item.get("selectCourseStatusCode") or "") == "001" else "处理中",
-                    "raw": item,
+                    "displayId": f"{c_num}_{c_seq}" if (c_num and c_seq) else (c_num or c_name),
+                    "name": c_name,
+                    "teacher": str(c.get("teacher") or "").rstrip("*").strip(),
+                    "credit": credit,
+                    "property": str(c.get("property") or "").strip(),
+                    "status": "001",
+                    "statusName": "当前学期课表",
+                    "campus": c_campus,
+                    "location": c_location,
+                    "schedules": scheds,
+                    "scheduleText": sched_text,
+                    "raw": c,
                 })
-            return results
+            sem_name = str((sch_data or {}).get("semesterName") or "").strip()
+            label = f"当前学期课表{f' · {sem_name}' if sem_name else ''}（当前未拉取到实时选课结果，已自动回退）"
+            return {
+                "success": True,
+                "source": "semester_schedule",
+                "sourceLabel": label,
+                "phase": target_phase,
+                "count": len(norm_courses),
+                "totalCredits": round(total_credits, 1),
+                "courses": norm_courses,
+            }
+
+        if src_mode == "schedule":
+            sch_snap = _build_from_semester_schedule()
+            if sch_snap is not None:
+                sch_snap["sourceLabel"] = sch_snap["sourceLabel"].replace("（当前未拉取到实时选课结果，已自动回退）", "")
+                return sch_snap
+            return {
+                "success": True,
+                "source": "semester_schedule",
+                "sourceLabel": "当前学期课表",
+                "phase": target_phase,
+                "count": 0,
+                "totalCredits": 0.0,
+                "courses": [],
+            }
+
+        # 确保选课页面预热（60秒窗口）
+        sid = id(session)
+        now_mono = time.monotonic()
+        if (now_mono - self._select_page_warm_at.get(sid, 0.0)) > 60.0:
+            try:
+                session.get(COURSE_SELECT_URL, headers=HTTP_HEADERS, timeout=10)
+                self._select_page_warm_at[sid] = now_mono
+            except Exception:
+                pass
+
+        fajhh = major_id.strip() or self.config.major_id or ""
+        phases_to_try = [target_phase] + [p for p in ("free", "plan", "depart", "school") if p != target_phase]
+        base_payload = {
+            "kkxsh": "",
+            "kch": "",
+            "kcm": "",
+            "skjs": "",
+            "kclbdm": "",
+            "xq": "0",
+            "jc": "0",
+        }
+
+        matched_phase = target_phase
+        selected_list_found: Optional[List[Dict[str, Any]]] = None
+
+        for ph in phases_to_try:
+            meta = PHASE_META.get(ph, PHASE_META["free"])
+            if meta.get("needMajorId") and not fajhh:
+                detected = self.fetch_major_id(session, auto_save=True)
+                if detected:
+                    fajhh = detected
+            payload = dict(base_payload)
+            if meta.get("needMajorId") and fajhh:
+                payload["fajhh"] = fajhh
+
+            try:
+                resp = session.post(meta["url"], data=payload, headers=HTTP_HEADERS, timeout=12)
+                if resp.status_code != 200:
+                    continue
+                raw_text = (resp.text or "").strip()
+                if not raw_text or "login" in raw_text[:300]:
+                    continue
+                data = json.loads(raw_text)
+                parsed_list = self._parse_yxkclist_from_payload(data)
+                if parsed_list is None:
+                    continue
+                if selected_list_found is None:
+                    selected_list_found = parsed_list
+                    matched_phase = ph
+                if len(parsed_list) > 0:
+                    selected_list_found = parsed_list
+                    matched_phase = ph
+                    break
+            except Exception as e:
+                logger.debug(f"查询批次 {ph} 选课结果失败: {e}")
+                continue
+
+        if selected_list_found is None:
+            if src_mode == "auto":
+                fallback = _build_from_semester_schedule()
+                if fallback is not None:
+                    return fallback
+            return {
+                "success": True,
+                "source": "selection",
+                "sourceLabel": "实时选课结果（暂无响应或当前非选课开放期）",
+                "phase": target_phase,
+                "count": 0,
+                "totalCredits": 0.0,
+                "courses": [],
+            }
+
+        # 如果实时选课结果为空且是 auto 模式，仍保留实时选课结果（若需要对比课表用户可切到“当前学期课表”）
+        merged_courses: Dict[str, Dict[str, Any]] = {}
+        ordered_courses: List[Dict[str, Any]] = []
+
+        for item in selected_list_found:
+            if not isinstance(item, dict):
+                continue
+            id_obj = item.get("id", {})
+            if isinstance(id_obj, dict):
+                c_num = str(id_obj.get("coureNumber") or item.get("coureNumber") or "").strip()
+                c_seq = str(id_obj.get("coureSequenceNumber") or item.get("coureSequenceNumber") or "").strip()
+                plan_id = str(id_obj.get("executiveEducationPlanNumber") or item.get("zxjxjhh") or "").strip()
+            else:
+                c_num = str(item.get("coureNumber") or "").strip()
+                c_seq = str(item.get("coureSequenceNumber") or "").strip()
+                plan_id = str(item.get("zxjxjhh") or "").strip()
+
+            c_name = str(item.get("courseName") or item.get("kcm") or "").strip()
+            if not c_name and not c_num:
+                continue
+
+            status_code, status_name, _ = self._resolve_selected_status(item)
+            try:
+                credit = float(item.get("unit") or item.get("xf") or 0.0)
+            except (ValueError, TypeError):
+                credit = 0.0
+
+            scheds = parse_course_schedules(item)
+            merge_key = f"{c_num}_{c_seq}" if (c_num or c_seq) else c_name
+            if merge_key in merged_courses:
+                ex = merged_courses[merge_key]
+                ex["schedules"] = _dedup_schedules(list(ex["schedules"]) + list(scheds))
+                ex["scheduleText"] = format_schedules_text(ex["schedules"])
+                ex_campus, _, ex_location = summarize_location_from_schedules(
+                    ex["schedules"],
+                    fallback_campus=ex.get("campus") or "",
+                )
+                ex["campus"] = ex_campus
+                ex["location"] = ex_location
+                continue
+
+            c_campus, _, c_location = summarize_location_from_schedules(
+                scheds,
+                fallback_campus=str(
+                    item.get("xqm")
+                    or item.get("kkxqm")
+                    or item.get("campusName")
+                    or item.get("xq")
+                    or ""
+                ),
+                fallback_building=str(item.get("jxlm") or item.get("teachingBuildingName") or "").strip(),
+                fallback_classroom=str(item.get("jasm") or item.get("classroomName") or "").strip(),
+            )
+            kc_id = f"{c_num}_{c_seq}_{plan_id}" if (c_num and plan_id) else merge_key
+            record = {
+                "kcId": kc_id,
+                "courseId": c_num,
+                "seqNo": c_seq,
+                "displayId": f"{c_num}_{c_seq}" if (c_num and c_seq) else (c_num or c_name),
+                "name": c_name,
+                "teacher": str(item.get("attendClassTeacher") or item.get("skjs") or "").rstrip("*").strip(),
+                "credit": credit,
+                "property": str(item.get("coursePropertiesName") or item.get("kclbmc") or "").strip(),
+                "status": status_code,
+                "statusName": status_name,
+                "campus": c_campus,
+                "location": c_location,
+                "schedules": scheds,
+                "scheduleText": format_schedules_text(scheds),
+                "raw": item,
+            }
+            merged_courses[merge_key] = record
+            ordered_courses.append(record)
+
+        total_credits = sum(float(c.get("credit") or 0.0) for c in ordered_courses)
+        phase_name = PHASE_META.get(matched_phase, {}).get("name", matched_phase)
+        return {
+            "success": True,
+            "source": "selection",
+            "sourceLabel": f"实时选课结果 · {phase_name}",
+            "phase": matched_phase,
+            "count": len(ordered_courses),
+            "totalCredits": round(total_credits, 1),
+            "courses": ordered_courses,
+        }
+
+    def get_selected_courses(self, session: requests.Session) -> List[Dict[str, Any]]:
+        """获取当前已成功选修/预选的全部课程列表（向后兼容旧签名）"""
+        try:
+            snap = self.get_selected_courses_snapshot(session, source="selection")
+            return snap.get("courses", [])
         except Exception as e:
             logger.error(f"获取已选课程列表异常: {e}")
             return []
@@ -730,44 +1845,66 @@ class CourseGrabberManager:
         course: CourseItem,
         token: str,
         phase: str = "free",
-    ) -> Tuple[bool, str]:
+        student_id: str = "",
+        sj: str = "",
+        referer: str = "",
+    ) -> GrabAttemptResult:
         """
-        执行单次选课提交：
+        执行单次选课提交与真实结果追踪：
         1. 获取验证码图片并识别
-        2. 字符 Unicode 编码
-        3. 发起 POST 提交
-        4. 二次核查验证
-        返回: (是否真正成功, 结果描述)
+        2. 自动补全 fajhh / sj / Unicode 尾逗号 kcms 编码并提交 checkInputCodeAndSubmit
+        3. 若进入队列 ('ok')，优先按 resp_redis_key / student_id+dealType（或只读 GET waitingfor）轮询 selectResult/query
+        4. 对结果进行精确分类（SUCCESS / FATAL_STOP / SEATS_FULL / RETRYABLE）
         """
         meta = PHASE_META.get(phase, PHASE_META["free"])
         deal_type = meta["dealType"]
+        req_referer = referer or meta.get("indexUrl") or COURSE_SELECT_URL
+        req_headers = {**HTTP_HEADERS, "Referer": req_referer}
 
         # 1. 获取选课验证码图片并识别
         try:
             ts = int(time.time() * 1000)
-            captcha_resp = session.get(f"{YZM_PIC_URL}?_={ts}", headers=HTTP_HEADERS, timeout=10)
+            captcha_resp = session.get(f"{YZM_PIC_URL}?_={ts}", headers=req_headers, timeout=10)
             if self.ocr is None:
-                return False, "系统未安装或无法初始化 ddddocr OCR 识别引擎"
+                return GrabAttemptResult(
+                    ok=False,
+                    message="系统未安装或无法初始化 ddddocr OCR 识别引擎",
+                    outcome=GrabOutcomeKind.RETRYABLE,
+                    error_category="CAPTCHA_OR_TOKEN",
+                )
 
             raw_code = self.ocr.classification(captcha_resp.content)
             clean_code = re.sub(r"[^a-zA-Z0-9]", "", raw_code)
             input_code = clean_code[-4:] if len(clean_code) >= 4 else clean_code
         except Exception as e:
-            return False, f"拉取或识别验证码异常: {e}"
+            return GrabAttemptResult(
+                ok=False,
+                message=f"拉取或识别验证码异常: {e}",
+                outcome=GrabOutcomeKind.RETRYABLE,
+                error_category="CAPTCHA_OR_TOKEN",
+            )
 
         if not input_code:
-            return False, "验证码识别为空，准备重试"
+            return GrabAttemptResult(
+                ok=False,
+                message="验证码识别为空，准备重试",
+                outcome=GrabOutcomeKind.RETRYABLE,
+                error_category="CAPTCHA_OR_TOKEN",
+            )
 
-        # 2. 转换参数
+        # 2. 自动补全方案计划号 fajhh 与转换参数
         encoded_name = self.encode_course_name(f"{course.name}_{course.seq_no}")
-        fajhh = self.config.major_id or ""
+        fajhh = (self.config.major_id or "").strip()
+        if not fajhh:
+            fajhh = (self.fetch_major_id(session, auto_save=True, phase=phase) or "").strip()
+        sj_val = (sj or "").strip() or "0_0"
 
         post_data = {
             "dealType": deal_type,
             "kcIds": course.kc_id,
             "kcms": encoded_name,
             "fajhh": fajhh,
-            "sj": "0_0",
+            "sj": sj_val,
             "kkxsh": "",
             "kclbdm": "",
             "kclbdm2": "",
@@ -775,28 +1912,164 @@ class CourseGrabberManager:
             "tokenValue": token,
         }
 
+        self.add_log(
+            "DEBUG",
+            f"提交选课参数: phase={phase}, dealType={deal_type}, kcIds={course.kc_id}, fajhh={fajhh or '<empty>'}, sj={sj_val}",
+        )
+
         # 3. 提交选课请求
         try:
-            submit_resp = session.post(COURSE_SUBMIT_URL, data=post_data, headers=HTTP_HEADERS, timeout=12)
-            resp_text = submit_resp.text
+            submit_resp = session.post(COURSE_SUBMIT_URL, data=post_data, headers=req_headers, timeout=12)
+            resp_text = (submit_resp.text or "").strip()
         except Exception as e:
-            return False, f"选课提交网络异常: {e}"
+            return GrabAttemptResult(
+                ok=False,
+                message=f"选课提交网络异常: {e}",
+                outcome=GrabOutcomeKind.RETRYABLE,
+                error_category="NETWORK_OR_TIMEOUT",
+            )
 
-        # 4. 判定响应
-        if "ok" in resp_text:
-            # 等待 1 秒后发起二次校验，避免教务处异步队列未完成写入
-            time.sleep(1.0)
-            verified = self.verify_enrollment(session, course)
+        # 4. 解析提交接口响应（兼容 JSON 与纯文本）
+        new_token = ""
+        resp_redis_key = ""
+        parsed_result_str = resp_text
+        accepted_into_queue = False
+
+        if resp_text.startswith("{"):
+            try:
+                jdata = json.loads(resp_text)
+                if isinstance(jdata, dict):
+                    new_token = str(jdata.get("token") or jdata.get("tokenValue") or "").strip()
+                    resp_redis_key = str(jdata.get("redisKey") or "").strip()
+                    val = jdata.get("result")
+                    if val is None:
+                        val = jdata.get("msg") or jdata.get("message") or ""
+                    parsed_result_str = self._clean_urp_result_text(val)
+                    if str(val).strip().lower() == "ok":
+                        accepted_into_queue = True
+            except Exception:
+                pass
+
+        if not accepted_into_queue:
+            if "ok" in resp_text.lower() and not any(bad in resp_text for bad in ("错误", "失败", "对不起", "冲突")):
+                accepted_into_queue = True
+
+        def _attach_fajhh_hint(msg_text: str, err_cat_val: str) -> str:
+            if err_cat_val == "COURSE_ABNORMAL" and not fajhh:
+                return f"{msg_text}（提示：当前方案计划号 fajhh 为空，请点击「频率与策略参数」自动探测或确认选课批次）"
+            return msg_text
+
+        # 5. 若进入异步队列，查询 selectResult/query 获取教务处真实结果
+        if accepted_into_queue:
+            redis_key = resp_redis_key
+            if not redis_key and student_id:
+                redis_key = f"{student_id}{deal_type}"
+            if not redis_key:
+                redis_key = self._probe_waitingfor_redis_key(session, deal_type, referer=req_referer)
+
+            result_text = self._poll_select_result(session, redis_key, kc_num=1) if redis_key else None
+
+            if result_text:
+                outcome, err_cat = self.classify_grab_message(result_text)
+                if outcome == GrabOutcomeKind.SUCCESS:
+                    return GrabAttemptResult(
+                        ok=True,
+                        message=f"选课成功！教务处返回：{result_text}",
+                        outcome=GrabOutcomeKind.SUCCESS,
+                        raw_result=result_text,
+                        new_token=new_token,
+                    )
+                if outcome == GrabOutcomeKind.FATAL_STOP:
+                    final_msg = _attach_fajhh_hint(result_text, err_cat)
+                    if err_cat == "ALREADY_ENROLLED":
+                        enrolled, status_desc = self._verify_enrollment_detail(session, course, phase=phase)
+                        if enrolled and status_desc:
+                            final_msg = f"{result_text}（核查：{status_desc}）"
+                    return GrabAttemptResult(
+                        ok=False,
+                        message=final_msg,
+                        outcome=GrabOutcomeKind.FATAL_STOP,
+                        error_category=err_cat,
+                        raw_result=result_text,
+                        new_token=new_token,
+                    )
+                if outcome == GrabOutcomeKind.SEATS_FULL:
+                    return GrabAttemptResult(
+                        ok=False,
+                        message=result_text,
+                        outcome=GrabOutcomeKind.SEATS_FULL,
+                        error_category="SEATS_FULL",
+                        raw_result=result_text,
+                        new_token=new_token,
+                    )
+                return GrabAttemptResult(
+                    ok=False,
+                    message=result_text,
+                    outcome=GrabOutcomeKind.RETRYABLE,
+                    error_category=err_cat,
+                    raw_result=result_text,
+                    new_token=new_token,
+                )
+
+            # 未拿到异步结果文本时，回退等待后核查已选列表（不再硬拼接 restriction 误导）
+            if not redis_key:
+                time.sleep(1.0)
+            verified, status_msg = self._verify_enrollment_detail(session, course, phase=phase)
             if verified:
-                return True, "抢课成功！教务处已确认选修状态"
-            restr = course.restriction.strip()
-            hint = f" (选课限制: {restr})" if restr and restr not in (";", "") else ""
-            return False, f"提交队列已被接受，但未通过选修校验{hint}"
+                return GrabAttemptResult(
+                    ok=True,
+                    message=status_msg,
+                    outcome=GrabOutcomeKind.SUCCESS,
+                    new_token=new_token,
+                )
+            return GrabAttemptResult(
+                ok=False,
+                message="提交队列已被接受，但未在已选列表检测到该课程且教务处未返回具体错误原因",
+                outcome=GrabOutcomeKind.RETRYABLE,
+                error_category="NETWORK_OR_TIMEOUT",
+                new_token=new_token,
+            )
 
-        if "错误" in resp_text:
-            return False, f"教务处返回错误提示 (可能验证码未匹配: {input_code})"
+        # 6. 提交接口直接返回同步提示（如验证码错误、Token 失效或直接拒绝）
+        direct_msg = parsed_result_str or resp_text
+        if "错误" in direct_msg and "验证码" not in direct_msg and "冲突" not in direct_msg and "限制" not in direct_msg:
+            return GrabAttemptResult(
+                ok=False,
+                message=f"教务处返回错误提示 (可能验证码未匹配: {input_code}): {direct_msg[:100]}",
+                outcome=GrabOutcomeKind.RETRYABLE,
+                error_category="CAPTCHA_OR_TOKEN",
+                raw_result=direct_msg,
+                new_token=new_token,
+            )
 
-        return False, f"提交返回: {resp_text[:80]}"
+        outcome, err_cat = self.classify_grab_message(direct_msg)
+        if outcome == GrabOutcomeKind.SUCCESS:
+            verified, status_msg = self._verify_enrollment_detail(session, course, phase=phase)
+            if verified:
+                return GrabAttemptResult(
+                    ok=True,
+                    message=status_msg,
+                    outcome=GrabOutcomeKind.SUCCESS,
+                    raw_result=direct_msg,
+                    new_token=new_token,
+                )
+            return GrabAttemptResult(
+                ok=False,
+                message=f"提交返回 {direct_msg[:80]}，但未在已选列表确认状态",
+                outcome=GrabOutcomeKind.RETRYABLE,
+                error_category="NETWORK_OR_TIMEOUT",
+                raw_result=direct_msg,
+                new_token=new_token,
+            )
+
+        return GrabAttemptResult(
+            ok=False,
+            message=_attach_fajhh_hint(direct_msg[:180], err_cat) if direct_msg else f"提交返回异常 ({input_code})",
+            outcome=outcome,
+            error_category=err_cat,
+            raw_result=direct_msg,
+            new_token=new_token,
+        )
 
     # ================== 抢课任务与队列管理 ==================
 
@@ -815,6 +2088,9 @@ class CourseGrabberManager:
                     t.course = course
                     t.group_id = group_id
                     t.status = GrabStatus.WAITING
+                    t.error_category = ""
+                    t.auto_cancelled = False
+                    t.last_message = ""
                     t.updated_at = time.time()
                     self.save_tasks()
                     self.add_log("INFO", f"已更新任务: {course.name} ({course.display_id}) 备选组={group_id}")
@@ -825,6 +2101,22 @@ class CourseGrabberManager:
             self.save_tasks()
             self.add_log("INFO", f"新增抢课目标: {course.name} ({course.display_id}) 备选组={group_id}")
             return new_task
+
+    def requeue_task(self, kc_id: str) -> Optional[GrabTask]:
+        """将已取消或熔断的任务重新放回待抢队列"""
+        with self._lock:
+            for t in self.tasks:
+                if t.kc_id == kc_id:
+                    t.status = GrabStatus.GRABBING if self.is_running else GrabStatus.WAITING
+                    t.attempts = 0
+                    t.error_category = ""
+                    t.auto_cancelled = False
+                    t.last_message = ""
+                    t.updated_at = time.time()
+                    self.save_tasks()
+                    self.add_log("INFO", f"已将《{t.course.name}》({t.course.display_id}) 重新加入待抢队列")
+                    return t
+        return None
 
     def remove_task(self, kc_id: str) -> bool:
         with self._lock:
@@ -937,6 +2229,7 @@ class CourseGrabberManager:
         """核心抢课多目标轮询线程函数，深度融合毫秒级定时待命与开抢前 30s 自动预热机制"""
         session = urp_client.session
         consecutive_failures: Dict[str, int] = {}
+        student_id = self._extract_student_id(session, urp_client)
 
         self.add_log("DEBUG", "后台抢课守护线程已就绪，正在预备动态 Token 与验证码模块...")
 
@@ -1011,9 +2304,12 @@ class CourseGrabberManager:
                 self.add_log("SUCCESS", "队列中所有任务均已执行完成或已取消，抢课引擎自动结束")
                 break
 
-            # 2. 检查会话并获取页面动态 Token
+            # 2. 检查会话并提取当前阶段动态选课上下文 (token / fajhh / sj / referer)
             try:
-                token = self.extract_token_from_page(session)
+                select_ctx = self.extract_select_context(session, phase=self.config.phase)
+                token = select_ctx["token"]
+                if not student_id and select_ctx.get("student_id"):
+                    student_id = select_ctx["student_id"]
             except Exception as e:
                 self.add_log("ERROR", f"拉取选课动态 Token 异常: {e}，尝试检测会话存活...")
                 if not urp_client.verify_session_alive():
@@ -1026,6 +2322,10 @@ class CourseGrabberManager:
                 continue
 
             # 3. 逐一检查并尝试抢课
+            active_token = token
+            active_sj = select_ctx.get("sj") or "0_0"
+            active_referer = select_ctx.get("referer") or ""
+            token_consumed = False
             for task in active_tasks:
                 if self._stop_event.is_set():
                     break
@@ -1070,43 +2370,99 @@ class CourseGrabberManager:
                     time.sleep(self.get_sleep_interval())
                     continue
 
-                # 更新最新余量与信息
+                # 更新最新余量与排课信息
                 task.course.seats_free = matched.seats_free
                 task.course.classroom = matched.classroom or task.course.classroom
+                if matched.schedules:
+                    task.course.schedules = matched.schedules
+                    task.course.schedule = matched.schedule or task.course.schedule
 
-                # 5. 余量判断
-                if matched.seats_free <= 0:
-                    task.last_message = f"课余量为 0，继续等待名额释放"
+                # 5. 余量判断（支持预选抽签负数余量与 ignore_seats_limit 模式）
+                should_submit = (
+                    matched.seats_free > 0
+                    or matched.seats_free < 0
+                    or self.config.ignore_seats_limit
+                )
+                if not should_submit:
+                    task.last_message = "课余量为 0，继续等待名额释放"
                     # 余量不足时直接休眠，不浪费验证码
                     time.sleep(self.get_sleep_interval())
                     continue
 
-                # 6. 发现空位！立即执行抢课提交！
-                self.add_log("INFO", f"⚡ 发现余量 ({matched.seats_free}个)! 立即为《{course.name}》({course.display_id}) 提交选课...")
-                ok, msg = self.attempt_single_grab(
+                # 同轮存在多门需要提交的课程时，确保 token 有效刷新
+                if token_consumed:
+                    try:
+                        refreshed_ctx = self.extract_select_context(session, phase=self.config.phase)
+                        active_token = refreshed_ctx["token"]
+                        if refreshed_ctx.get("sj"):
+                            active_sj = refreshed_ctx["sj"]
+                        if refreshed_ctx.get("referer"):
+                            active_referer = refreshed_ctx["referer"]
+                    except Exception as tok_err:
+                        self.add_log("WARNING", f"刷新多任务提交 Token 失败: {tok_err}")
+                        time.sleep(self.get_sleep_interval())
+                        continue
+
+                # 6. 发起选课提交！
+                if matched.seats_free > 0:
+                    self.add_log("INFO", f"⚡ 发现余量 ({matched.seats_free}个)! 立即为《{course.name}》({course.display_id}) 提交选课...")
+                else:
+                    self.add_log("INFO", f"🎯 预选/抽签模式提交（余量 {matched.seats_free}）: 正在提交《{course.name}》({course.display_id})...")
+
+                attempt_res = self.attempt_single_grab(
                     session=session,
                     course=matched,
-                    token=token,
+                    token=active_token,
                     phase=self.config.phase,
+                    student_id=student_id,
+                    sj=active_sj,
+                    referer=active_referer,
                 )
-                task.last_message = msg
+                token_consumed = True
+                if attempt_res.new_token:
+                    active_token = attempt_res.new_token
+                    token_consumed = False
+
                 task.updated_at = time.time()
 
-                if ok:
+                if attempt_res.outcome == GrabOutcomeKind.SUCCESS or attempt_res.ok:
                     task.status = GrabStatus.SUCCESS
+                    task.error_category = ""
+                    task.auto_cancelled = False
+                    task.last_message = attempt_res.message
                     self.success_count += 1
-                    self.add_log("SUCCESS", f"🎉 恭喜！《{course.name}》({course.display_id}) 选课成功！{msg}")
+                    self.add_log("SUCCESS", f"🎉 恭喜！《{course.name}》({course.display_id}) 选课成功！{attempt_res.message}")
                     self._cancel_group_peers(task)
                     self.save_tasks()
+                elif attempt_res.outcome == GrabOutcomeKind.FATAL_STOP:
+                    cat_label = ERROR_CATEGORY_LABELS.get(attempt_res.error_category, "选修校验未通过")
+                    task.status = GrabStatus.CANCELLED
+                    task.auto_cancelled = True
+                    task.error_category = attempt_res.error_category
+                    task.last_message = f"已自动取消抢课（{cat_label}）：{attempt_res.message}"
+                    self.add_log(
+                        "ERROR",
+                        f"⛔ 《{course.name}》({course.display_id}) 触发不可重试校验错误（{cat_label}），已自动取消抢课：{attempt_res.message}",
+                    )
+                    self.save_tasks()
+                elif attempt_res.outcome == GrabOutcomeKind.SEATS_FULL:
+                    task.error_category = "SEATS_FULL"
+                    task.last_message = attempt_res.message
+                    self.add_log("WARNING", f"《{course.name}》({course.display_id}) 名额已满，继续蹲守捡漏：{attempt_res.message}")
+                    self.save_tasks()
                 else:
-                    self.add_log("ERROR", f"提交《{course.name}》未成功: {msg}")
+                    task.error_category = attempt_res.error_category
+                    task.last_message = attempt_res.message
+                    self.add_log("ERROR", f"提交《{course.name}》未成功: {attempt_res.message}")
                     curr_fail = consecutive_failures.get(course.kc_id, 0) + 1
                     consecutive_failures[course.kc_id] = curr_fail
+                    if attempt_res.error_category == "CAPTCHA_OR_TOKEN":
+                        token_consumed = True
                     if curr_fail >= self.config.max_failures:
                         task.status = GrabStatus.FAILED
-                        task.last_message = f"连续失败 {curr_fail} 次，已触发安全熔断停止"
+                        task.last_message = f"连续失败 {curr_fail} 次，已触发安全熔断停止（最后原因：{attempt_res.message}）"
                         self.add_log("ERROR", f"⚠️ 《{course.name}》连续失败达到 {self.config.max_failures} 次上限，自动熔断停止")
-                        self.save_tasks()
+                    self.save_tasks()
 
                 time.sleep(self.get_sleep_interval())
 
@@ -1150,6 +2506,8 @@ class CourseGrabberManager:
                 "phase": self.config.phase,
                 "phaseName": PHASE_META.get(self.config.phase, {}).get("name", "自由选课"),
                 "majorId": self.config.major_id,
+                "ignoreSeatsLimit": self.config.ignore_seats_limit,
+                "ignore_seats_limit": self.config.ignore_seats_limit,
                 "hasScheduled": has_scheduled,
                 "isScheduled": has_scheduled,
                 "scheduledTime": self.config.scheduled_time,

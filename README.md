@@ -17,7 +17,7 @@
 
 ### 形态一：独立 Windows 桌面客户端（推荐，开箱即用）
 
-1. 前往 [GitHub Releases](https://github.com/AR-26710-1/dsh-plugin-scu-urp/releases) 下载 `SCU-URP-Assistant_2.0.1_x64-setup.exe` 并安装。
+1. 前往 [GitHub Releases](https://github.com/AR-26710-1/dsh-plugin-scu-urp/releases) 下载 `SCU-URP-Assistant_2.0.2_x64-setup.exe` 并安装。
 2. 双击桌面 **「川大教务助手」** 启动，进入「设置」（快捷键 `8`）支持**微信扫码**或**统一身份认证学号密码**登录（凭据经 Windows DPAPI 加密存储在 `%APPDATA%\scu-urp\`）。
 3. **源码打包便携运行时与安装包**（开发者可选）：
    ```powershell
@@ -80,7 +80,7 @@
    - 插件激活后会自动在后台探测 `server/.venv` 或系统 Python 环境并异步拉起本地服务（`http://127.0.0.1:48080`），也支持通过环境变量 `SCU_PYTHON_BIN` 指定自定义 Python 可执行文件路径。
    - 如需手动启动或排查日志，可在项目根目录双击运行 `start.bat`（Windows）或执行 `python server/app.py`（运行日志位于 `server/data/daemon.log`）。
 
-### 🔄 DSH 老用户升级指南（v1.x / v2.0.0 → v2.0.1）
+### 🔄 DSH 老用户升级指南（v1.x / v2.0.x → v2.0.2）
 
 1. **AI 一句话无痛升级（无需重装 Python 依赖）**
    - 本次更新未改动 `server/requirements.txt`（自 `v1.3.0` 起后端依赖保持不变），直接打开 DeepSeek Harness 发送以下提示词即可自动拉取更新并重装插件：

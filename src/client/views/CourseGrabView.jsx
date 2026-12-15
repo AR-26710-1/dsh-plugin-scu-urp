@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react'
+import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react'
 import { apiFetch, getAuthTicket, getServiceUrl } from '../api.js'
 import {
   SearchIcon,
@@ -13,8 +13,18 @@ import {
   CrosshairIcon,
   ClockIcon,
   XIcon,
+  RefreshIcon,
+  CalendarIcon,
 } from '../icons.jsx'
 import { Modal, useToast } from '../components/UiPrimitives.jsx'
+import {
+  GrabSchedulePreview,
+  analyzeCourseConflict,
+  detectPrimaryCampus,
+  getCampusBadgeMeta,
+  getCourseCampus,
+  getCourseFullLocation,
+} from '../components/GrabSchedulePreview.jsx'
 
 const TASK_STATUS_META = {
   WAITING: { label: '待抢', badgeClass: 'scu-badge--blue' },
@@ -22,6 +32,17 @@ const TASK_STATUS_META = {
   SUCCESS: { label: '已抢中', badgeClass: 'scu-badge--green' },
   FAILED: { label: '已熔断', badgeClass: 'scu-badge--red' },
   CANCELLED: { label: '已取消', badgeClass: '' },
+}
+
+const ERROR_CATEGORY_LABELS = {
+  TIME_CONFLICT: '时间冲突',
+  RESTRICTION_MISMATCH: '选课限制不符',
+  ALREADY_ENROLLED: '已选/已修',
+  RULE_LIMIT: '规则上限',
+  COURSE_ABNORMAL: '课程异常',
+  SEATS_FULL: '名额已满',
+  CAPTCHA_OR_TOKEN: '验证码/Token异常',
+  NETWORK_OR_TIMEOUT: '网络/排队异常',
 }
 
 const LOG_LEVEL_COLOR = {
@@ -32,9 +53,12 @@ const LOG_LEVEL_COLOR = {
   INFO: 'var(--dsw-alias-label-primary, var(--scu-text))',
 }
 
-function getTaskStatusMeta(status) {
-  const key = String(status || '').toUpperCase()
-  return TASK_STATUS_META[key] || { label: status || '未知', badgeClass: '' }
+function getTaskStatusMeta(task) {
+  const key = String(task?.status || '').toUpperCase()
+  if (key === 'CANCELLED' && task?.autoCancelled) {
+    return { label: '已自动取消', badgeClass: 'scu-badge--red' }
+  }
+  return TASK_STATUS_META[key] || { label: task?.status || '未知', badgeClass: '' }
 }
 
 function parseScheduledTarget(raw) {
@@ -99,11 +123,28 @@ export function CourseGrabView({ onRequireLogin }) {
   const [showSettings, setShowSettings] = useState(false)
   const [sleepTime, setSleepTime] = useState(2.0)
   const [sleepJitter, setSleepJitter] = useState(0.5)
+  const [maxFailures, setMaxFailures] = useState(5)
+  const [majorId, setMajorId] = useState('')
+  const [detectingMajorId, setDetectingMajorId] = useState(false)
+  const [ignoreSeatsLimit, setIgnoreSeatsLimit] = useState(false)
   const [savingSettings, setSavingSettings] = useState(false)
 
   const [scheduledTime, setScheduledTime] = useState('')
   const [isScheduled, setIsScheduled] = useState(false)
   const [countdownText, setCountdownText] = useState('')
+
+  // 实时选课结果课表与鼠标悬停预览联动状态
+  const [scheduleSource, setScheduleSource] = useState('auto') // 'auto' | 'selection' | 'schedule'
+  const [selectedData, setSelectedData] = useState({
+    courses: [],
+    source: 'selection',
+    sourceLabel: '',
+    totalCredits: 0,
+  })
+  const [selectedLoading, setSelectedLoading] = useState(false)
+  const [selectedError, setSelectedError] = useState('')
+  const [hoveredCourse, setHoveredCourse] = useState(null)
+  const [pinnedCourse, setPinnedCourse] = useState(null)
 
   const [logs, setLogs] = useState([])
   const [autoScroll, setAutoScroll] = useState(true)
@@ -111,10 +152,39 @@ export function CourseGrabView({ onRequireLogin }) {
   const logContainerRef = useRef(null)
   const lastLogIdRef = useRef(0)
   const isRunningRef = useRef(false)
+  const prevSuccessCountRef = useRef(0)
 
   useEffect(() => {
     isRunningRef.current = isRunning
   }, [isRunning])
+
+  const fetchSelectedSchedule = useCallback(
+    async (sourceOverride, phaseOverride, silent = false) => {
+      const src = sourceOverride || scheduleSource
+      const ph = phaseOverride || selectedPhase
+      if (!silent) setSelectedLoading(true)
+      setSelectedError('')
+      try {
+        const resp = await apiFetch(
+          `/api/grab/selected?phase=${encodeURIComponent(ph)}&source=${encodeURIComponent(src)}`
+        )
+        if (resp.status === 401) return onRequireLogin()
+        const d = await resp.json().catch(() => ({}))
+        if (!resp.ok) throw new Error(d.detail || d.message || '获取选课结果失败')
+        setSelectedData({
+          courses: Array.isArray(d.courses) ? d.courses : [],
+          source: d.source || 'selection',
+          sourceLabel: d.sourceLabel || '',
+          totalCredits: d.totalCredits ?? 0,
+        })
+      } catch (e) {
+        setSelectedError(e.message || '获取选课结果失败')
+      } finally {
+        if (!silent) setSelectedLoading(false)
+      }
+    },
+    [scheduleSource, selectedPhase, onRequireLogin]
+  )
 
   const refreshQueueAndStatus = useCallback(async () => {
     try {
@@ -130,14 +200,27 @@ export function CourseGrabView({ onRequireLogin }) {
         const sd = await sResp.json()
         const running = Boolean(sd.isRunning ?? sd.is_running)
         setIsRunning(running)
+        const nextSuccess = sd.successCount ?? sd.success_count ?? 0
         setStats({
           duration: sd.duration || sd.elapsedFormatted || '--:--:--',
           totalAttempts: sd.totalAttempts ?? sd.total_attempts ?? 0,
-          successCount: sd.successCount ?? sd.success_count ?? 0,
+          successCount: nextSuccess,
           failedCount: sd.failedCount ?? sd.failed_count ?? 0,
           waitingCount: sd.waitingCount ?? sd.waiting_count ?? 0,
           grabbingCount: sd.grabbingCount ?? sd.grabbing_count ?? 0,
         })
+        if (nextSuccess > prevSuccessCountRef.current) {
+          prevSuccessCountRef.current = nextSuccess
+          fetchSelectedSchedule(undefined, undefined, true)
+        } else {
+          prevSuccessCountRef.current = nextSuccess
+        }
+        if (sd.ignoreSeatsLimit !== undefined) {
+          setIgnoreSeatsLimit(Boolean(sd.ignoreSeatsLimit))
+        }
+        if (sd.majorId) {
+          setMajorId(String(sd.majorId))
+        }
         const scheduledActive = Boolean(sd.isWaiting || sd.isScheduledWaiting || sd.isScheduled || sd.hasScheduled)
         setIsScheduled(scheduledActive)
         if (scheduledActive && sd.scheduledTime) {
@@ -145,7 +228,7 @@ export function CourseGrabView({ onRequireLogin }) {
         }
       }
     } catch {}
-  }, [])
+  }, [fetchSelectedSchedule])
 
   useEffect(() => {
     let cancelled = false
@@ -156,15 +239,36 @@ export function CourseGrabView({ onRequireLogin }) {
         apiFetch('/api/grab/scheduled').catch(() => null),
       ])
       if (cancelled) return
+      let initPhase = 'free'
       if (pResp?.ok) {
         const pd = await pResp.json()
         if (Array.isArray(pd.phases) && pd.phases.length) setPhases(pd.phases)
-        if (pd.currentPhase || pd.current_phase) setSelectedPhase(pd.currentPhase || pd.current_phase)
+        if (pd.currentPhase || pd.current_phase) {
+          initPhase = pd.currentPhase || pd.current_phase
+          setSelectedPhase(initPhase)
+        }
       }
+      let loadedMajorId = ''
       if (cResp?.ok) {
         const cd = await cResp.json()
         if (cd.sleepTime !== undefined) setSleepTime(cd.sleepTime)
         if (cd.sleepJitter !== undefined) setSleepJitter(cd.sleepJitter)
+        if (cd.maxFailures !== undefined) setMaxFailures(cd.maxFailures)
+        if (cd.ignoreSeatsLimit !== undefined) setIgnoreSeatsLimit(Boolean(cd.ignoreSeatsLimit))
+        if (cd.majorId) {
+          loadedMajorId = String(cd.majorId)
+          setMajorId(loadedMajorId)
+        }
+      }
+      if (!loadedMajorId) {
+        apiFetch('/api/grab/major-id')
+          .then((r) => (r.ok ? r.json() : null))
+          .then((md) => {
+            if (!cancelled && md?.majorId) {
+              setMajorId(String(md.majorId))
+            }
+          })
+          .catch(() => {})
       }
       if (schResp?.ok) {
         const sd = await schResp.json()
@@ -173,11 +277,14 @@ export function CourseGrabView({ onRequireLogin }) {
           if (sd.scheduledTime) setScheduledTime(sd.scheduledTime)
         }
       }
-      await refreshQueueAndStatus()
+      await Promise.all([
+        refreshQueueAndStatus(),
+        fetchSelectedSchedule('auto', initPhase, false),
+      ])
     }
     init()
     return () => { cancelled = true }
-  }, [refreshQueueAndStatus])
+  }, [refreshQueueAndStatus]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // 优先使用短时效 SSE Ticket 建立日志流，异常时平滑降级为增量轮询
   useEffect(() => {
@@ -307,6 +414,30 @@ export function CourseGrabView({ onRequireLogin }) {
     return () => clearInterval(t)
   }, [isScheduled, scheduledTime])
 
+  const primaryCampus = useMemo(() => detectPrimaryCampus(selectedData?.courses), [selectedData])
+
+  // 预计算每条检索结果与已选课表的时间冲突情况
+  const searchConflictMap = useMemo(() => {
+    const map = new Map()
+    const selectedCourses = selectedData?.courses || []
+    for (const c of searchResults) {
+      map.set(c.kcId, analyzeCourseConflict(c, selectedCourses, 'ALL'))
+    }
+    return map
+  }, [searchResults, selectedData])
+
+  const handlePhaseChange = (nextPhase) => {
+    setSelectedPhase(nextPhase)
+    if (scheduleSource !== 'schedule') {
+      fetchSelectedSchedule(scheduleSource, nextPhase, true)
+    }
+  }
+
+  const handleChangeDataSource = (nextSource) => {
+    setScheduleSource(nextSource)
+    fetchSelectedSchedule(nextSource, selectedPhase, false)
+  }
+
   const handleSearch = async () => {
     const kw = keyword.trim()
     if (!kw) {
@@ -351,6 +482,7 @@ export function CourseGrabView({ onRequireLogin }) {
           courseCategory: course.courseCategory || '',
           restriction: course.restriction || '',
           groupId: 0,
+          schedules: course.schedules || [],
           raw: course.raw || {},
         }),
       })
@@ -387,6 +519,18 @@ export function CourseGrabView({ onRequireLogin }) {
       }
     } catch (e) {
       toast.error(e.message || '移除任务失败')
+    }
+  }
+
+  const handleRequeueTask = async (kcId) => {
+    try {
+      const resp = await apiFetch(`/api/grab/tasks/${encodeURIComponent(kcId)}/requeue`, { method: 'POST' })
+      const d = await resp.json().catch(() => ({}))
+      if (!resp.ok) throw new Error(d.detail || '重新排队失败')
+      toast.success(d.message || '已重新放回抢课队列')
+      await refreshQueueAndStatus()
+    } catch (e) {
+      toast.error(e.message || '重新排队失败')
     }
   }
 
@@ -429,7 +573,13 @@ export function CourseGrabView({ onRequireLogin }) {
       await apiFetch('/api/grab/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ phase: selectedPhase, sleepTime, sleepJitter }),
+        body: JSON.stringify({
+          phase: selectedPhase,
+          sleepTime,
+          sleepJitter,
+          maxFailures,
+          ignoreSeatsLimit,
+        }),
       })
       const resp = await apiFetch('/api/grab/start', { method: 'POST' })
       if (resp.status === 401) return onRequireLogin()
@@ -484,7 +634,6 @@ export function CourseGrabView({ onRequireLogin }) {
       }
       setIsScheduled(true)
       toast.success(d.message || '已开启定时抢课待命')
-      // 开启定时后后端会自动拉起引擎进入待命模式，立即同步运行状态
       await refreshQueueAndStatus()
     } catch (e) {
       toast.error(e.message || '设置定时失败')
@@ -533,6 +682,11 @@ export function CourseGrabView({ onRequireLogin }) {
             />
             {isRunning ? (isScheduled ? '定时待命中' : '轮询运行中') : '空闲待命'}
           </span>
+          {ignoreSeatsLimit && (
+            <span className="scu-badge scu-badge--amber" title="课余量 ≤ 0 时仍会提交选课请求，适用于预选抽签阶段">
+              抽签模式
+            </span>
+          )}
           <span className="scu-badge scu-num">
             尝试 {stats.totalAttempts} · 已抢中 {stats.successCount} · 待抢 {stats.waitingCount + stats.grabbingCount}
           </span>
@@ -559,203 +713,307 @@ export function CourseGrabView({ onRequireLogin }) {
         </div>
       </div>
 
-      {/* 选课搜索 + 课程号直添 + 定时开抢 */}
-      <div className="scu-card" style={{ marginBottom: 16 }}>
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12 }}>
-          <select
-            className="scu-select"
-            style={{ width: 176 }}
-            value={selectedPhase}
-            onChange={(e) => setSelectedPhase(e.target.value)}
-          >
-            {phases.map((p) => (
-              <option key={p.id} value={p.id}>{p.name || p.label}</option>
-            ))}
-          </select>
-          <div style={{ flex: 1, minWidth: 210, position: 'relative' }}>
-            <SearchIcon
-              size={13}
-              style={{
-                position: 'absolute',
-                left: 11,
-                top: '50%',
-                transform: 'translateY(-50%)',
-                color: 'var(--dsw-alias-label-secondary, var(--scu-text-sub))',
-                pointerEvents: 'none',
-              }}
-            />
-            <input
-              className="scu-input"
-              style={{ paddingLeft: 32 }}
-              placeholder="输入课程名称或课程号检索..."
-              value={keyword}
-              onChange={(e) => setKeyword(e.target.value)}
-              onKeyDown={(e) => { if (e.key === 'Enter') handleSearch() }}
-            />
-          </div>
-          <button type="button" className="scu-btn scu-btn--accent" onClick={handleSearch} disabled={searching}>
-            {searching ? '检索中...' : '检索课程'}
-          </button>
-        </div>
-
-        <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            flexWrap: 'wrap',
-            gap: 10,
-            paddingTop: 12,
-            borderTop: '1px solid var(--dsw-alias-border-l1, var(--scu-border))',
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-            <span style={{ fontSize: 12, color: 'var(--dsw-alias-label-secondary, var(--scu-text-sub))', marginRight: 2 }}>直添：</span>
-            <input
-              className="scu-input scu-num"
-              style={{ width: 124, padding: '6px 10px' }}
-              placeholder="课程号"
-              value={directCourseId}
-              onChange={(e) => setDirectCourseId(e.target.value)}
-            />
-            <input
-              className="scu-input scu-num"
-              style={{ width: 88, padding: '6px 10px' }}
-              placeholder="课序号"
-              value={directSeqNo}
-              onChange={(e) => setDirectSeqNo(e.target.value)}
-              onKeyDown={(e) => { if (e.key === 'Enter') handleDirectAdd() }}
-            />
-            <button type="button" className="scu-btn scu-btn--sm" onClick={handleDirectAdd}>
-              <PlusIcon size={12} /> 加入队列
-            </button>
-          </div>
-
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-            <ClockIcon size={13} style={{ color: 'var(--dsw-alias-label-secondary, var(--scu-text-sub))' }} />
-            <input
-              className="scu-input scu-num"
-              style={{ width: 146, padding: '6px 10px' }}
-              placeholder="定时如 13:00:00"
-              value={scheduledTime}
-              onChange={(e) => setScheduledTime(e.target.value)}
-              disabled={isScheduled}
-            />
-            {isScheduled ? (
-              <>
-                {countdownText && <span className="scu-badge scu-badge--amber scu-num">{countdownText}</span>}
-                <button type="button" className="scu-btn scu-btn--danger scu-btn--sm" onClick={handleCancelSchedule}>
-                  取消定时
-                </button>
-              </>
-            ) : (
-              <button type="button" className="scu-btn scu-btn--sm" disabled={actionLoading} onClick={handleSetSchedule}>
-                开启定时开抢
-              </button>
-            )}
-          </div>
-        </div>
-      </div>
-
-      {/* 检索提示与结果区（外层单卡 + 内部 .scu-list-row，彻底消灭卡片套卡片） */}
-      {searchMsg && <div className="scu-alert scu-alert--info">{searchMsg}</div>}
-      {searchResults.length > 0 && (
-        <div className="scu-card" style={{ marginBottom: 16, padding: 0, overflow: 'hidden' }}>
-          <div
-            style={{
-              padding: '12px 18px',
-              borderBottom: '1px solid var(--dsw-alias-border-l2, var(--scu-border))',
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'center',
-              gap: 10,
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <span className="scu-section-title" style={{ margin: 0 }}>检索结果</span>
-              <span className="scu-badge scu-num">{searchResults.length} 门</span>
-            </div>
-            <button
-              type="button"
-              className="scu-btn scu-btn--ghost scu-btn--sm"
-              onClick={() => {
-                setSearchResults([])
-                setSearchMsg('')
-              }}
-            >
-              <XIcon size={12} /> 收起结果
-            </button>
-          </div>
-
-          <div className="scu-list" style={{ maxHeight: 340, overflowY: 'auto' }}>
-            {searchResults.map((c) => {
-              const alreadyQueued = queuedKcIds.has(c.kcId)
-              return (
-                <div
-                  key={c.kcId}
-                  className="scu-list-row"
+      {/* 左右联动主区域：左侧选课搜索与检索结果 + 右侧实时选课结果课表与悬停冲突高亮 */}
+      <div className="scu-grab-workspace" style={{ marginBottom: 16 }}>
+        {/* 左栏：搜索、直添、定时与固定高度检索结果 */}
+        <div className="scu-grab-left-col">
+          <div className="scu-card scu-grab-search-card">
+            <div className="scu-grab-search-row">
+              <select
+                className="scu-select"
+                value={selectedPhase}
+                onChange={(e) => handlePhaseChange(e.target.value)}
+              >
+                {phases.map((p) => (
+                  <option key={p.id} value={p.id}>{p.name || p.label}</option>
+                ))}
+              </select>
+              <div style={{ minWidth: 0, position: 'relative' }}>
+                <SearchIcon
+                  size={13}
                   style={{
-                    display: 'flex',
-                    justifyContent: 'space-between',
+                    position: 'absolute',
+                    left: 11,
+                    top: '50%',
+                    transform: 'translateY(-50%)',
+                    color: 'var(--dsw-alias-label-secondary, var(--scu-text-sub))',
+                    pointerEvents: 'none',
+                  }}
+                />
+                <input
+                  className="scu-input"
+                  style={{ paddingLeft: 32, width: '100%' }}
+                  placeholder="输入课程名称或课程号检索..."
+                  value={keyword}
+                  onChange={(e) => setKeyword(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === 'Enter') handleSearch() }}
+                />
+              </div>
+              <button
+                type="button"
+                className="scu-btn scu-btn--accent"
+                style={{ width: '100%', padding: '0 8px' }}
+                onClick={handleSearch}
+                disabled={searching}
+              >
+                {searching ? '检索中...' : '检索课程'}
+              </button>
+            </div>
+
+            <div className="scu-grab-subtools">
+              <div className="scu-grab-tool-line">
+                <span style={{ fontSize: 12, color: 'var(--dsw-alias-label-secondary, var(--scu-text-sub))', whiteSpace: 'nowrap' }}>
+                  直添：
+                </span>
+                <div style={{ display: 'grid', gridTemplateColumns: '1.35fr 1fr', gap: 6, minWidth: 0 }}>
+                  <input
+                    className="scu-input scu-num"
+                    style={{ padding: '0 10px', width: '100%' }}
+                    placeholder="课程号"
+                    value={directCourseId}
+                    onChange={(e) => setDirectCourseId(e.target.value)}
+                  />
+                  <input
+                    className="scu-input scu-num"
+                    style={{ padding: '0 10px', width: '100%' }}
+                    placeholder="课序号"
+                    value={directSeqNo}
+                    onChange={(e) => setDirectSeqNo(e.target.value)}
+                    onKeyDown={(e) => { if (e.key === 'Enter') handleDirectAdd() }}
+                  />
+                </div>
+                <button
+                  type="button"
+                  className="scu-btn scu-btn--sm"
+                  style={{ width: '100%', padding: '0 8px' }}
+                  onClick={handleDirectAdd}
+                >
+                  <PlusIcon size={12} /> 加入队列
+                </button>
+              </div>
+
+              <div className="scu-grab-tool-line">
+                <span
+                  style={{
+                    fontSize: 12,
+                    color: 'var(--dsw-alias-label-secondary, var(--scu-text-sub))',
+                    display: 'inline-flex',
                     alignItems: 'center',
-                    gap: 14,
-                    padding: '12px 18px',
-                    flexWrap: 'wrap',
+                    gap: 4,
+                    whiteSpace: 'nowrap',
                   }}
                 >
-                  <div style={{ minWidth: 0, flex: 1 }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                      <strong style={{ fontSize: 13 }}>{c.name}</strong>
-                      <span className="scu-num" style={{ fontSize: 12, color: 'var(--dsw-alias-label-secondary, var(--scu-text-sub))' }}>
-                        {c.displayId}
-                      </span>
-                      <span className={`scu-badge scu-num ${c.seatsFree > 0 ? 'scu-badge--green' : 'scu-badge--amber'}`}>
-                        余 {c.seatsFree}/{c.capacity}
-                      </span>
-                      {alreadyQueued && <span className="scu-badge scu-badge--blue">已在队列</span>}
-                    </div>
-                    <div
-                      className="scu-num"
-                      style={{ fontSize: 12, color: 'var(--dsw-alias-label-secondary, var(--scu-text-sub))', marginTop: 4 }}
-                    >
-                      {c.teacher || '未知教师'} · {c.credit} 学分 · {c.schedule || '时间待定'}
-                      {c.classroom || c.campus ? ` · ${c.classroom || c.campus}` : ''}
-                    </div>
-                    {c.restriction && (
-                      <div style={{ fontSize: 11, color: 'var(--dsw-alias-label-tertiary, var(--scu-text-sub))', marginTop: 2 }}>
-                        选课限制：{c.restriction}
-                      </div>
-                    )}
-                  </div>
-
+                  <ClockIcon size={12} /> 定时
+                </span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                  <input
+                    className="scu-input scu-num"
+                    style={{ padding: '0 10px', flex: 1, minWidth: 0 }}
+                    placeholder="开抢时间如 13:00:00"
+                    value={scheduledTime}
+                    onChange={(e) => setScheduledTime(e.target.value)}
+                    disabled={isScheduled}
+                  />
+                  {isScheduled && countdownText && (
+                    <span className="scu-badge scu-badge--amber scu-num" style={{ flexShrink: 0 }}>
+                      {countdownText}
+                    </span>
+                  )}
+                </div>
+                {isScheduled ? (
                   <button
                     type="button"
-                    className={`scu-btn scu-btn--sm ${alreadyQueued ? 'scu-btn--ghost' : ''}`}
-                    onClick={() => handleAddTask(c)}
+                    className="scu-btn scu-btn--danger scu-btn--sm"
+                    style={{ width: '100%', padding: '0 8px' }}
+                    onClick={handleCancelSchedule}
                   >
-                    <PlusIcon size={12} /> {alreadyQueued ? '再次加入' : '加入队列'}
+                    取消定时
                   </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="scu-btn scu-btn--sm"
+                    style={{ width: '100%', padding: '0 8px' }}
+                    disabled={actionLoading}
+                    onClick={handleSetSchedule}
+                  >
+                    定时开抢
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* 检索结果卡片：始终占位，高度与右侧课表齐平 */}
+          <div className="scu-card scu-grab-panel scu-grab-results-card">
+            <div className="scu-grab-panel-head">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, overflow: 'hidden' }}>
+                <span className="scu-section-title" style={{ margin: 0, flexShrink: 0 }}>检索结果</span>
+                <span className="scu-badge scu-num" style={{ flexShrink: 0 }}>{searchResults.length} 门</span>
+                <span className="scu-grab-clamp-1" style={{ fontSize: 11, color: 'var(--scu-text-sub)' }}>
+                  悬停可在右侧课表预览冲突
+                </span>
+              </div>
+              {searchResults.length > 0 && (
+                <button
+                  type="button"
+                  className="scu-btn scu-btn--ghost scu-btn--sm"
+                  style={{ flexShrink: 0 }}
+                  onClick={() => {
+                    setSearchResults([])
+                    setSearchMsg('')
+                    setHoveredCourse(null)
+                  }}
+                >
+                  <XIcon size={12} /> 清空结果
+                </button>
+              )}
+            </div>
+
+            <div className="scu-grab-panel-body">
+              {searchResults.length === 0 ? (
+                <div
+                  style={{
+                    height: '100%',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    textAlign: 'center',
+                    padding: '24px 18px',
+                    fontSize: 12,
+                    color: 'var(--scu-text-sub)',
+                    boxSizing: 'border-box',
+                    lineHeight: 1.6,
+                  }}
+                >
+                  {searchMsg || '输入课程名称或课程号并点击“检索课程”，结果将固定显示在此区域；悬停任意课程即可在右侧课表预览冲突。'}
                 </div>
-              )
-            })}
+              ) : (
+                <div className="scu-list">
+                  {searchResults.map((c) => {
+                    const alreadyQueued = queuedKcIds.has(c.kcId)
+                    const conflict = searchConflictMap.get(c.kcId)
+                    const isHovered = hoveredCourse?.kcId === c.kcId || pinnedCourse?.kcId === c.kcId
+                    const isPinned = pinnedCourse?.kcId === c.kcId
+                    const cCampus = getCourseCampus(c)
+                    const campusMeta = getCampusBadgeMeta(cCampus, primaryCampus)
+                    const fullLoc = getCourseFullLocation(c)
+                    const conflictTooltip = conflict?.hasConflict
+                      ? conflict.conflicts
+                          .map((x) => `与《${x.existingCourse?.name || '已选课'}》第${x.overlapStart}-${x.overlapEnd}节冲突`)
+                          .join('；')
+                      : ''
+
+                    return (
+                      <div
+                        key={c.kcId}
+                        className={`scu-list-row scu-grab-result-row ${isHovered ? 'is-hovered' : ''} ${conflict?.hasConflict ? 'is-conflict' : ''}`}
+                        onMouseEnter={() => setHoveredCourse(c)}
+                        onMouseLeave={() => setHoveredCourse((prev) => (prev?.kcId === c.kcId ? null : prev))}
+                      >
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                            <strong style={{ fontSize: 13 }}>{c.name}</strong>
+                            <span className="scu-num" style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-secondary, var(--scu-text-sub))' }}>
+                              {c.displayId}
+                            </span>
+                            {campusMeta && (
+                              <span
+                                className={`scu-badge ${campusMeta.badgeClass}`}
+                                title={campusMeta.isCrossCampus ? `注意：该课程位于${cCampus}校区，与主校区(${primaryCampus})不同` : `${cCampus}校区`}
+                              >
+                                {campusMeta.label}
+                              </span>
+                            )}
+                            {c.seatsFree > 0 ? (
+                              <span className="scu-badge scu-num scu-badge--green">
+                                余 {c.seatsFree}/{c.capacity}
+                              </span>
+                            ) : c.seatsFree < 0 ? (
+                              <span className="scu-badge scu-num scu-badge--amber" title="预选抽签超选池状态">
+                                超选抽签 ({c.seatsFree}/{c.capacity})
+                              </span>
+                            ) : (
+                              <span className="scu-badge scu-num scu-badge--amber">
+                                余 0/{c.capacity}
+                              </span>
+                            )}
+                            {conflict?.isAlreadySelected ? (
+                              <span className="scu-badge scu-badge--green">已选</span>
+                            ) : conflict?.hasConflict ? (
+                              <span className="scu-badge scu-badge--red" title={conflictTooltip}>
+                                时间冲突
+                              </span>
+                            ) : conflict?.hasSameSlotDiffWeek?.length > 0 ? (
+                              <span className="scu-badge scu-badge--amber">同节不同周</span>
+                            ) : null}
+                            {alreadyQueued && <span className="scu-badge scu-badge--blue">已在队列</span>}
+                          </div>
+                          <div
+                            className="scu-num scu-grab-clamp-1"
+                            title={`${c.teacher || '未知教师'} · ${c.credit} 学分 · ${c.schedule || '时间待定'}${fullLoc ? ` · ${fullLoc}` : ''}`}
+                            style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-secondary, var(--scu-text-sub))', marginTop: 4 }}
+                          >
+                            {c.teacher || '未知教师'} · {c.credit} 学分 · {c.schedule || '时间待定'}
+                            {fullLoc ? ` · ${fullLoc}` : ''}
+                          </div>
+                          {c.restriction && (
+                            <div
+                              className="scu-grab-clamp-1"
+                              title={c.restriction}
+                              style={{ fontSize: 11, color: 'var(--dsw-alias-label-tertiary, var(--scu-text-sub))', marginTop: 2 }}
+                            >
+                              选课限制：{c.restriction}
+                            </div>
+                          )}
+                        </div>
+
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                          <button
+                            type="button"
+                            className={`scu-btn scu-btn--sm ${isPinned ? 'scu-btn--accent' : 'scu-btn--ghost'}`}
+                            style={{ padding: '4px 7px' }}
+                            title={isPinned ? '取消锁定课表预览' : '在右侧课表锁定预览'}
+                            onClick={() => setPinnedCourse((prev) => (prev?.kcId === c.kcId ? null : c))}
+                          >
+                            <CalendarIcon size={12} />
+                          </button>
+                          <button
+                            type="button"
+                            className={`scu-btn scu-btn--sm ${alreadyQueued ? 'scu-btn--ghost' : ''}`}
+                            onClick={() => handleAddTask(c)}
+                          >
+                            <PlusIcon size={12} /> {alreadyQueued ? '再次加入' : '加入队列'}
+                          </button>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+            </div>
           </div>
         </div>
-      )}
 
-      {/* 双栏主工作区：待抢队列 + 实时日志终端 */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: 14, alignItems: 'start' }}>
-        {/* 目标抢课队列（外层单卡 + 内部 .scu-list-row，消灭框套框） */}
-        <div className="scu-card" style={{ padding: 0, overflow: 'hidden' }}>
-          <div
-            style={{
-              padding: '12px 18px',
-              borderBottom: '1px solid var(--dsw-alias-border-l2, var(--scu-border))',
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'center',
-              gap: 10,
-            }}
-          >
+        {/* 右栏：实时选课结果课表与冲突预览 */}
+        <GrabSchedulePreview
+          selectedData={selectedData}
+          loading={selectedLoading}
+          error={selectedError}
+          hoveredCourse={hoveredCourse}
+          pinnedCourse={pinnedCourse}
+          onClearPin={() => setPinnedCourse(null)}
+          onRefresh={() => fetchSelectedSchedule(scheduleSource, selectedPhase, false)}
+          dataSource={scheduleSource}
+          onChangeDataSource={handleChangeDataSource}
+        />
+      </div>
+
+      {/* 下方双栏主工作区：待抢队列 + 实时日志终端（严格等宽等高对齐） */}
+      <div className="scu-grab-bottom-grid">
+        {/* 目标抢课队列 */}
+        <div className="scu-card scu-grab-panel scu-grab-bottom-panel">
+          <div className="scu-grab-panel-head">
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <span className="scu-section-title" style={{ margin: 0 }}>目标抢课队列</span>
               <span className="scu-badge scu-num">{tasks.length}</span>
@@ -767,110 +1025,163 @@ export function CourseGrabView({ onRequireLogin }) {
             )}
           </div>
 
-          {tasks.length === 0 ? (
-            <div style={{ textAlign: 'center', padding: '36px 16px', fontSize: 12, color: 'var(--dsw-alias-label-secondary, var(--scu-text-sub))' }}>
-              暂未添加抢课任务，请从上方检索课程或输入课程号直添
-            </div>
-          ) : (
-            <div className="scu-list">
-              {tasks.map((t, idx) => {
-                const statusMeta = getTaskStatusMeta(t.status)
-                return (
-                  <div
-                    key={t.kcId}
-                    className="scu-list-row"
-                    style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      gap: 10,
-                      padding: '12px 16px',
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10, minWidth: 0, flex: 1 }}>
-                      <span
-                        className="scu-num"
-                        style={{
-                          width: 22,
-                          height: 22,
-                          borderRadius: '50%',
-                          cornerShape: 'round',
-                          background: 'var(--dsw-alias-bg-module-platform, var(--scu-surface-sub))',
-                          color: 'var(--dsw-alias-label-secondary, var(--scu-text-sub))',
-                          fontSize: 11,
-                          fontWeight: 600,
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                          flexShrink: 0,
-                          marginTop: 1,
-                        }}
-                      >
-                        {idx + 1}
-                      </span>
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                          <span style={{ fontSize: 13, fontWeight: 600 }}>{t.course?.name || '未命名课程'}</span>
-                          <span className="scu-num" style={{ fontSize: 11, color: 'var(--dsw-alias-label-secondary, var(--scu-text-sub))' }}>
-                            {t.course?.displayId}
-                          </span>
-                          <span className={`scu-badge ${statusMeta.badgeClass}`}>{statusMeta.label}</span>
-                        </div>
-                        <div
+          <div className="scu-grab-panel-body">
+            {tasks.length === 0 ? (
+              <div
+                style={{
+                  height: '100%',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  textAlign: 'center',
+                  padding: '24px 16px',
+                  fontSize: 12,
+                  color: 'var(--dsw-alias-label-secondary, var(--scu-text-sub))',
+                  boxSizing: 'border-box',
+                }}
+              >
+                暂未添加抢课任务，请从上方检索课程或输入课程号直添
+              </div>
+            ) : (
+              <div className="scu-list">
+                {tasks.map((t, idx) => {
+                  const statusMeta = getTaskStatusMeta(t)
+                  const catLabel = t.errorCategory ? ERROR_CATEGORY_LABELS[t.errorCategory] : ''
+                  const canRequeue = t.status === 'CANCELLED' || t.status === 'FAILED'
+                  const tCampus = getCourseCampus(t.course)
+                  const tCampusMeta = getCampusBadgeMeta(tCampus, primaryCampus)
+                  const tFullLoc = getCourseFullLocation(t.course)
+                  return (
+                    <div
+                      key={t.kcId}
+                      className="scu-list-row scu-grab-task-row"
+                      onMouseEnter={() => t.course && setHoveredCourse(t.course)}
+                      onMouseLeave={() => setHoveredCourse((prev) => (prev?.kcId === t.kcId ? null : prev))}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10, minWidth: 0, flex: 1 }}>
+                        <span
                           className="scu-num"
                           style={{
-                            fontSize: 11,
+                            width: 22,
+                            height: 22,
+                            borderRadius: '50%',
+                            cornerShape: 'round',
+                            background: 'var(--dsw-alias-bg-module-platform, var(--scu-surface-sub))',
                             color: 'var(--dsw-alias-label-secondary, var(--scu-text-sub))',
-                            marginTop: 4,
-                            lineHeight: 1.45,
+                            fontSize: 11,
+                            fontWeight: 600,
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            flexShrink: 0,
+                            marginTop: 1,
                           }}
                         >
-                          尝试 {t.attempts ?? 0} 次{t.lastMessage ? ` · ${t.lastMessage}` : ''}
+                          {idx + 1}
+                        </span>
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                            <span style={{ fontSize: 13, fontWeight: 600 }}>{t.course?.name || '未命名课程'}</span>
+                            <span className="scu-num" style={{ fontSize: 11, color: 'var(--dsw-alias-label-secondary, var(--scu-text-sub))' }}>
+                              {t.course?.displayId}
+                            </span>
+                            {tCampusMeta && (
+                              <span
+                                className={`scu-badge ${tCampusMeta.badgeClass}`}
+                                title={tCampusMeta.isCrossCampus ? `跨校区提醒：${tCampus}校区（主校区：${primaryCampus}）` : `${tCampus}校区`}
+                              >
+                                {tCampusMeta.label}
+                              </span>
+                            )}
+                            <span className={`scu-badge ${statusMeta.badgeClass}`}>{statusMeta.label}</span>
+                            {t.autoCancelled && catLabel && (
+                              <span className="scu-badge scu-badge--amber">{catLabel}</span>
+                            )}
+                          </div>
+                          {(t.course?.schedule || tFullLoc) && (
+                            <div
+                              className="scu-num scu-grab-clamp-1"
+                              title={[t.course?.schedule, tFullLoc].filter(Boolean).join(' · ')}
+                              style={{
+                                fontSize: 11,
+                                color: 'var(--dsw-alias-label-secondary, var(--scu-text-sub))',
+                                marginTop: 3,
+                              }}
+                            >
+                              {[t.course?.schedule, tFullLoc].filter(Boolean).join(' · ')}
+                            </div>
+                          )}
+                          <div
+                            className="scu-num"
+                            style={{
+                              fontSize: 11,
+                              color: t.autoCancelled
+                                ? 'var(--dsw-alias-state-error-primary, var(--scu-red))'
+                                : 'var(--dsw-alias-label-secondary, var(--scu-text-sub))',
+                              marginTop: 3,
+                              lineHeight: 1.45,
+                              wordBreak: 'break-word',
+                            }}
+                          >
+                            尝试 {t.attempts ?? 0} 次{t.lastMessage ? ` · ${t.lastMessage}` : ''}
+                          </div>
                         </div>
                       </div>
-                    </div>
 
-                    <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
-                      <button
-                        type="button"
-                        className="scu-btn scu-btn--ghost scu-btn--sm"
-                        style={{ padding: '4px 6px' }}
-                        disabled={idx === 0}
-                        aria-label="上移优先级"
-                        onClick={() => handleMoveTask(idx, -1)}
-                      >
-                        <ChevronUpIcon size={12} />
-                      </button>
-                      <button
-                        type="button"
-                        className="scu-btn scu-btn--ghost scu-btn--sm"
-                        style={{ padding: '4px 6px' }}
-                        disabled={idx === tasks.length - 1}
-                        aria-label="下移优先级"
-                        onClick={() => handleMoveTask(idx, 1)}
-                      >
-                        <ChevronDownIcon size={12} />
-                      </button>
-                      <button
-                        type="button"
-                        className="scu-btn scu-btn--danger scu-btn--sm"
-                        style={{ padding: '4px 6px' }}
-                        aria-label="移除任务"
-                        onClick={() => handleRemoveTask(t.kcId)}
-                      >
-                        <TrashIcon size={12} />
-                      </button>
+                      <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
+                        {canRequeue && (
+                          <button
+                            type="button"
+                            className="scu-btn scu-btn--ghost scu-btn--sm"
+                            style={{ padding: '4px 6px' }}
+                            title="重新放回待抢队列"
+                            aria-label="重新排队"
+                            onClick={() => handleRequeueTask(t.kcId)}
+                          >
+                            <RefreshIcon size={12} />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="scu-btn scu-btn--ghost scu-btn--sm"
+                          style={{ padding: '4px 6px' }}
+                          disabled={idx === 0}
+                          aria-label="上移优先级"
+                          onClick={() => handleMoveTask(idx, -1)}
+                        >
+                          <ChevronUpIcon size={12} />
+                        </button>
+                        <button
+                          type="button"
+                          className="scu-btn scu-btn--ghost scu-btn--sm"
+                          style={{ padding: '4px 6px' }}
+                          disabled={idx === tasks.length - 1}
+                          aria-label="下移优先级"
+                          onClick={() => handleMoveTask(idx, 1)}
+                        >
+                          <ChevronDownIcon size={12} />
+                        </button>
+                        <button
+                          type="button"
+                          className="scu-btn scu-btn--danger scu-btn--sm"
+                          style={{ padding: '4px 6px' }}
+                          aria-label="移除任务"
+                          onClick={() => handleRemoveTask(t.kcId)}
+                        >
+                          <TrashIcon size={12} />
+                        </button>
+                      </div>
                     </div>
-                  </div>
-                )
-              })}
-            </div>
-          )}
+                  )
+                })}
+              </div>
+            )}
+          </div>
         </div>
 
         {/* 实时日志终端 */}
-        <div className="scu-card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+        <div className="scu-card scu-grab-panel scu-grab-bottom-panel">
+          <div className="scu-grab-panel-head">
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
               <TerminalIcon size={14} style={{ color: 'var(--dsw-alias-label-secondary, var(--scu-text-sub))' }} />
               <span className="scu-section-title" style={{ margin: 0 }}>实时日志流</span>
@@ -907,45 +1218,50 @@ export function CourseGrabView({ onRequireLogin }) {
             </div>
           </div>
 
-          <div
-            ref={logContainerRef}
-            className="scu-card--flat scu-num"
-            style={{
-              height: 280,
-              overflowY: 'auto',
-              borderRadius: 'var(--scu-radius-md)',
-              padding: '10px 12px',
-              fontSize: 12,
-              lineHeight: 1.6,
-              fontFamily: 'var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace)',
-            }}
-          >
-            {logs.length === 0 ? (
-              <div style={{ color: 'var(--dsw-alias-label-tertiary, var(--scu-text-sub))' }}>
-                等待选课引擎事件推送...
-              </div>
-            ) : (
-              logs.map((l, idx) => {
-                const level = String(l.level || 'INFO').toUpperCase()
-                const color = LOG_LEVEL_COLOR[level] || LOG_LEVEL_COLOR.INFO
-                return (
-                  <div key={l.id || idx} style={{ wordBreak: 'break-word', color }}>
-                    <span style={{ color: 'var(--dsw-alias-label-tertiary, var(--scu-text-sub))' }}>
-                      [{l.time || '--:--:--'}]
-                    </span>{' '}
-                    <span style={{ fontWeight: level === 'ERROR' || level === 'SUCCESS' ? 600 : 500 }}>
-                      [{level}]
-                    </span>{' '}
-                    <span>{l.message}</span>
-                  </div>
-                )
-              })
-            )}
+          <div style={{ padding: '10px 14px', flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
+            <div
+              ref={logContainerRef}
+              className="scu-card--flat scu-num"
+              style={{
+                flex: 1,
+                minHeight: 0,
+                height: '100%',
+                boxSizing: 'border-box',
+                overflowY: 'auto',
+                borderRadius: 'var(--scu-radius-md)',
+                padding: '10px 12px',
+                fontSize: 12,
+                lineHeight: 1.6,
+                fontFamily: 'var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace)',
+              }}
+            >
+              {logs.length === 0 ? (
+                <div style={{ color: 'var(--dsw-alias-label-tertiary, var(--scu-text-sub))' }}>
+                  等待选课引擎事件推送...
+                </div>
+              ) : (
+                logs.map((l, idx) => {
+                  const level = String(l.level || 'INFO').toUpperCase()
+                  const color = LOG_LEVEL_COLOR[level] || LOG_LEVEL_COLOR.INFO
+                  return (
+                    <div key={l.id || idx} style={{ wordBreak: 'break-word', color }}>
+                      <span style={{ color: 'var(--dsw-alias-label-tertiary, var(--scu-text-sub))' }}>
+                        [{l.time || '--:--:--'}]
+                      </span>{' '}
+                      <span style={{ fontWeight: level === 'ERROR' || level === 'SUCCESS' ? 600 : 500 }}>
+                        [{level}]
+                      </span>{' '}
+                      <span>{l.message}</span>
+                    </div>
+                  )
+                })
+              )}
+            </div>
           </div>
         </div>
       </div>
 
-      <Modal open={showSettings} onClose={() => setShowSettings(false)} title="抢课并发与节流参数">
+      <Modal open={showSettings} onClose={() => setShowSettings(false)} title="抢课并发与策略参数">
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           <div>
             <label style={{ display: 'block', fontSize: 12, marginBottom: 6, color: 'var(--dsw-alias-label-secondary, var(--scu-text-sub))' }}>
@@ -973,6 +1289,85 @@ export function CourseGrabView({ onRequireLogin }) {
               onChange={(e) => setSleepJitter(Number(e.target.value))}
             />
           </div>
+          <div>
+            <label style={{ display: 'block', fontSize: 12, marginBottom: 6, color: 'var(--dsw-alias-label-secondary, var(--scu-text-sub))' }}>
+              连续临时失败熔断次数（注：时间冲突/院系限制不符等硬性错误会立即自动取消，不消耗此次数）
+            </label>
+            <input
+              type="number"
+              step="1"
+              min="1"
+              max="20"
+              className="scu-input scu-num"
+              value={maxFailures}
+              onChange={(e) => setMaxFailures(Math.max(1, Number(e.target.value) || 5))}
+            />
+          </div>
+          <div>
+            <label style={{ display: 'block', fontSize: 12, marginBottom: 6, color: 'var(--dsw-alias-label-secondary, var(--scu-text-sub))' }}>
+              培养方案计划号 (<code>fajhh</code>，提交选课必填，系统会自动探测)
+            </label>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              <input
+                type="text"
+                className="scu-input scu-num"
+                placeholder="如 9182，留空可点击右侧自动探测"
+                value={majorId}
+                onChange={(e) => setMajorId(e.target.value)}
+              />
+              <button
+                type="button"
+                className="scu-btn scu-btn--sm"
+                style={{ flexShrink: 0 }}
+                disabled={detectingMajorId}
+                onClick={async () => {
+                  setDetectingMajorId(true)
+                  try {
+                    const resp = await apiFetch('/api/grab/major-id?refresh=true')
+                    if (resp.status === 401) return onRequireLogin()
+                    const d = await resp.json().catch(() => ({}))
+                    if (d?.majorId) {
+                      setMajorId(String(d.majorId))
+                      toast.success(`已自动探测方案计划号：${d.majorId}`)
+                    } else {
+                      toast.warning('未能从选课页自动探测到方案计划号，请确认当前已登录且处于选课开放期')
+                    }
+                  } catch (e) {
+                    toast.error(e.message || '自动探测失败')
+                  } finally {
+                    setDetectingMajorId(false)
+                  }
+                }}
+              >
+                <RefreshIcon size={12} className={detectingMajorId ? 'scu-spin' : ''} />
+                {detectingMajorId ? '探测中...' : '自动探测'}
+              </button>
+            </div>
+          </div>
+          <label
+            style={{
+              display: 'flex',
+              alignItems: 'flex-start',
+              gap: 8,
+              padding: '10px 12px',
+              borderRadius: 'var(--scu-radius-md)',
+              border: '1px solid var(--scu-border-subtle)',
+              background: 'var(--scu-surface-sub)',
+              cursor: 'pointer',
+              fontSize: 12,
+              lineHeight: 1.45,
+            }}
+          >
+            <input
+              type="checkbox"
+              checked={ignoreSeatsLimit}
+              onChange={(e) => setIgnoreSeatsLimit(e.target.checked)}
+              style={{ marginTop: 2 }}
+            />
+            <span>
+              <strong>预选 / 抽签模式</strong>（课余量 ≤ 0 时仍尝试提交，适合抽签制预选阶段；补退选阶段建议关闭以避免无效提交）
+            </span>
+          </label>
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
             <button type="button" className="scu-btn scu-btn--ghost" onClick={() => setShowSettings(false)} disabled={savingSettings}>
               取消
@@ -987,14 +1382,20 @@ export function CourseGrabView({ onRequireLogin }) {
                   const resp = await apiFetch('/api/grab/config', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ sleepTime, sleepJitter }),
+                    body: JSON.stringify({
+                      sleepTime,
+                      sleepJitter,
+                      maxFailures,
+                      majorId: majorId.trim(),
+                      ignoreSeatsLimit,
+                    }),
                   })
                   if (!resp.ok) {
                     const d = await resp.json().catch(() => ({}))
                     throw new Error(d.detail || '保存配置失败')
                   }
                   setShowSettings(false)
-                  toast.success('抢课频率参数已保存')
+                  toast.success('抢课策略参数已保存')
                 } catch (e) {
                   toast.error(e.message || '保存配置失败')
                 } finally {

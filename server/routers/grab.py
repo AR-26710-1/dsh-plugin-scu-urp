@@ -10,7 +10,13 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 import state
-from course_grabber import CourseItem, PHASE_META, grabber_manager
+from course_grabber import (
+    CourseItem,
+    PHASE_META,
+    format_schedules_text,
+    grabber_manager,
+    parse_course_schedules,
+)
 
 router = APIRouter()
 
@@ -30,6 +36,7 @@ class GrabTaskAddRequest(BaseModel):
     courseCategory: Optional[str] = ""
     restriction: Optional[str] = ""
     groupId: Optional[int] = 0
+    schedules: Optional[List[Dict[str, Any]]] = None
     raw: Optional[Dict[str, Any]] = None
 
 
@@ -47,10 +54,12 @@ class GrabConfigUpdateRequest(BaseModel):
     maxFailures: Optional[int] = None
     phase: Optional[str] = None
     majorId: Optional[str] = None
+    ignoreSeatsLimit: Optional[bool] = None
     sleep_time: Optional[float] = None
     sleep_jitter: Optional[float] = None
     max_failures: Optional[int] = None
     major_id: Optional[str] = None
+    ignore_seats_limit: Optional[bool] = None
 
 
 class GrabScheduledRequest(BaseModel):
@@ -123,6 +132,7 @@ def search_courses_api(
                 "campus": c.campus,
                 "courseCategory": c.course_category,
                 "restriction": c.restriction,
+                "schedules": c.schedules,
                 "raw": c.raw,
             }
             for c in courses
@@ -139,16 +149,21 @@ def search_courses_api(
 
 
 @router.get("/api/grab/selected")
-def get_selected_courses_api():
-    """获取当前已选中的课程列表（用于周课表排课与冲突比对）"""
+def get_selected_courses_api(
+    phase: Optional[str] = Query(default=None, description="选课阶段 (free, plan, depart, school)"),
+    source: str = Query(default="auto", description="数据源 (auto, selection, schedule)"),
+):
+    """获取当前已选中的课程列表（含结构化排课时间，用于周课表渲染与冲突比对）"""
     state.ensure_authenticated()
     try:
-        courses = grabber_manager.get_selected_courses(state.client.session)
-        return {
-            "success": True,
-            "count": len(courses),
-            "courses": courses,
-        }
+        snapshot = grabber_manager.get_selected_courses_snapshot(
+            state.client.session,
+            phase=phase or grabber_manager.config.phase,
+            major_id=grabber_manager.config.major_id,
+            source=source,
+            fallback_schedule_fn=state.client.get_schedule,
+        )
+        return snapshot
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"获取已选课程列表失败: {str(e)}")
 
@@ -166,6 +181,8 @@ async def get_grab_tasks_api():
                 "groupId": t.group_id,
                 "attempts": t.attempts,
                 "lastMessage": t.last_message,
+                "errorCategory": t.error_category,
+                "autoCancelled": t.auto_cancelled,
                 "createdAt": t.created_at,
                 "updatedAt": t.updated_at,
                 "course": {
@@ -184,6 +201,7 @@ async def get_grab_tasks_api():
                     "campus": c.campus,
                     "courseCategory": c.course_category,
                     "restriction": c.restriction,
+                    "schedules": c.schedules,
                 },
             })
     return {
@@ -196,6 +214,9 @@ async def get_grab_tasks_api():
 @router.post("/api/grab/tasks")
 def add_grab_task_api(req: GrabTaskAddRequest):
     """将目标课程添加到抢课任务队列中，支持指定互斥备选组 (groupId)"""
+    raw_dict = req.raw or {}
+    schedules = req.schedules if (isinstance(req.schedules, list) and len(req.schedules) > 0) else parse_course_schedules(raw_dict)
+    schedule_str = (req.schedule or "").strip() or format_schedules_text(schedules)
     course = CourseItem(
         course_id=req.courseId.strip(),
         seq_no=req.seqNo.strip(),
@@ -205,12 +226,13 @@ def add_grab_task_api(req: GrabTaskAddRequest):
         capacity=req.capacity or 0,
         classroom=req.classroom or "",
         plan_id=req.planId or "",
-        schedule=req.schedule or "",
+        schedule=schedule_str,
         credit=req.credit or 0.0,
         campus=req.campus or "",
         course_category=req.courseCategory or "",
         restriction=req.restriction or "",
-        raw=req.raw or {},
+        schedules=schedules,
+        raw=raw_dict,
     )
     task = grabber_manager.add_task(course, group_id=req.groupId or 0)
     return {
@@ -231,6 +253,23 @@ def delete_grab_task_api(kc_id: str):
     if not ok:
         raise HTTPException(status_code=404, detail="未找到该抢课任务")
     return {"success": True, "message": f"任务 {kc_id} 已成功移除"}
+
+
+@router.post("/api/grab/tasks/{kc_id}/requeue")
+def requeue_grab_task_api(kc_id: str):
+    """将已取消或熔断的抢课任务重新放回待抢队列"""
+    task = grabber_manager.requeue_task(kc_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="未找到该抢课任务")
+    return {
+        "success": True,
+        "message": f"已将《{task.course.name}》重新放回抢课队列",
+        "task": {
+            "kcId": task.kc_id,
+            "status": task.status.value,
+            "groupId": task.group_id,
+        },
+    }
 
 
 @router.post("/api/grab/tasks/clear")
@@ -305,22 +344,25 @@ async def get_grab_config_api():
         "phase": cfg.phase,
         "majorId": cfg.major_id,
         "scheduledTime": cfg.scheduled_time,
+        "ignoreSeatsLimit": cfg.ignore_seats_limit,
         "sleep_time": cfg.sleep_time,
         "sleep_jitter": cfg.sleep_jitter,
         "max_failures": cfg.max_failures,
         "major_id": cfg.major_id,
         "scheduled_time": cfg.scheduled_time,
+        "ignore_seats_limit": cfg.ignore_seats_limit,
     }
 
 
 @router.post("/api/grab/config")
 def update_grab_config_api(req: GrabConfigUpdateRequest):
-    """更新抢课配置参数（休眠秒数、抖动、选课阶段、专业号等）"""
+    """更新抢课配置参数（休眠秒数、抖动、选课阶段、专业号、预选模式等）"""
     cfg = grabber_manager.config
     sleep_time = req.sleepTime if req.sleepTime is not None else req.sleep_time
     sleep_jitter = req.sleepJitter if req.sleepJitter is not None else req.sleep_jitter
     max_failures = req.maxFailures if req.maxFailures is not None else req.max_failures
     major_id = req.majorId if req.majorId is not None else req.major_id
+    ignore_seats = req.ignoreSeatsLimit if req.ignoreSeatsLimit is not None else req.ignore_seats_limit
 
     if sleep_time is not None:
         cfg.sleep_time = max(0.2, float(sleep_time))
@@ -332,6 +374,8 @@ def update_grab_config_api(req: GrabConfigUpdateRequest):
         cfg.phase = req.phase
     if major_id is not None:
         cfg.major_id = major_id.strip()
+    if ignore_seats is not None:
+        cfg.ignore_seats_limit = bool(ignore_seats)
 
     grabber_manager.save_config()
     return {
@@ -344,6 +388,8 @@ def update_grab_config_api(req: GrabConfigUpdateRequest):
             "phase": cfg.phase,
             "majorId": cfg.major_id,
             "scheduledTime": cfg.scheduled_time,
+            "ignoreSeatsLimit": cfg.ignore_seats_limit,
+            "ignore_seats_limit": cfg.ignore_seats_limit,
         },
     }
 
