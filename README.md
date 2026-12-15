@@ -17,7 +17,7 @@
 
 ### 形态一：独立 Windows 桌面客户端（推荐，开箱即用）
 
-1. 前往 [GitHub Releases](https://github.com/AR-26710-1/dsh-plugin-scu-urp/releases) 下载 `川大教务助手_2.0.0_x64-setup.exe` 并安装。
+1. 前往 [GitHub Releases](https://github.com/AR-26710-1/dsh-plugin-scu-urp/releases) 下载 `川大教务助手_2.0.1_x64-setup.exe` 并安装。
 2. 双击桌面 **「川大教务助手」** 启动，进入「设置」（快捷键 `8`）支持**微信扫码**或**统一身份认证学号密码**登录（凭据经 Windows DPAPI 加密存储在 `%APPDATA%\scu-urp\`）。
 3. **源码打包便携运行时与安装包**（开发者可选）：
    ```powershell

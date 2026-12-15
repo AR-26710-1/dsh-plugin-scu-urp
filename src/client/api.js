@@ -101,10 +101,14 @@ function consumeHostAuthConfig() {
   if (cachedHostAuth) return cachedHostAuth
   try {
     const raw = typeof globalThis !== 'undefined' ? globalThis.__SCU_URP_HOST_AUTH__ : null
-    if (raw && typeof raw.endpoint === 'string' && typeof raw.secret === 'string' && raw.endpoint && raw.secret) {
+    const pathVal = raw && typeof raw.path === 'string' ? raw.path.trim() : ''
+    const endpointVal = raw && typeof raw.endpoint === 'string' ? raw.endpoint.trim() : ''
+    const secretVal = raw && typeof raw.secret === 'string' ? raw.secret.trim() : ''
+    if (secretVal && (pathVal || endpointVal)) {
       cachedHostAuth = {
-        endpoint: raw.endpoint.trim(),
-        secret: raw.secret.trim(),
+        path: pathVal || '/api/scu-urp/client-token',
+        endpoint: endpointVal || pathVal,
+        secret: secretVal,
       }
       try {
         delete globalThis.__SCU_URP_HOST_AUTH__
@@ -186,25 +190,41 @@ function storeClientToken(token, expiresInSec = 1800, expiresAtSec = 0) {
 async function requestTokenViaHostAuth(clientId, origin) {
   const hostAuth = consumeHostAuthConfig()
   if (!hostAuth) return ''
-  try {
-    const res = await window.fetch(hostAuth.endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-DSH-Plugin': 'dsh-plugin-scu-urp',
-        'X-Client-Id': clientId,
-        'X-SCU-Host-Secret': hostAuth.secret,
-      },
-      body: JSON.stringify({ clientId, origin }),
-    })
-    if (res.ok) {
-      const d = await res.json().catch(() => null)
-      if (d?.success && d?.token) {
-        return storeClientToken(d.token, d.expiresIn, d.expiresAt)
+
+  const targets = []
+  const currentOrigin = getCurrentOrigin()
+  if (hostAuth.path && hostAuth.path.startsWith('/') && currentOrigin) {
+    targets.push({ url: hostAuth.path, sameOrigin: true })
+  }
+  if (hostAuth.endpoint && !targets.some((t) => t.url === hostAuth.endpoint)) {
+    targets.push({ url: hostAuth.endpoint, sameOrigin: false })
+  }
+
+  for (const target of targets) {
+    try {
+      const fetchInit = {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-DSH-Plugin': 'dsh-plugin-scu-urp',
+          'X-Client-Id': clientId,
+          'X-SCU-Host-Secret': hostAuth.secret,
+        },
+        body: JSON.stringify({ clientId, origin }),
       }
+      if (target.sameOrigin) {
+        fetchInit.credentials = 'same-origin'
+      }
+      const res = await window.fetch(target.url, fetchInit)
+      if (res.ok) {
+        const d = await res.json().catch(() => null)
+        if (d?.success && d?.token) {
+          return storeClientToken(d.token, d.expiresIn, d.expiresAt)
+        }
+      }
+    } catch (e) {
+      console.warn(`[SCU-URP] 经 DSH Host 受信代理 (${target.url}) 申请客户端绑定令牌失败:`, e?.message || e)
     }
-  } catch (e) {
-    console.warn('[SCU-URP] 经 DSH Host 受信代理申请客户端绑定令牌失败:', e?.message || e)
   }
   return ''
 }

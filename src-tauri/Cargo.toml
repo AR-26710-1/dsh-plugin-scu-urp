@@ -1,6 +1,6 @@
 [package]
 name = "scu-urp-assistant"
-version = "2.0.0"
+version = "2.0.1"
 description = "四川大学教务系统 (URP) 与微服务桌面助手"
 authors = ["AR-26710-1"]
 edition = "2021"

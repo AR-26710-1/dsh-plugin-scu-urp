@@ -781,57 +781,74 @@ export function apply(ctx, config) {
         return sendJson(405, { success: false, error: 'Method Not Allowed' })
       }
 
-      // 强制校验受信 Origin 与插件标识头
-      if (!originHeader || originHeader.toLowerCase() === 'null' || !TRUSTED_CLIENT_ORIGIN_RE.test(originHeader)) {
-        return sendJson(403, { success: false, error: 'Forbidden: 仅允许受信客户端浏览器来源申请会话令牌' })
-      }
+      // 优先校验插件标识头与 DSH Host 经 webserver/index-inject 注入的高熵握手密钥
       const pluginHeader = String(getHeader(req, 'x-dsh-plugin') || '').trim()
       if (pluginHeader !== 'dsh-plugin-scu-urp') {
         return sendJson(403, { success: false, error: 'Forbidden: 缺少受信插件标识头' })
       }
-
-      // 强制校验 DSH Host 经 webserver/index-inject 注入的高熵握手密钥，彻底阻断本机其他进程盗领
       const providedSecret = String(getHeader(req, 'x-scu-host-secret') || '').trim()
       if (!verifyHostProxySecret(providedSecret)) {
         return sendJson(403, { success: false, error: 'Forbidden: 缺少或无效的宿主握手凭证' })
       }
 
       const payload = await readJsonBody(req)
+      // 兼容 DSH v0.3+ Electron forwardWebRequest（会剥离 Origin 请求头）：
+      // 若 HTTP Origin 头存在，则严格校验；若被桌面同源代理解析剥离，在已通过 256-bit 宿主握手密钥后校验 body.origin
+      let resolvedOrigin = ''
+      if (originHeader) {
+        if (originHeader.toLowerCase() === 'null' || !TRUSTED_CLIENT_ORIGIN_RE.test(originHeader)) {
+          return sendJson(403, { success: false, error: 'Forbidden: 仅允许受信客户端浏览器来源申请会话令牌' })
+        }
+        resolvedOrigin = originHeader
+      } else {
+        const bodyOrigin = String(payload?.origin || '').trim()
+        if (!bodyOrigin || bodyOrigin.toLowerCase() === 'null' || !TRUSTED_CLIENT_ORIGIN_RE.test(bodyOrigin)) {
+          return sendJson(403, { success: false, error: 'Forbidden: 仅允许受信客户端浏览器来源申请会话令牌' })
+        }
+        resolvedOrigin = bodyOrigin
+      }
+
       const clientId = String(getHeader(req, 'x-client-id') || payload?.clientId || '').trim()
       const issued = await issueBoundClientToken({
         clientId,
-        origin: originHeader,
+        origin: resolvedOrigin,
         ttlSeconds: payload?.ttlSeconds,
       })
       return sendJson(issued.success ? 200 : 503, issued)
     }
 
-    // 0a. 注册 DSH 原生 index 注入：将宿主代理端点与运行期握手密钥注入受信页面
+    // 0a. 注册 DSH 原生 index 注入：将宿主代理路径、端点与运行期握手密钥注入受信页面
     if (typeof ctx.on === 'function') {
       ctx.on('webserver/index-inject', (table) => {
         try {
-          const hostOrigin = typeof ctx.webServer?.getOrigin === 'function' ? ctx.webServer.getOrigin() : ''
-          if (hostOrigin && Array.isArray(table)) {
-            table.push({
-              kind: 'global',
-              name: '__SCU_URP_HOST_AUTH__',
-              value: {
-                endpoint: `${hostOrigin}/api/scu-urp/client-token`,
-                secret: hostProxySecret,
-              },
-            })
-          }
+          if (!Array.isArray(table)) return
+          let hostOrigin = ''
+          try {
+            if (typeof ctx.webServer?.getOrigin === 'function') {
+              hostOrigin = ctx.webServer.getOrigin() || ''
+            }
+          } catch (_) {}
+          table.push({
+            kind: 'global',
+            name: '__SCU_URP_HOST_AUTH__',
+            value: {
+              path: '/api/scu-urp/client-token',
+              endpoint: hostOrigin ? `${hostOrigin}/api/scu-urp/client-token` : '/api/scu-urp/client-token',
+              secret: hostProxySecret,
+            },
+          })
         } catch (_) {}
       })
     }
 
-    // 0b. 使用 DSH 官方 exact 路由签名注册受控客户端令牌签发端点
+    // 0b. 使用 DSH 官方 exact 路由签名注册受控客户端令牌签发端点（auth: 'anonymous' 兼容 v0.3+ WebServer 准入策略，内部由 256-bit secret 鉴权）
     try {
       const registerRoute = ctx.webServer?.register
       if (typeof registerRoute === 'function') {
         ctx.effect(() => registerRoute.call(ctx.webServer, {
           kind: 'exact',
           path: '/api/scu-urp/client-token',
+          auth: 'anonymous',
           handler: handleClientTokenRequest,
         }))
       }
