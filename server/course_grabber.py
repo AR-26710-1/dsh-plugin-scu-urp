@@ -801,6 +801,8 @@ class CourseGrabberManager:
     def set_scheduled_time(self, time_str: str, urp_client) -> Tuple[bool, str, Dict[str, Any]]:
         """设置定时开抢并启动待命"""
         with self._lock:
+            if self.is_running and not self.is_scheduled_waiting:
+                return False, "引擎已开始执行，请先停止再设置定时", {}
             if not time_str.strip():
                 return False, "定时开抢时间不能为空", {}
             epoch = self.parse_scheduled_epoch(time_str)
@@ -812,28 +814,35 @@ class CourseGrabberManager:
             if diff <= 0:
                 return False, "设定的时间已成为过去，请指定未来的时间点", {}
 
+            previous = self.config.scheduled_time, self.scheduled_epoch
             self.config.scheduled_time = time_str.strip()
             self.scheduled_epoch = epoch
-            self.save_config()
-
-            target_str = datetime.datetime.fromtimestamp(epoch).strftime("%Y-%m-%d %H:%M:%S")
-            self.add_log("INFO", f"⏰ 已设定定时开抢: {target_str} (倒计时: {int(diff)} 秒)")
 
             # 若引擎未在运行，自动拉起引擎进入定时待命模式
             if not self.is_running:
                 ok, msg = self.start_engine(urp_client)
                 if not ok:
+                    self.config.scheduled_time, self.scheduled_epoch = previous
                     return False, msg, {}
 
+            self.save_config()
+            target_str = datetime.datetime.fromtimestamp(epoch).strftime("%Y-%m-%d %H:%M:%S")
+            self.add_log("INFO", f"⏰ 已设定定时开抢: {target_str} (倒计时: {int(diff)} 秒)")
             return True, f"定时开抢已就绪，将在 {target_str} 准点开抢", self.get_scheduled_status()
+
+    def _clear_schedule_locked(self):
+        self.config.scheduled_time = ""
+        self.scheduled_epoch = None
+        self.is_scheduled_waiting = False
+        self.save_config()
 
     def cancel_scheduled(self) -> Tuple[bool, str]:
         """取消定时开抢计划"""
         with self._lock:
-            self.config.scheduled_time = ""
-            self.scheduled_epoch = None
-            self.is_scheduled_waiting = False
-            self.save_config()
+            # 和倒计时到点共用同一把锁。取消待命不能让线程转入立即执行。
+            if self.is_scheduled_waiting:
+                self.stop_engine()
+            self._clear_schedule_locked()
             self.add_log("WARNING", "已取消定时开抢计划")
             return True, "已成功取消定时开抢"
 
@@ -2151,6 +2160,14 @@ class CourseGrabberManager:
             self.tasks = new_list
             self.save_tasks()
 
+    def _task_is_active(self, task: GrabTask, stop_event: threading.Event) -> bool:
+        with self._lock:
+            return (
+                not stop_event.is_set()
+                and task.status == GrabStatus.GRABBING
+                and any(current is task for current in self.tasks)
+            )
+
     def _cancel_group_peers(self, succeeded_task: GrabTask):
         """互斥备选组联动: 同组任意一门成功抢到，同组其余任务立即自动取消"""
         gid = succeeded_task.group_id
@@ -2192,8 +2209,10 @@ class CourseGrabberManager:
                 t.updated_at = time.time()
             self.save_tasks()
 
-            self._stop_event.clear()
+            # 每次启动使用独立事件，旧线程即使尚在退出也不会被再次唤醒。
+            self._stop_event = threading.Event()
             self.is_running = True
+            self.is_scheduled_waiting = self.scheduled_epoch is not None
             self.start_time = time.time()
             self.total_attempts = 0
             self.success_count = 0
@@ -2202,12 +2221,21 @@ class CourseGrabberManager:
 
             self._worker_thread = threading.Thread(
                 target=self._run_grab_loop,
-                args=(urp_client,),
+                args=(urp_client, self._stop_event),
                 daemon=True,
                 name="GrabEngineWorker",
             )
             self._worker_thread.start()
             return True, "抢课引擎启动成功"
+
+    def _reset_worker_locked(self):
+        self.is_running = False
+        self.is_scheduled_waiting = False
+        for t in self.tasks:
+            if t.status == GrabStatus.GRABBING:
+                t.status = GrabStatus.WAITING
+                t.updated_at = time.time()
+        self.save_tasks()
 
     def stop_engine(self) -> Tuple[bool, str]:
         """停止后台抢课引擎"""
@@ -2216,16 +2244,21 @@ class CourseGrabberManager:
                 return False, "抢课引擎当前未在运行"
 
             self._stop_event.set()
-            self.is_running = False
-            for t in self.tasks:
-                if t.status == GrabStatus.GRABBING:
-                    t.status = GrabStatus.WAITING
-                    t.updated_at = time.time()
-            self.save_tasks()
+            self._reset_worker_locked()
             self.add_log("WARNING", "抢课引擎已收到停止指令，正在安全退出...")
             return True, "抢课引擎已停止"
 
-    def _run_grab_loop(self, urp_client):
+    def _run_grab_loop(self, urp_client, stop_event: threading.Event):
+        try:
+            self._process_queue(urp_client, stop_event)
+        finally:
+            with self._lock:
+                # 只清理本轮状态，不能重置用户刚启动的新任务。
+                if self._stop_event is stop_event and self.is_running:
+                    self._reset_worker_locked()
+                    self.add_log("INFO", "抢课引擎后台循环已结束")
+
+    def _process_queue(self, urp_client, stop_event: threading.Event):
         """核心抢课多目标轮询线程函数，深度融合毫秒级定时待命与开抢前 30s 自动预热机制"""
         session = urp_client.session
         consecutive_failures: Dict[str, int] = {}
@@ -2234,18 +2267,25 @@ class CourseGrabberManager:
         self.add_log("DEBUG", "后台抢课守护线程已就绪，正在预备动态 Token 与验证码模块...")
 
         # === 毫秒级定时开抢分支 ===
-        if self.scheduled_epoch and self.scheduled_epoch > time.time():
-            self.is_scheduled_waiting = True
+        with self._lock:
+            if stop_event.is_set():
+                return
+            target = self.scheduled_epoch
+        if target is not None:
             preheated = False
-            target_dt_str = datetime.datetime.fromtimestamp(self.scheduled_epoch).strftime("%Y-%m-%d %H:%M:%S")
+            target_dt_str = datetime.datetime.fromtimestamp(target).strftime("%Y-%m-%d %H:%M:%S")
             self.add_log("INFO", f"🎯 抢课引擎进入定时待命状态，目标开抢时间: {target_dt_str}")
 
             last_broadcast_remain = 999999
-            while not self._stop_event.is_set():
-                now = time.time()
-                remaining = self.scheduled_epoch - now
-                if remaining <= 0:
-                    break
+            while True:
+                with self._lock:
+                    if stop_event.is_set() or self.scheduled_epoch is None:
+                        return
+                    remaining = self.scheduled_epoch - time.time()
+                    if remaining <= 0:
+                        self._clear_schedule_locked()
+                        self.add_log("SUCCESS", "已到达指定开抢时间，开始执行队列")
+                        break
 
                 # (1) 周期性倒计时广播
                 if remaining > 60 and (last_broadcast_remain - remaining >= 60):
@@ -2261,11 +2301,18 @@ class CourseGrabberManager:
                     self.add_log("INFO", "⚡ 开抢倒计时进入 30 秒！启动深度预热：检测会话活性与预取选课 Token...")
                     try:
                         # 会话保活检测
-                        if not urp_client.verify_session_alive():
+                        alive = urp_client.verify_session_alive()
+                        if stop_event.is_set():
+                            return
+                        if not alive:
                             self.add_log("WARNING", "预热检测: 会话已失效，立即触发透明静默重新登录...")
                             urp_client.keep_alive()
+                            if stop_event.is_set():
+                                return
                         # 预取一次 Token
                         _pre_token = self.extract_token_from_page(session)
+                        if stop_event.is_set():
+                            return
                         # 预热一次 OCR 识别引擎，确保模型已驻留内存
                         if self.ocr is not None:
                             try:
@@ -2277,25 +2324,12 @@ class CourseGrabberManager:
                     except Exception as pre_err:
                         self.add_log("WARNING", f"预热过程产生异常: {pre_err}，开抢时将重新拉取")
 
-                # (3) 步长自适应休眠
-                if remaining > 3.0:
-                    time.sleep(min(0.5, remaining - 3.0))
-                elif remaining > 0.05:
-                    time.sleep(0.01)
-                else:
-                    # 最后 50 毫秒高精度自旋循环，确保毫秒级准时到达
-                    while time.time() < self.scheduled_epoch:
-                        pass
-                    break
+                    # 预热可能耗时，重新读取截止时间和取消信号。
+                    continue
+                if stop_event.wait(min(remaining, 0.5)):
+                    return
 
-            if self._stop_event.is_set():
-                self.is_scheduled_waiting = False
-                return
-
-            self.is_scheduled_waiting = False
-            self.add_log("SUCCESS", f"🚀【准星击发】到达指定开抢时间 ({datetime.datetime.now().strftime('%H:%M:%S.%f')[:-3]})！并发唤醒所有待抢任务！")
-
-        while not self._stop_event.is_set():
+        while not stop_event.is_set():
             # 1. 过滤当前仍在进行中的任务
             with self._lock:
                 active_tasks = [t for t in self.tasks if t.status == GrabStatus.GRABBING]
@@ -2327,13 +2361,17 @@ class CourseGrabberManager:
             active_referer = select_ctx.get("referer") or ""
             token_consumed = False
             for task in active_tasks:
-                if self._stop_event.is_set():
+                if stop_event.is_set():
                     break
 
-                course = task.course
-                task.attempts += 1
-                self.total_attempts += 1
-                task.updated_at = time.time()
+                # active_tasks 是轮初快照，前一门成功后同组任务可能已被取消。
+                with self._lock:
+                    if not self._task_is_active(task, stop_event):
+                        continue
+                    course = task.course
+                    task.attempts += 1
+                    self.total_attempts += 1
+                    task.updated_at = time.time()
 
                 self.add_log("DEBUG", f"[{task.attempts}] 正在检查余量: 《{course.name}》({course.display_id})...")
 
@@ -2403,6 +2441,10 @@ class CourseGrabberManager:
                         time.sleep(self.get_sleep_interval())
                         continue
 
+                # 查询期间队列可能已变更，不能再提交已停止或移除的任务。
+                if not self._task_is_active(task, stop_event):
+                    continue
+
                 # 6. 发起选课提交！
                 if matched.seats_free > 0:
                     self.add_log("INFO", f"⚡ 发现余量 ({matched.seats_free}个)! 立即为《{course.name}》({course.display_id}) 提交选课...")
@@ -2465,17 +2507,6 @@ class CourseGrabberManager:
                     self.save_tasks()
 
                 time.sleep(self.get_sleep_interval())
-
-        # 退出循环处理
-        with self._lock:
-            self.is_running = False
-            self.is_scheduled_waiting = False
-            for t in self.tasks:
-                if t.status == GrabStatus.GRABBING:
-                    t.status = GrabStatus.WAITING
-            self.save_tasks()
-
-        self.add_log("INFO", "抢课引擎后台循环已安全结束")
 
     def get_status_overview(self) -> Dict[str, Any]:
         """获取当前抢课运行状态汇总数据"""
