@@ -37,6 +37,7 @@
     "icon.png",
     "marketplace.json",
     "server/*.py",
+    "!server/test_*.py",
     "server/routers/*.py",
     "server/requirements.txt",
     "LICENSE",
@@ -57,6 +58,7 @@
     "watch:client": "node scripts/build-client.mjs --watch",
     "build:web": "node scripts/build-web.mjs",
     "watch:web": "node scripts/build-web.mjs --watch",
+    "test:client": "node tests/client/run-client-tests.mjs",
     "start:server": "python server/app.py"
   },
   "license": "MIT",

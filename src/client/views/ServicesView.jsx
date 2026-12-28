@@ -1,5 +1,6 @@
 import React, { useState, useCallback } from 'react'
-import { apiFetch, SCU_CACHE } from '../api.js'
+import { apiFetch, isSsoRequiredForWfwError, safeReadJson, SCU_CACHE } from '../api.js'
+import { safeFixed } from '../utils.js'
 import {
   ZapIcon,
   CreditCardIcon,
@@ -12,7 +13,7 @@ import {
   ExternalLinkIcon,
   ChevronRightIcon,
 } from '../icons.jsx'
-import { useToast } from '../components/UiPrimitives.jsx'
+import { ErrorBoundary, useToast } from '../components/UiPrimitives.jsx'
 import { ElectricityPanel } from './services/ElectricityPanel.jsx'
 import { CardPanel } from './services/CardPanel.jsx'
 import { NetworkPanel, BusPanel, LostFoundPanel, LibraryPanel, AppSquarePanel } from './services/MoreServicePanels.jsx'
@@ -86,11 +87,17 @@ export function ServicesView({ onRequireLogin }) {
     setEleErr('')
     try {
       const resp = await apiFetch(`/api/electricity/status${force ? '?refresh=true' : ''}`)
+      const d = await safeReadJson(resp, {})
       if (resp.status === 401) {
+        if (isSsoRequiredForWfwError(d)) {
+          const msg = '宿舍电费需使用统一身份认证登录，请前往设置切换认证方式'
+          setEleErr(msg)
+          toast.warning(msg)
+          return false
+        }
         onRequireLogin()
         return false
       }
-      const d = await resp.json()
       if (!resp.ok) throw new Error(d.detail || '获取电费失败')
       setEleData(d)
       const saved = SCU_CACHE.set('electricity', d)
@@ -115,11 +122,17 @@ export function ServicesView({ onRequireLogin }) {
     setCardErr('')
     try {
       const resp = await apiFetch(`/api/wfw/card/status${force ? '?refresh=true' : ''}`)
+      const d = await safeReadJson(resp, {})
       if (resp.status === 401) {
+        if (isSsoRequiredForWfwError(d)) {
+          const msg = '校园一卡通需使用统一身份认证登录，请前往设置切换认证方式'
+          setCardErr(msg)
+          toast.warning(msg)
+          return false
+        }
         onRequireLogin()
         return false
       }
-      const d = await resp.json()
       if (!resp.ok) throw new Error(d.detail || '获取一卡通失败')
       setCardData(d)
       const saved = SCU_CACHE.set('wfw_card', d)
@@ -144,11 +157,17 @@ export function ServicesView({ onRequireLogin }) {
     setNetErr('')
     try {
       const resp = await apiFetch(`/api/wfw/network/status${force ? '?refresh=true' : ''}`)
+      const d = await safeReadJson(resp, {})
       if (resp.status === 401) {
+        if (isSsoRequiredForWfwError(d)) {
+          const msg = '校园网终端管理需使用统一身份认证登录，请前往设置切换认证方式'
+          setNetErr(msg)
+          toast.warning(msg)
+          return false
+        }
         onRequireLogin()
         return false
       }
-      const d = await resp.json()
       if (!resp.ok) throw new Error(d.detail || '获取校园网失败')
       setNetData(d)
       const saved = SCU_CACHE.set('wfw_network', d)
@@ -187,91 +206,121 @@ export function ServicesView({ onRequireLogin }) {
 
   if (subView === 'electricity') {
     return (
-      <ElectricityPanel
-        onBack={() => setSubView('hub')}
-        eleData={eleData}
-        loading={eleLoading && !eleData}
-        refreshing={eleLoading}
-        lastUpdated={eleUpdated}
-        errorMsg={eleErr}
-        onRefresh={() => fetchEle(true)}
-      />
+      <ErrorBoundary resetKey="electricity" title="宿舍电费面板渲染异常" retryLabel="返回微服务大厅" onReset={() => setSubView('hub')}>
+        <ElectricityPanel
+          onBack={() => setSubView('hub')}
+          eleData={eleData}
+          loading={eleLoading && !eleData}
+          refreshing={eleLoading}
+          lastUpdated={eleUpdated}
+          errorMsg={eleErr}
+          onRefresh={() => fetchEle(true)}
+        />
+      </ErrorBoundary>
     )
   }
   if (subView === 'card') {
     return (
-      <CardPanel
-        onBack={() => setSubView('hub')}
-        cardData={cardData}
-        loading={cardLoading && !cardData}
-        refreshing={cardLoading}
-        lastUpdated={cardUpdated}
-        errorMsg={cardErr}
-        onRefresh={() => fetchCard(true)}
-      />
+      <ErrorBoundary resetKey="card" title="一卡通面板渲染异常" retryLabel="返回微服务大厅" onReset={() => setSubView('hub')}>
+        <CardPanel
+          onBack={() => setSubView('hub')}
+          cardData={cardData}
+          loading={cardLoading && !cardData}
+          refreshing={cardLoading}
+          lastUpdated={cardUpdated}
+          errorMsg={cardErr}
+          onRefresh={() => fetchCard(true)}
+        />
+      </ErrorBoundary>
     )
   }
   if (subView === 'network') {
     return (
-      <NetworkPanel
-        onBack={() => setSubView('hub')}
-        netData={netData}
-        loading={netLoading && !netData}
-        refreshing={netLoading}
-        errorMsg={netErr}
-        onRefresh={() => fetchNet(true)}
-        onOfflineDevice={async (deviceId, ip) => {
-          const resp = await apiFetch('/api/wfw/network/offline', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ deviceId, ip }),
-          })
-          const res = await resp.json()
-          if (!resp.ok) throw new Error(res.detail || res.message || '下线失败')
-          await fetchNet(true)
-        }}
-        onRenameDevice={async (deviceId, mac, name) => {
-          const resp = await apiFetch('/api/wfw/network/device-name', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ deviceId, mac, name }),
-          })
-          const res = await resp.json().catch(() => ({}))
-          if (!resp.ok) throw new Error(res.detail || res.message || '保存终端名称失败')
-          const targetId = String(res.deviceId || deviceId || mac || '').replace(/[:\-\s]/g, '').toUpperCase()
-          const nextName = res.name || ''
-          setNetData((prev) => {
-            if (!prev || !Array.isArray(prev.devices)) return prev
-            const updatedDevices = prev.devices.map((dev) => {
-              const devNorm = String(dev.deviceId || dev.mac || '').replace(/[:\-\s]/g, '').toUpperCase()
-              if (devNorm !== targetId) return dev
-              const rawName = dev.rawDeviceName || '校园网在线终端'
-              const effectiveName = nextName || rawName
-              return {
-                ...dev,
-                rawDeviceName: rawName,
-                customName: nextName,
-                hasCustomName: Boolean(nextName),
-                deviceName: effectiveName,
-                deviceType: effectiveName,
-              }
+      <ErrorBoundary resetKey="network" title="校园网终端面板渲染异常" retryLabel="返回微服务大厅" onReset={() => setSubView('hub')}>
+        <NetworkPanel
+          onBack={() => setSubView('hub')}
+          netData={netData}
+          loading={netLoading && !netData}
+          refreshing={netLoading}
+          errorMsg={netErr}
+          onRefresh={() => fetchNet(true)}
+          onOfflineDevice={async (deviceId, ip) => {
+            const resp = await apiFetch('/api/wfw/network/offline', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ deviceId, ip }),
             })
-            const nextAliases = { ...(prev.deviceAliases || {}) }
-            if (nextName) nextAliases[targetId] = nextName
-            else delete nextAliases[targetId]
-            const nextNet = { ...prev, devices: updatedDevices, deviceAliases: nextAliases }
-            SCU_CACHE.set('wfw_network', nextNet)
-            return nextNet
-          })
-          return res
-        }}
-      />
+            const res = await safeReadJson(resp, {})
+            if (!resp.ok) throw new Error(res.detail || res.message || '下线失败')
+            await fetchNet(true)
+          }}
+          onRenameDevice={async (deviceId, mac, name) => {
+            const resp = await apiFetch('/api/wfw/network/device-name', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ deviceId, mac, name }),
+            })
+            const res = await safeReadJson(resp, {})
+            if (!resp.ok) throw new Error(res.detail || res.message || '保存终端名称失败')
+            const targetId = String(res.deviceId || deviceId || mac || '').replace(/[:\-\s]/g, '').toUpperCase()
+            const nextName = res.name || ''
+            setNetData((prev) => {
+              if (!prev || !Array.isArray(prev.devices)) return prev
+              const updatedDevices = prev.devices.map((dev) => {
+                const devNorm = String(dev.deviceId || dev.mac || '').replace(/[:\-\s]/g, '').toUpperCase()
+                if (devNorm !== targetId) return dev
+                const rawName = dev.rawDeviceName || '校园网在线终端'
+                const effectiveName = nextName || rawName
+                return {
+                  ...dev,
+                  rawDeviceName: rawName,
+                  customName: nextName,
+                  hasCustomName: Boolean(nextName),
+                  deviceName: effectiveName,
+                  deviceType: effectiveName,
+                }
+              })
+              const nextAliases = { ...(prev.deviceAliases || {}) }
+              if (nextName) nextAliases[targetId] = nextName
+              else delete nextAliases[targetId]
+              const nextNet = { ...prev, devices: updatedDevices, deviceAliases: nextAliases }
+              SCU_CACHE.set('wfw_network', nextNet)
+              return nextNet
+            })
+            return res
+          }}
+        />
+      </ErrorBoundary>
     )
   }
-  if (subView === 'bus') return <BusPanel onRequireLogin={onRequireLogin} onBack={() => setSubView('hub')} />
-  if (subView === 'lostfound') return <LostFoundPanel onRequireLogin={onRequireLogin} onBack={() => setSubView('hub')} />
-  if (subView === 'library') return <LibraryPanel onRequireLogin={onRequireLogin} onBack={() => setSubView('hub')} />
-  if (subView === 'apps') return <AppSquarePanel onRequireLogin={onRequireLogin} onBack={() => setSubView('hub')} />
+  if (subView === 'bus') {
+    return (
+      <ErrorBoundary resetKey="bus" title="校车时刻表面板渲染异常" retryLabel="返回微服务大厅" onReset={() => setSubView('hub')}>
+        <BusPanel onRequireLogin={onRequireLogin} onBack={() => setSubView('hub')} />
+      </ErrorBoundary>
+    )
+  }
+  if (subView === 'lostfound') {
+    return (
+      <ErrorBoundary resetKey="lostfound" title="失物招领面板渲染异常" retryLabel="返回微服务大厅" onReset={() => setSubView('hub')}>
+        <LostFoundPanel onRequireLogin={onRequireLogin} onBack={() => setSubView('hub')} />
+      </ErrorBoundary>
+    )
+  }
+  if (subView === 'library') {
+    return (
+      <ErrorBoundary resetKey="library" title="图书馆面板渲染异常" retryLabel="返回微服务大厅" onReset={() => setSubView('hub')}>
+        <LibraryPanel onRequireLogin={onRequireLogin} onBack={() => setSubView('hub')} />
+      </ErrorBoundary>
+    )
+  }
+  if (subView === 'apps') {
+    return (
+      <ErrorBoundary resetKey="apps" title="微应用广场面板渲染异常" retryLabel="返回微服务大厅" onReset={() => setSubView('hub')}>
+        <AppSquarePanel onRequireLogin={onRequireLogin} onBack={() => setSubView('hub')} />
+      </ErrorBoundary>
+    )
+  }
 
   const filtered = CATALOG.filter((item) => category === 'all' || item.category === category)
   const isSyncing = eleLoading || cardLoading || netLoading
@@ -281,9 +330,11 @@ export function ServicesView({ onRequireLogin }) {
       if (!eleData) return { summary: '点击查看宿舍余额与购电', time: '' }
       const airBal = eleData.air?.balance
       const lightBal = eleData.light?.balance
-      const low = (airBal !== undefined && airBal !== null && airBal < 10) || (lightBal !== undefined && lightBal !== null && lightBal < 10)
+      const airNum = Number(airBal)
+      const lightNum = Number(lightBal)
+      const low = (Number.isFinite(airNum) && airNum < 10) || (Number.isFinite(lightNum) && lightNum < 10)
       return {
-        summary: `空调 ${airBal !== undefined && airBal !== null ? airBal.toFixed(1) : '--'}° · 照明 ${lightBal !== undefined && lightBal !== null ? lightBal.toFixed(1) : '--'}°`,
+        summary: `空调 ${safeFixed(airBal, 1)}° · 照明 ${safeFixed(lightBal, 1)}°`,
         time: eleUpdated,
         accentColor: low ? 'var(--dsw-alias-state-error-primary, var(--scu-red))' : 'var(--dsw-alias-label-primary, var(--scu-text))',
       }

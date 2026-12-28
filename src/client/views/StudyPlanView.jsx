@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react'
-import { apiFetch, SCU_CACHE } from '../api.js'
-import { scoreToScuGpa } from '../utils.js'
+import { apiFetch, safeReadJson, SCU_CACHE } from '../api.js'
+import { scoreToScuGpa, safeFixed, safeArray } from '../utils.js'
 import {
   CheckCircleIcon,
   ChevronDownIcon,
@@ -95,8 +95,17 @@ export function StudyPlanView({ onRequireLogin }) {
       setError('')
       try {
         const resp = await apiFetch(`/api/program/scheme${force ? '?refresh=true' : ''}`)
-        if (resp.status === 401) return onRequireLogin()
-        const d = await resp.json()
+        const d = await safeReadJson(resp, {})
+        if (resp.status === 401) {
+          const cached = SCU_CACHE.get('studyPlan')
+          if (silent && cached?.data) {
+            setData(cached.data)
+            initDefaultScores(cached.data)
+            setCacheNotice(`会话待续期 · 离线快照 ${cached.updatedAt}`)
+            return
+          }
+          return onRequireLogin()
+        }
         if (!resp.ok) throw new Error(d.detail || '获取培养方案失败')
         setData(d)
         SCU_CACHE.set('studyPlan', d)
@@ -333,7 +342,7 @@ export function StudyPlanView({ onRequireLogin }) {
     }
   }, [data, activePendingCourses.length, satisfiedCourses.length, customCourses.length])
 
-  const courseGroups = useMemo(() => data?.courseGroups || [], [data])
+  const courseGroups = useMemo(() => safeArray(data?.courseGroups), [data])
   const selectedGroup = useMemo(
     () => courseGroups.find((g) => g.id === selectedGroupId) || null,
     [courseGroups, selectedGroupId]
@@ -702,13 +711,19 @@ export function StudyPlanView({ onRequireLogin }) {
             >
               {courseGroups.map((g) => {
                 const isSelected = selectedGroupId === g.id
-                const hasMinCred = g.minCredits > 0
+                const minCred = Number(g.minCredits) || 0
+                const effCred = Number(g.effectiveCredits) || 0
+                const minCnt = Number(g.minCount) || 0
+                const passedCnt = Number(g.passedCount) || 0
+                const inProgCnt = Number(g.inProgressCount) || 0
+                const totalCnt = Number(g.totalCourses) || 0
+                const hasMinCred = minCred > 0
                 const pct = hasMinCred
-                  ? Math.min(100, Math.round((g.effectiveCredits / g.minCredits) * 100))
-                  : g.minCount > 0
-                    ? Math.min(100, Math.round(((g.passedCount + g.inProgressCount) / g.minCount) * 100))
-                    : g.totalCourses > 0
-                      ? Math.min(100, Math.round(((g.passedCount + g.inProgressCount) / g.totalCourses) * 100))
+                  ? Math.min(100, Math.round((effCred / minCred) * 100))
+                  : minCnt > 0
+                    ? Math.min(100, Math.round(((passedCnt + inProgCnt) / minCnt) * 100))
+                    : totalCnt > 0
+                      ? Math.min(100, Math.round(((passedCnt + inProgCnt) / totalCnt) * 100))
                       : g.isSatisfied
                         ? 100
                         : 0
@@ -798,10 +813,10 @@ export function StudyPlanView({ onRequireLogin }) {
                     >
                       <span>
                         {hasMinCred
-                          ? `${g.effectiveCredits} / ${g.minCredits} 学分`
-                          : g.minCount > 0
-                            ? `${g.passedCount + g.inProgressCount} / ${g.minCount} 门`
-                            : `${g.passedCount + g.inProgressCount} / ${g.totalCourses} 门`}
+                          ? `${safeFixed(effCred, 1, '0.0')} / ${safeFixed(minCred, 1, '0.0')} 学分`
+                          : minCnt > 0
+                            ? `${passedCnt + inProgCnt} / ${minCnt} 门`
+                            : `${passedCnt + inProgCnt} / ${totalCnt} 门`}
                       </span>
                       {g.omittedCount > 0 && (
                         <span style={{ color: 'var(--scu-green)', fontWeight: 600 }}>

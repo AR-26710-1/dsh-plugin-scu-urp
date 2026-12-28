@@ -33,11 +33,25 @@ export function parseWeekDescription(desc) {
   return weeks.size > 0 ? Array.from(weeks).sort((a, b) => a - b) : Array.from({ length: 16 }, (_, i) => i + 1)
 }
 
+export function safeFixed(val, digits = 2, fallback = '--') {
+  if (val === null || val === undefined || val === '' || typeof val === 'boolean') return fallback
+  const num = Number(val)
+  if (!Number.isFinite(num)) return fallback
+  return num.toFixed(digits)
+}
+
+export function safeArray(val) {
+  return Array.isArray(val) ? val : []
+}
+
 export function calculateCurrentAcademicWeek(firstMondayStr) {
   if (!firstMondayStr || typeof firstMondayStr !== 'string') return 1
   const parts = firstMondayStr.split('-').map(Number)
-  if (parts.length !== 3) return 1
-  const firstMonday = new Date(parts[0], parts[1] - 1, parts[2])
+  if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return 1
+  const [y, m, d] = parts
+  if (y < 2000 || y > 2100 || m < 1 || m > 12 || d < 1 || d > 31) return 1
+  const firstMonday = new Date(y, m - 1, d)
+  if (Number.isNaN(firstMonday.getTime())) return 1
   const now = new Date()
   const today = new Date(now.getFullYear(), now.getMonth(), now.getDate())
   const diffDays = Math.floor((today.getTime() - firstMonday.getTime()) / (24 * 3600 * 1000))

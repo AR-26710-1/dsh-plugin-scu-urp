@@ -4,7 +4,7 @@
  * 支持非阻塞后台托管启动本地 Python 桥接服务与断线自动唤醒
  */
 
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -13,34 +13,185 @@ import { fileURLToPath } from 'node:url'
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const TRUSTED_CLIENT_ORIGIN_RE = /^(https?:\/\/(localhost|127\.0\.0\.1|\[::1\]|tauri\.localhost)(:\d{1,5})?|(tauri|dsh|dsh-app|cordis|vscode-webview|app|electron|chrome-extension):\/\/[a-zA-Z0-9._\-:]*)$/i
 const VALID_CLIENT_ID_RE = /^[a-zA-Z0-9._\-:]{4,128}$/
+const SERVICE_NAME = 'scu-urp-bridge'
+const POLLUTED_PY_ENV_KEYS = ['PYTHONPATH', 'PYTHONHOME', 'PYTHONSTARTUP', 'VIRTUAL_ENV']
 
 // 模块级生命周期状态：协调热重载无缝复用与插件真正卸载/退出时的进程回收
 let activePluginInstances = 0
 let pendingShutdownTimer = null
 let managedBackendPid = null
-let hasManagedBackend = false
+let spawnedByThisHost = false
 let lastShutdownFn = null
+let lastForceKillFn = null
 let exitHookRegistered = false
+
+function fmtNum(val, digits = 2, fallback = '--') {
+  if (val === undefined || val === null || val === '') return fallback
+  const n = Number(val)
+  return Number.isFinite(n) ? n.toFixed(digits) : fallback
+}
+
+function getBeijingWeekday() {
+  // 固定使用东八区 (UTC+8) 计算星期几 (1..7)，消除宿主机器时区偏差
+  const utc8 = new Date(Date.now() + 8 * 3600 * 1000)
+  return utc8.getUTCDay() || 7
+}
+
+function formatBackendErrorDetail(data, statusCode) {
+  if (data && typeof data === 'object') {
+    const detail = data.detail
+    if (typeof detail === 'string' && detail.trim()) return detail.trim()
+    if (Array.isArray(detail) && detail.length > 0) {
+      return detail
+        .map((item) => {
+          if (typeof item === 'string') return item
+          if (item && typeof item === 'object') return item.msg || item.message || JSON.stringify(item)
+          return String(item)
+        })
+        .join('; ')
+    }
+    if (typeof data.message === 'string' && data.message.trim()) return data.message.trim()
+    if (typeof data.error === 'string' && data.error.trim()) return data.error.trim()
+  }
+  return `HTTP ${statusCode}`
+}
+
+function computeTokenFingerprint(token) {
+  if (!token || typeof token !== 'string') return ''
+  return crypto.createHash('sha256').update(`scu-fp:${token.trim()}`).digest('hex').slice(0, 12)
+}
+
+function isProcessPythonByPid(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  if (process.platform === 'win32') {
+    try {
+      const out = execFileSync('tasklist', ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH'], {
+        encoding: 'utf-8',
+        windowsHide: true,
+        timeout: 1500,
+      })
+      const lower = String(out || '').toLowerCase()
+      return lower.includes('python.exe') || lower.includes('pythonw.exe')
+    } catch (_) {
+      return false
+    }
+  }
+  return true
+}
+
+function sanitizePythonEnv(baseEnv, extra = {}) {
+  const env = { ...baseEnv }
+  for (const key of Object.keys(env)) {
+    if (POLLUTED_PY_ENV_KEYS.includes(key.toUpperCase())) {
+      delete env[key]
+    }
+  }
+  return {
+    ...env,
+    PYTHONNOUSERSITE: '1',
+    PYTHONUTF8: '1',
+    PYTHONIOENCODING: 'utf-8',
+    PYTHONDONTWRITEBYTECODE: '1',
+    PYTHONUNBUFFERED: '1',
+    ...extra,
+  }
+}
+
+let cachedWindowsUserSid = null
+function resolveWindowsUserSid() {
+  if (cachedWindowsUserSid !== null) return cachedWindowsUserSid
+  try {
+    const out = execFileSync('whoami', ['/user', '/fo', 'csv', '/nh'], {
+      windowsHide: true,
+      encoding: 'utf-8',
+      timeout: 2000,
+    }).trim()
+    // CSV 格式："DOMAIN\User","S-1-5-21-..."
+    const m = out.match(/"(S-1-[0-9-]+)"/)
+    if (m && m[1]) {
+      cachedWindowsUserSid = m[1]
+      return cachedWindowsUserSid
+    }
+  } catch (_) {}
+  cachedWindowsUserSid = ''
+  return ''
+}
+
+function restrictWindowsSecretAcl(filePath) {
+  if (process.platform !== 'win32') return
+  const sid = resolveWindowsUserSid()
+  const userAce = sid
+    ? `*${sid}:(F)`
+    : (process.env.USERDOMAIN && process.env.USERNAME
+      ? `${process.env.USERDOMAIN}\\${process.env.USERNAME}:(F)`
+      : (process.env.USERNAME ? `${process.env.USERNAME}:(F)` : ''))
+  if (!userAce) return
+  try {
+    execFileSync(
+      'icacls',
+      [filePath, '/inheritance:r', '/grant:r', '*S-1-5-18:(F)', '*S-1-5-32-544:(F)', userAce],
+      { windowsHide: true, stdio: 'ignore', timeout: 2000 },
+    )
+  } catch (err) {
+    console.warn(`[SCU-URP] 收紧密钥文件 ACL 失败 (${filePath}): ${err?.message || err}`)
+  }
+}
+
+function resolveDataDir(config) {
+  const envDataDir = (process.env.SCU_DATA_DIR || '').trim()
+  if (envDataDir) {
+    return path.resolve(envDataDir)
+  }
+  const serverDir = path.resolve(__dirname, 'server')
+  const legacySecretPath = path.resolve(serverDir, '.auth_secret')
+  // 单测兼容守卫：autoStartServer===false 且仓库 server/.auth_secret 存在时沿用本地目录
+  if (config?.autoStartServer === false && fs.existsSync(legacySecretPath)) {
+    return serverDir
+  }
+  if (process.platform === 'win32' && process.env.APPDATA) {
+    const unifiedDir = path.join(process.env.APPDATA, 'scu-urp')
+    try {
+      fs.mkdirSync(unifiedDir, { recursive: true })
+      const targetSecretPath = path.join(unifiedDir, '.auth_secret')
+      if (!fs.existsSync(targetSecretPath) && fs.existsSync(legacySecretPath)) {
+        const tmpPath = `${targetSecretPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`
+        try {
+          fs.writeFileSync(tmpPath, '', { encoding: 'utf-8' })
+          restrictWindowsSecretAcl(tmpPath)
+          fs.writeFileSync(tmpPath, fs.readFileSync(legacySecretPath))
+          fs.renameSync(tmpPath, targetSecretPath)
+          restrictWindowsSecretAcl(targetSecretPath)
+        } finally {
+          try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath) } catch (_) {}
+        }
+      }
+    } catch (_) {}
+    return unifiedDir
+  }
+  return serverDir
+}
 
 function registerProcessExitHook() {
   if (exitHookRegistered) return
   exitHookRegistered = true
-  const runCleanup = () => {
+  const runCleanup = (forceSync = false) => {
     if (pendingShutdownTimer) {
       clearTimeout(pendingShutdownTimer)
       pendingShutdownTimer = null
     }
-    if (hasManagedBackend && typeof lastShutdownFn === 'function') {
-      try {
-        lastShutdownFn()
-      } catch (_) {}
+    if (spawnedByThisHost) {
+      if (forceSync && typeof lastForceKillFn === 'function') {
+        try { lastForceKillFn() } catch (_) {}
+      } else if (typeof lastShutdownFn === 'function') {
+        try { lastShutdownFn() } catch (_) {}
+      }
     }
   }
-  process.once('SIGTERM', runCleanup)
-  process.once('SIGINT', runCleanup)
+  process.once('SIGTERM', () => runCleanup(true))
+  process.once('SIGINT', () => runCleanup(true))
   process.once('beforeExit', () => {
-    if (activePluginInstances === 0 && hasManagedBackend && typeof lastShutdownFn === 'function') {
-      runCleanup()
+    if (activePluginInstances === 0 && spawnedByThisHost) {
+      runCleanup(false)
     }
   })
 }
@@ -58,8 +209,53 @@ const STD_OUTPUT_SCHEMA = {
 }
 
 export function apply(ctx, config) {
-  const serviceUrl = config?.serviceUrl || 'http://127.0.0.1:48080'
+  const explicitServiceUrl = typeof config?.serviceUrl === 'string' && config.serviceUrl.trim()
+    ? config.serviceUrl.trim().replace(/\/+$/, '')
+    : ''
+  const defaultServiceUrl = explicitServiceUrl || 'http://127.0.0.1:48080'
   const autoStart = config?.autoStartServer !== false
+  const serverDir = path.resolve(__dirname, 'server')
+  const dataRootDir = resolveDataDir(config)
+  const dataSubDir = path.resolve(dataRootDir, 'data')
+  const runtimeJsonPath = path.resolve(dataRootDir, 'runtime.json')
+
+  let cachedRuntimeUrl = ''
+  let cachedRuntimeCheckedAt = 0
+  const RUNTIME_STAT_COALESCE_MS = 250
+
+  function isLoopbackHttpUrl(u) {
+    try {
+      const parsed = new URL(u)
+      if (parsed.protocol !== 'http:') return false
+      return parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]'
+    } catch (_) {
+      return false
+    }
+  }
+
+  function getActiveServiceUrl(forceRefresh = false) {
+    if (explicitServiceUrl) return explicitServiceUrl
+    const now = Date.now()
+    if (!forceRefresh && (now - cachedRuntimeCheckedAt) <= RUNTIME_STAT_COALESCE_MS) {
+      return cachedRuntimeUrl || defaultServiceUrl
+    }
+    cachedRuntimeCheckedAt = now
+    try {
+      const raw = fs.readFileSync(runtimeJsonPath, 'utf-8')
+      const data = JSON.parse(raw)
+      if (
+        data &&
+        data.service === SERVICE_NAME &&
+        typeof data.serviceUrl === 'string' &&
+        isLoopbackHttpUrl(data.serviceUrl.trim())
+      ) {
+        cachedRuntimeUrl = data.serviceUrl.trim().replace(/\/+$/, '')
+        return cachedRuntimeUrl
+      }
+    } catch (_) {}
+    cachedRuntimeUrl = ''
+    return defaultServiceUrl
+  }
 
   activePluginInstances += 1
   if (pendingShutdownTimer) {
@@ -67,12 +263,16 @@ export function apply(ctx, config) {
     pendingShutdownTimer = null
   }
 
-  // 主密钥统一持久化在 server/.auth_secret，确保 DSH 热重载及重启后与常驻后端完全一致
-  const primaryTokenPath = path.resolve(__dirname, 'server', '.auth_secret')
-  const tokenPaths = [
-    primaryTokenPath,
-    path.resolve(__dirname, '.auth_secret'),
-  ]
+  // 主密钥统一持久化在 dataRootDir/.auth_secret（显式 SCU_DATA_DIR 时严格隔离，不回退仓库目录）
+  const primaryTokenPath = path.resolve(dataRootDir, '.auth_secret')
+  const hasExplicitDataDir = Boolean((process.env.SCU_DATA_DIR || '').trim())
+  const tokenPaths = hasExplicitDataDir
+    ? [primaryTokenPath]
+    : Array.from(new Set([
+      primaryTokenPath,
+      path.resolve(serverDir, '.auth_secret'),
+      path.resolve(__dirname, '.auth_secret'),
+    ]))
   let cachedAuthToken = ''
   let cachedAuthPath = ''
   let cachedAuthMtimeMs = -1
@@ -120,12 +320,16 @@ export function apply(ctx, config) {
     fs.mkdirSync(dir, { recursive: true })
     const tmpPath = `${primaryTokenPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`
     try {
-      const writeOpts = process.platform === 'win32'
-        ? { encoding: 'utf-8' }
-        : { encoding: 'utf-8', mode: 0o600 }
-      fs.writeFileSync(tmpPath, token, writeOpts)
-      fs.renameSync(tmpPath, primaryTokenPath)
-      if (process.platform !== 'win32') {
+      if (process.platform === 'win32') {
+        // 先创建空临时文件并施加 Protected DACL，再写入主密钥明文，消除落盘 TOCTOU 窗口
+        fs.writeFileSync(tmpPath, '', { encoding: 'utf-8' })
+        restrictWindowsSecretAcl(tmpPath)
+        fs.writeFileSync(tmpPath, token, { encoding: 'utf-8' })
+        fs.renameSync(tmpPath, primaryTokenPath)
+        restrictWindowsSecretAcl(primaryTokenPath)
+      } else {
+        fs.writeFileSync(tmpPath, token, { encoding: 'utf-8', mode: 0o600 })
+        fs.renameSync(tmpPath, primaryTokenPath)
         try { fs.chmodSync(primaryTokenPath, 0o600) } catch (_) {}
       }
       const st = fs.statSync(primaryTokenPath)
@@ -162,17 +366,25 @@ export function apply(ctx, config) {
   async function authFetch(url, options = {}) {
     const token = getAuthToken()
     const headers = { ...(options.headers || {}) }
+    const hasContentType = Object.keys(headers).some((k) => k.toLowerCase() === 'content-type')
+    if (!hasContentType && typeof options.body === 'string') {
+      const trimmed = options.body.trimStart()
+      if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+        headers['Content-Type'] = 'application/json'
+      }
+    }
     if (token) {
       headers['X-Auth-Token'] = token
       headers['Authorization'] = `Bearer ${token}`
     }
-    let resp = await fetch(url, { ...options, headers })
+    const signal = options.signal || (typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(25000) : undefined)
+    let resp = await fetch(url, { ...options, headers, ...(signal ? { signal } : {}) })
     if (resp.status === 401) {
       const fileToken = readFileAuthToken(true)
       if (fileToken && fileToken !== token) {
         headers['X-Auth-Token'] = fileToken
         headers['Authorization'] = `Bearer ${fileToken}`
-        return await fetch(url, { ...options, headers })
+        return await fetch(url, { ...options, headers, ...(signal ? { signal } : {}) })
       }
     }
     return resp
@@ -183,7 +395,7 @@ export function apply(ctx, config) {
    */
   async function tryRestartLegacyBackend() {
     try {
-      await authFetch(`${serviceUrl}/api/system/shutdown`, {
+      await authFetch(`${getActiveServiceUrl()}/api/system/shutdown`, {
         method: 'POST',
         signal: AbortSignal.timeout(1500),
       }).catch(() => null)
@@ -271,23 +483,33 @@ export function apply(ctx, config) {
     return ''
   }
 
-  async function getServiceHealthInfo() {
+  async function getServiceHealthInfo(targetUrl = null) {
+    const base = targetUrl || getActiveServiceUrl()
     try {
-      const res = await fetch(`${serviceUrl}/api/health`, { signal: AbortSignal.timeout(1200) })
+      const res = await fetch(`${base}/api/health`, {
+        headers: { Connection: 'close' },
+        signal: AbortSignal.timeout(1200),
+      })
       if (!res.ok) return null
-      return await res.json().catch(() => ({ status: 'ok' }))
+      const json = await res.json().catch(() => null)
+      if (!json || typeof json !== 'object') return null
+      // 严格校验服务身份签名，防止将端口上的其他 HTTP 服务误判为自家后端
+      if (json.service && json.service !== SERVICE_NAME) return { __conflict: true, ...json }
+      if (!json.service && json.status !== 'ok') return null
+      return json
     } catch (_) {
       return null
     }
   }
 
   async function isServiceAlive() {
-    return Boolean(await getServiceHealthInfo())
+    const info = await getServiceHealthInfo()
+    return Boolean(info && !info.__conflict && (!info.service || info.service === SERVICE_NAME))
   }
 
   async function isServiceAuthorized() {
     try {
-      const res = await authFetch(`${serviceUrl}/api/status`, {
+      const res = await authFetch(`${getActiveServiceUrl()}/api/status`, {
         signal: AbortSignal.timeout(1200),
       })
       if (!res.ok) return false
@@ -321,33 +543,56 @@ export function apply(ctx, config) {
     return maxMtimeSec
   }
 
-  function readPidFile(serverDir) {
+  function readPidFile(targetDir) {
     try {
-      const pidFile = path.resolve(serverDir, 'data', 'service.pid')
-      if (fs.existsSync(pidFile)) {
-        const raw = fs.readFileSync(pidFile, 'utf-8').trim()
-        const pid = Number(raw)
-        if (Number.isInteger(pid) && pid > 0) return pid
+      const candidates = [
+        path.resolve(dataSubDir, 'service.pid'),
+        path.resolve(targetDir, 'data', 'service.pid'),
+      ]
+      for (const pidFile of candidates) {
+        if (fs.existsSync(pidFile)) {
+          const raw = fs.readFileSync(pidFile, 'utf-8').trim()
+          if (!raw) continue
+          if (raw.startsWith('{')) {
+            const parsed = JSON.parse(raw)
+            const pid = Number(parsed?.pid)
+            if (Number.isInteger(pid) && pid > 0) return pid
+          } else {
+            const pid = Number(raw)
+            if (Number.isInteger(pid) && pid > 0) return pid
+          }
+        }
       }
     } catch (_) {}
     return null
   }
 
   /**
-   * 当端口上存活着主密钥失配的旧版僵尸后端（例如旧版本仅用内存密钥启动）时，
-   * 通过健康检查/PID 文件定位并终止旧进程，打破热重载 401 死锁。
+   * 当端口上存活着主密钥失配的旧版僵尸后端时，严格核验服务身份与进程映像名后终止。
+   * 绝不强杀非 scu-urp-bridge 服务，也绝不强杀 Tauri 桌面端托管的后端。
    */
-  async function terminateStaleBackendIfUnauthorized(serverDir, healthInfo) {
+  async function terminateStaleBackendIfUnauthorized(targetServerDir, healthInfo) {
+    if (!healthInfo || healthInfo.__conflict || (healthInfo.service && healthInfo.service !== SERVICE_NAME)) {
+      return false
+    }
+    if (healthInfo.hostMode === 'tauri') {
+      console.warn('[SCU-URP] 检测到端口由 Tauri 桌面端托管，跳过强制终止')
+      return false
+    }
     if (await isServiceAuthorized()) return true
 
     const candidatePids = []
     const healthPid = Number(healthInfo?.pid)
     if (Number.isInteger(healthPid) && healthPid > 0) candidatePids.push(healthPid)
-    const filePid = readPidFile(serverDir)
-    if (filePid && !candidatePids.includes(filePid)) candidatePids.push(filePid)
+    // 仅当实时 health 未返回 pid 且确认为自家服务时才兜底读取 pid 文件，且必须校验映像名含 python
+    if (candidatePids.length === 0) {
+      const filePid = readPidFile(targetServerDir)
+      if (filePid && isProcessPythonByPid(filePid)) candidatePids.push(filePid)
+    }
 
     let killed = false
     for (const pid of candidatePids) {
+      if (!isProcessPythonByPid(pid)) continue
       try {
         process.kill(pid, 'SIGTERM')
         killed = true
@@ -364,49 +609,99 @@ export function apply(ctx, config) {
     return false
   }
 
-  function resolvePythonRuntime(serverDir) {
+  let cachedPythonRuntime = null
+
+  function hasUvicornPackage(pythonExePath) {
+    try {
+      const exeDir = path.dirname(pythonExePath)
+      const candidates = [
+        path.join(exeDir, 'Lib', 'site-packages', 'uvicorn', '__init__.py'),
+        path.join(exeDir, '..', 'Lib', 'site-packages', 'uvicorn', '__init__.py'),
+      ]
+      return candidates.some((p) => fs.existsSync(p))
+    } catch (_) {
+      return false
+    }
+  }
+
+  function resolvePythonRuntime(targetServerDir) {
+    if (cachedPythonRuntime) return cachedPythonRuntime
+
     const customBin = process.env.SCU_PYTHON_BIN
     if (customBin && fs.existsSync(customBin)) {
-      return { bin: customBin, prefixArgs: [] }
+      cachedPythonRuntime = { bin: customBin, prefixArgs: [] }
+      return cachedPythonRuntime
     }
 
     if (process.platform === 'win32') {
       const localAppData = process.env.LOCALAPPDATA || (process.env.USERPROFILE ? path.join(process.env.USERPROFILE, 'AppData', 'Local') : '')
-      const candidates = [
-        path.join(serverDir, '.venv', 'Scripts', 'pythonw.exe'),
-        path.join(__dirname, '.venv', 'Scripts', 'pythonw.exe'),
-        path.join(serverDir, '.venv', 'Scripts', 'python.exe'),
-        path.join(__dirname, '.venv', 'Scripts', 'python.exe'),
-        localAppData && path.join(localAppData, 'Programs', 'Python', 'Python313', 'pythonw.exe'),
-        localAppData && path.join(localAppData, 'Programs', 'Python', 'Python312', 'pythonw.exe'),
-        localAppData && path.join(localAppData, 'Programs', 'Python', 'Python311', 'pythonw.exe'),
-        localAppData && path.join(localAppData, 'Programs', 'Python', 'Python313', 'python.exe'),
-        localAppData && path.join(localAppData, 'Programs', 'Python', 'Python312', 'python.exe'),
-        localAppData && path.join(localAppData, 'Programs', 'Python', 'Python311', 'python.exe'),
+      // 统一优先级：便携运行时 -> server/.venv -> repo/.venv -> Python312 优先 -> Python313 -> Python311
+      const orderedBases = [
+        path.join(__dirname, 'src-tauri', 'resources', 'python-runtime'),
+        path.join(targetServerDir, '.venv', 'Scripts'),
+        path.join(__dirname, '.venv', 'Scripts'),
+        localAppData && path.join(localAppData, 'Programs', 'Python', 'Python312'),
+        localAppData && path.join(localAppData, 'Programs', 'Python', 'Python313'),
+        localAppData && path.join(localAppData, 'Programs', 'Python', 'Python311'),
       ].filter(Boolean)
 
-      for (const cand of candidates) {
-        try {
-          if (fs.existsSync(cand)) return { bin: cand, prefixArgs: [] }
-        } catch (_) {}
+      // 首轮：O(1) 校验 uvicorn 依赖存在，彻底避开无依赖空壳 Python
+      for (const base of orderedBases) {
+        for (const name of ['pythonw.exe', 'python.exe']) {
+          const cand = path.join(base, name)
+          try {
+            if (fs.existsSync(cand) && hasUvicornPackage(cand)) {
+              cachedPythonRuntime = { bin: cand, prefixArgs: [] }
+              return cachedPythonRuntime
+            }
+          } catch (_) {}
+        }
       }
+
+      // 兜底：若 site-packages 位于非标准目录，按同样优先级返回首个存在的可执行文件
+      for (const base of orderedBases) {
+        for (const name of ['pythonw.exe', 'python.exe']) {
+          const cand = path.join(base, name)
+          try {
+            if (fs.existsSync(cand)) {
+              cachedPythonRuntime = { bin: cand, prefixArgs: [] }
+              return cachedPythonRuntime
+            }
+          } catch (_) {}
+        }
+      }
+
       const winDir = process.env.WINDIR || 'C:\\Windows'
       const pywLauncher = path.join(winDir, 'pyw.exe')
       if (fs.existsSync(pywLauncher)) {
-        return { bin: pywLauncher, prefixArgs: ['-3.12'] }
+        cachedPythonRuntime = { bin: pywLauncher, prefixArgs: ['-3.12'] }
+        return cachedPythonRuntime
       }
-      return { bin: 'py', prefixArgs: ['-3.12'] }
+      cachedPythonRuntime = { bin: 'py', prefixArgs: ['-3.12'] }
+      return cachedPythonRuntime
     }
 
-    const unixVenv = path.join(serverDir, '.venv', 'bin', 'python')
-    if (fs.existsSync(unixVenv)) return { bin: unixVenv, prefixArgs: [] }
-    return { bin: 'python3', prefixArgs: [] }
+    const unixVenv = path.join(targetServerDir, '.venv', 'bin', 'python')
+    if (fs.existsSync(unixVenv)) {
+      cachedPythonRuntime = { bin: unixVenv, prefixArgs: [] }
+      return cachedPythonRuntime
+    }
+    cachedPythonRuntime = { bin: 'python3', prefixArgs: [] }
+    return cachedPythonRuntime
   }
 
   function openRotatedLogFd(logFile) {
     try {
       if (fs.existsSync(logFile) && fs.statSync(logFile).size > 512 * 1024) {
-        fs.truncateSync(logFile, 0)
+        const backup = `${logFile}.1`
+        try {
+          if (fs.existsSync(backup)) fs.unlinkSync(backup)
+        } catch (_) {}
+        try {
+          fs.renameSync(logFile, backup)
+        } catch (_) {
+          // 句柄被占用时跳过滚动，绝不 truncate(0) 抹除崩溃现场
+        }
       }
     } catch (_) {}
     return fs.openSync(logFile, 'a')
@@ -436,12 +731,12 @@ export function apply(ctx, config) {
     }
   }
 
-  function spawnViaWindowsLauncher(bin, prefixArgs, serverDir, serverScript, spawnDaemonScript, logFile, env) {
+  function spawnViaWindowsLauncher(bin, prefixArgs, targetServerDir, serverScript, spawnDaemonScript, logFile, env, expectFp) {
     return new Promise((resolve) => {
       let host = '127.0.0.1'
       let port = '48080'
       try {
-        const parsed = new URL(serviceUrl)
+        const parsed = new URL(getActiveServiceUrl())
         host = parsed.hostname || host
         port = String(parsed.port || (parsed.protocol === 'https:' ? 443 : 80))
       } catch (_) {}
@@ -454,11 +749,16 @@ export function apply(ctx, config) {
         '--host', host,
         '--port', port,
       ]
+      if (expectFp) {
+        launcherArgs.push('--expect-fingerprint', expectFp)
+      }
       let stdoutBuf = ''
       let stderrBuf = ''
       let settled = false
       let fallbackTimer = null
-      const finish = (ok, pid = null) => {
+      let launcher = null
+
+      const finish = (ok, pid = null, isSpawnedByUs = false) => {
         if (settled) return
         settled = true
         if (fallbackTimer) {
@@ -466,22 +766,27 @@ export function apply(ctx, config) {
           fallbackTimer = null
         }
         if (pid) managedBackendPid = pid
+        if (isSpawnedByUs) spawnedByThisHost = true
         resolve(ok)
       }
 
       const fallbackToDirect = (reason) => {
         if (settled) return
+        // 回退直接启动前先终止超时的启动器，防止双进程同时拉起后端
+        if (launcher && launcher.exitCode === null) {
+          try { launcher.kill() } catch (_) {}
+        }
         if (reason) console.warn('[SCU-URP] spawn_daemon 回退直接启动:', reason)
         try {
-          spawnDirectDaemon(bin, prefixArgs, serverDir, serverScript, logFile, env)
-          finish(true)
+          spawnDirectDaemon(bin, prefixArgs, targetServerDir, serverScript, logFile, env)
+          finish(true, managedBackendPid, true)
         } catch (_) {
           finish(false)
         }
       }
 
-      const launcher = spawn(bin, launcherArgs, {
-        cwd: serverDir,
+      launcher = spawn(bin, launcherArgs, {
+        cwd: targetServerDir,
         detached: false,
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -506,121 +811,184 @@ export function apply(ctx, config) {
       launcher.once('exit', (code) => {
         if (code === 0) {
           let pid = null
+          let alreadyRunning = false
           try {
             const parsed = JSON.parse(stdoutBuf.trim())
             if (Number.isInteger(Number(parsed?.pid))) pid = Number(parsed.pid)
+            alreadyRunning = Boolean(parsed?.alreadyRunning)
           } catch (_) {}
-          finish(true, pid)
+          finish(true, pid, !alreadyRunning)
         } else {
+          // 若是端口冲突或指纹不匹配，不再盲目直启撞车
+          try {
+            const parsed = JSON.parse(stdoutBuf.trim())
+            if (parsed?.portConflict || parsed?.fingerprintMismatch) {
+              console.warn('[SCU-URP] 启动器检测到端口冲突:', parsed.error || stdoutBuf.trim())
+              finish(false)
+              return
+            }
+          } catch (_) {}
           fallbackToDirect(`exit code ${code}${stderrBuf.trim() ? `: ${stderrBuf.trim()}` : ''}`)
         }
       })
     })
   }
 
-  let bootPromise = null
+  let spawnOncePromise = null
+  let waitReadyPromise = null
 
-  /**
-   * 轻量化唤醒本地 Python 后端服务：
-   * - 主密钥始终持久化在 server/.auth_secret，确保宿主热重载后令牌一致不 401
-   * - Windows 下通过 spawn_daemon.py + pythonw.exe 无黑框拉起并尝试脱离宿主 Job Object
-   * - 启动阶段传入 waitForReady=false，避免阻塞 DSH；断连重试时传入 waitForReady=true
-   */
-  function ensureBackendRunning(waitForReady = false) {
-    if (bootPromise) return bootPromise
-
-    bootPromise = (async () => {
-      const serverDir = path.resolve(__dirname, 'server')
-      const healthInfo = await getServiceHealthInfo()
-      if (healthInfo) {
-        const authed = await isServiceAuthorized()
-        if (authed) {
-          const latestMtime = getLatestServerPyMtimeSec(serverDir)
-          if (typeof healthInfo.startedAt === 'number' && latestMtime > healthInfo.startedAt + 1) {
-            console.log('[SCU-URP] 检测到后端代码已更新，自动平滑重启旧版守护进程...')
-            const stopped = await tryRestartLegacyBackend()
-            if (!stopped && await isServiceAlive()) {
-              hasManagedBackend = true
-              return true
-            }
-          } else {
-            hasManagedBackend = true
-            return true
-          }
-        } else {
-          // 端口存活但主密钥不匹配，清理旧版僵尸进程后再重启
-          const cleared = await terminateStaleBackendIfUnauthorized(serverDir, healthInfo)
-          if (!cleared && await isServiceAlive()) {
-            return false
-          }
-        }
-      }
-
-      const serverScript = path.resolve(serverDir, 'app.py')
-      const spawnDaemonScript = path.resolve(serverDir, 'spawn_daemon.py')
-      const logDir = path.resolve(serverDir, 'data')
-      try {
-        fs.mkdirSync(logDir, { recursive: true })
-      } catch (_) {}
-
-      const logFile = path.resolve(logDir, 'daemon.log')
-      const { bin, prefixArgs } = resolvePythonRuntime(serverDir)
-      const persistedMasterToken = getOrCreateAuthToken()
-      const childEnv = {
-        ...process.env,
-        SCU_AUTH_TOKEN: persistedMasterToken,
-        PYTHONIOENCODING: 'utf-8',
-        PYTHONUNBUFFERED: '1',
-      }
-
-      try {
-        hasManagedBackend = true
-        if (process.platform === 'win32' && fs.existsSync(spawnDaemonScript)) {
-          await spawnViaWindowsLauncher(bin, prefixArgs, serverDir, serverScript, spawnDaemonScript, logFile, childEnv)
-        } else {
-          spawnDirectDaemon(bin, prefixArgs, serverDir, serverScript, logFile, childEnv)
-        }
-
-        if (!waitForReady) return false
-
-        for (let i = 0; i < 25; i++) {
-          await new Promise((r) => setTimeout(r, i < 6 ? 250 : 400))
-          if (await isServiceAlive()) {
-            const pidLabel = managedBackendPid || readPidFile(serverDir) || 'unknown'
-            console.log(`[SCU-URP] 后端服务已就绪 (PID: ${pidLabel}, ${serviceUrl})`)
+  function waitForServiceReady(timeoutMs = 12000, expectedFp = '') {
+    if (waitReadyPromise) return waitReadyPromise
+    waitReadyPromise = (async () => {
+      const deadline = Date.now() + timeoutMs
+      let attempt = 0
+      while (Date.now() < deadline) {
+        const info = await getServiceHealthInfo(getActiveServiceUrl(true))
+        if (info && !info.__conflict && (!info.service || info.service === SERVICE_NAME)) {
+          const fpMatch = !expectedFp || !info.tokenFingerprint || info.tokenFingerprint === expectedFp
+          if (fpMatch || await isServiceAuthorized()) {
+            const pidLabel = managedBackendPid || info.pid || readPidFile(serverDir) || 'unknown'
+            console.log(`[SCU-URP] 后端服务已就绪 (PID: ${pidLabel}, ${getActiveServiceUrl()})`)
             return true
           }
         }
-      } catch (e) {
-        console.warn('[SCU-URP] 启动子进程异常:', e.message)
+        const delayMs = attempt < 4 ? 60 : attempt < 8 ? 100 : attempt < 14 ? 180 : 300
+        attempt += 1
+        await new Promise((r) => setTimeout(r, delayMs))
       }
       return false
     })().finally(() => {
-      bootPromise = null
+      waitReadyPromise = null
     })
+    return waitReadyPromise
+  }
 
-    return bootPromise
+  /**
+   * 轻量化唤醒本地 Python 后端服务：
+   * - 拆解为 spawnOncePromise + waitForServiceReady，彻底消除 waitForReady=false 吞掉 waitForReady=true 的冷启动 503
+   * - 严格校验 /api/health service 签名与 tokenFingerprint，避免互踢与误杀外部后端
+   */
+  async function ensureBackendRunning(waitForReady = false) {
+    const persistedMasterToken = getOrCreateAuthToken()
+    const expectedFp = computeTokenFingerprint(persistedMasterToken)
+    if (!spawnOncePromise) {
+      spawnOncePromise = (async () => {
+        const activeUrl = getActiveServiceUrl(true)
+        let healthInfo = await getServiceHealthInfo(activeUrl)
+        // 若 runtime.json 指向陈旧端口无响应，回退探测默认 48080 端口
+        if (!healthInfo && !explicitServiceUrl && activeUrl !== defaultServiceUrl) {
+          cachedRuntimeUrl = ''
+          healthInfo = await getServiceHealthInfo(defaultServiceUrl)
+        }
+
+        if (healthInfo) {
+          if (healthInfo.__conflict) {
+            console.warn(`[SCU-URP] 端口已被非 ${SERVICE_NAME} 服务占用，跳过拉起`)
+            return false
+          }
+          const fpMatch = !healthInfo.tokenFingerprint || !expectedFp || healthInfo.tokenFingerprint === expectedFp
+          const authed = fpMatch && await isServiceAuthorized()
+          if (authed) {
+            // 复用已有外部后端实例：绝不接管关闭权（spawnedByThisHost 保持原值）
+            const latestMtime = getLatestServerPyMtimeSec(serverDir)
+            if (
+              spawnedByThisHost
+              && typeof healthInfo.startedAt === 'number'
+              && latestMtime > healthInfo.startedAt + 1
+            ) {
+              console.log('[SCU-URP] 检测到后端代码已更新，自动平滑重启受管守护进程...')
+              const stopped = await tryRestartLegacyBackend()
+              if (!stopped && await isServiceAlive()) {
+                return true
+              }
+            } else {
+              return true
+            }
+          } else {
+            const cleared = await terminateStaleBackendIfUnauthorized(serverDir, healthInfo)
+            if (!cleared && await isServiceAlive()) {
+              return false
+            }
+          }
+        }
+
+        const serverScript = path.resolve(serverDir, 'app.py')
+        const spawnDaemonScript = path.resolve(serverDir, 'spawn_daemon.py')
+        try {
+          fs.mkdirSync(dataSubDir, { recursive: true })
+        } catch (_) {}
+
+        const logFile = path.resolve(dataSubDir, 'daemon.log')
+        const { bin, prefixArgs } = resolvePythonRuntime(serverDir)
+        let parsedPort = '48080'
+        try {
+          const u = new URL(getActiveServiceUrl())
+          if (u.port) parsedPort = String(u.port)
+        } catch (_) {}
+
+        const childEnv = sanitizePythonEnv(process.env, {
+          SCU_AUTH_TOKEN: persistedMasterToken,
+          SCU_DATA_DIR: dataRootDir,
+          SCU_HOST_MODE: 'dsh',
+          SCU_PORT: parsedPort,
+        })
+
+        try {
+          if (process.platform === 'win32' && fs.existsSync(spawnDaemonScript)) {
+            const ok = await spawnViaWindowsLauncher(bin, prefixArgs, serverDir, serverScript, spawnDaemonScript, logFile, childEnv, expectedFp)
+            return Boolean(ok)
+          }
+          spawnDirectDaemon(bin, prefixArgs, serverDir, serverScript, logFile, childEnv)
+          spawnedByThisHost = true
+          return true
+        } catch (e) {
+          console.warn('[SCU-URP] 启动子进程异常:', e.message)
+          return false
+        }
+      })().finally(() => {
+        spawnOncePromise = null
+      })
+    }
+
+    const spawnOk = await spawnOncePromise
+    if (!waitForReady) {
+      return await isServiceAlive()
+    }
+    if (!spawnOk) {
+      return false
+    }
+    return await waitForServiceReady(12000, expectedFp)
   }
 
   function shutdownManagedBackend() {
-    if (!hasManagedBackend) return
-    hasManagedBackend = false
+    if (!spawnedByThisHost) return
+    spawnedByThisHost = false
     const token = readFileAuthToken(false)
     const headers = {}
     if (token) {
       headers['X-Auth-Token'] = token
       headers['Authorization'] = `Bearer ${token}`
     }
-    fetch(`${serviceUrl}/api/system/shutdown`, {
+    fetch(`${getActiveServiceUrl()}/api/system/shutdown`, {
       method: 'POST',
       headers,
       signal: AbortSignal.timeout(1000),
     }).catch(() => null)
   }
 
-  // 延迟 1.2s 非阻塞拉起后端，并在插件彻底卸载/退出时自动回收后端进程
+  function forceKillManagedBackendSync() {
+    if (!spawnedByThisHost) return
+    spawnedByThisHost = false
+    const pid = managedBackendPid
+    if (pid && isProcessPythonByPid(pid)) {
+      try { process.kill(pid, 'SIGTERM') } catch (_) {}
+    }
+  }
+
+  // 延迟 1.2s 非阻塞拉起后端，并在插件彻底卸载/退出时仅回收本宿主亲手拉起的受管进程
   if (autoStart) {
     lastShutdownFn = shutdownManagedBackend
+    lastForceKillFn = forceKillManagedBackendSync
     registerProcessExitHook()
     ctx.effect(() => {
       const timer = setTimeout(() => {
@@ -629,7 +997,7 @@ export function apply(ctx, config) {
       return () => {
         clearTimeout(timer)
         activePluginInstances = Math.max(0, activePluginInstances - 1)
-        if (activePluginInstances === 0 && hasManagedBackend) {
+        if (activePluginInstances === 0 && spawnedByThisHost) {
           if (pendingShutdownTimer) clearTimeout(pendingShutdownTimer)
           pendingShutdownTimer = setTimeout(() => {
             pendingShutdownTimer = null
@@ -648,31 +1016,63 @@ export function apply(ctx, config) {
   }
 
   /**
-   * 统一调用本地后端并支持断线自动唤醒重试
+   * 统一调用本地后端并支持断线自动唤醒重试（严格禁止自动重发非幂等 POST 写操作）
    */
   async function callBackend(endpoint, options = {}, errPrefix = '无法连接到本地教务后端') {
-    const url = endpoint.startsWith('http') ? endpoint : `${serviceUrl}${endpoint}`
-    const doFetch = async () => {
-      const resp = await authFetch(url, options)
+    const buildUrl = (forceRefresh = false) =>
+      endpoint.startsWith('http') ? endpoint : `${getActiveServiceUrl(forceRefresh)}${endpoint}`
+    const method = String(options.method || 'GET').toUpperCase()
+    const doFetch = async (forceRefreshUrl = false) => {
+      const resp = await authFetch(buildUrl(forceRefreshUrl), options)
       const data = await resp.json().catch(() => ({}))
       if (!resp.ok) {
-        return { success: false, error: data.detail || data.message || `HTTP ${resp.status}`, data }
+        return { success: false, error: formatBackendErrorDetail(data, resp.status), data }
       }
       return { success: true, data }
     }
 
     try {
-      return await doFetch()
+      return await doFetch(false)
     } catch (e) {
-      if (autoStart && await ensureBackendRunning(true)) {
-        try {
-          return await doFetch()
-        } catch (retryErr) {
-          return { success: false, error: `${errPrefix}: ${retryErr.message}` }
+      const isTimeout = e?.name === 'TimeoutError' || e?.name === 'AbortError'
+      const isIdempotent = method === 'GET' || method === 'HEAD' || endpoint.startsWith('/api/auth/client-token')
+      if (!isTimeout) {
+        // 先重读 runtime.json 感知 Tauri 端口避让迁移（仅对幂等请求透明重试）
+        const prevUrl = getActiveServiceUrl(false)
+        const nextUrl = getActiveServiceUrl(true)
+        if (isIdempotent && nextUrl !== prevUrl) {
+          try {
+            return await doFetch(false)
+          } catch (_) {}
+        }
+        if (autoStart) {
+          if (isIdempotent) {
+            if (await ensureBackendRunning(true)) {
+              try {
+                return await doFetch(true)
+              } catch (retryErr) {
+                return { success: false, error: `${errPrefix}: ${retryErr.message}` }
+              }
+            }
+          } else if (!(await isServiceAlive())) {
+            // 非幂等写操作：仅唤醒后端但不静默重发请求，防止电费下单/状态写入重复提交
+            const woken = await ensureBackendRunning(true)
+            if (woken) {
+              return { success: false, error: `${errPrefix}: 本地服务刚重新唤醒，为防止重复提交未自动重发，请重试该操作` }
+            }
+          }
         }
       }
       return { success: false, error: `${errPrefix}: ${e.message}` }
     }
+  }
+
+  // 待办写入进程内串行互斥锁，防止单轮并发调用 scu_add_todo / scu_update_todo 全量覆写丢数据
+  let todoWriteChain = Promise.resolve()
+  function withTodoWriteLock(fn) {
+    const run = todoWriteChain.then(fn, fn)
+    todoWriteChain = run.catch(() => {})
+    return run
   }
 
   // 0. 注册 DSH Host WebServer 受控客户端令牌代理端点与结构化 Boot 注入
@@ -904,7 +1304,7 @@ export function apply(ctx, config) {
         const res = await callBackend('/api/schedule')
         if (!res.success) return res
         if (args.filterToday) {
-          const todayDay = new Date().getDay() || 7
+          const todayDay = getBeijingWeekday()
           const todayCourses = (res.data.courses || []).filter(c => c.schedules?.some(s => s.day === todayDay))
           return {
             success: true,
@@ -931,7 +1331,7 @@ export function apply(ctx, config) {
         const d = value.data
         if (d.term) return [{ type: 'text', text: `**学期 ${d.term}** 共有 ${d.totalCourses} 门成绩记录。` }]
         const downloadLine = d.downloadTicket
-          ? `\n\n• 成绩单导出: [下载标准 Excel/CSV 成绩单表格 (一次性短效链接)](${serviceUrl}/api/grades/export-csv?download=true&token=${encodeURIComponent(d.downloadTicket)})`
+          ? `\n\n• 成绩单导出: [下载标准 Excel/CSV 成绩单表格 (一次性短效链接)](${getActiveServiceUrl()}/api/grades/export-csv?download=true&token=${encodeURIComponent(d.downloadTicket)})`
           : '\n\n• 成绩单导出: 请在左侧「川大教务 → 成绩」面板中点击「导出 CSV」下载。'
         return [{
           type: 'text',
@@ -1007,8 +1407,9 @@ export function apply(ctx, config) {
       },
       render(_args, value) {
         if (!value.success) return [{ type: 'text', text: `导出考试日历失败: ${value.error}` }]
+        const sep = String(value.downloadUrl || '').includes('?') ? '&' : '?'
         const downloadLine = value.downloadTicket
-          ? `• **下载链接**: [点击下载考试日历 .ics (一次性短效链接)](${serviceUrl}${value.downloadUrl}&token=${encodeURIComponent(value.downloadTicket)})`
+          ? `• **下载链接**: [点击下载考试日历 .ics (一次性短效链接)](${getActiveServiceUrl()}${value.downloadUrl}${sep}token=${encodeURIComponent(value.downloadTicket)})`
           : '• **下载方式**: 请在左侧「川大教务 → 考试安排」面板中点击「同步手机日历」进行扫码直导或下载。'
         const alarms = Array.isArray(value.alarmMinutesList) && value.alarmMinutesList.length > 0
           ? value.alarmMinutesList.map((m) => (m >= 1440 && m % 1440 === 0 ? `${m / 1440}天` : m >= 60 && m % 60 === 0 ? `${m / 60}小时` : `${m}分钟`)).join(' / ')
@@ -1021,6 +1422,7 @@ export function apply(ctx, config) {
       async execute(args = {}) {
         const res = await callBackend('/api/exams/export-ics', {
           method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             alarmMinutesList: Array.isArray(args.alarmMinutesList) ? args.alarmMinutesList : [1440, 60],
             includePast: Boolean(args.includePast),
@@ -1028,6 +1430,9 @@ export function apply(ctx, config) {
           }),
         })
         if (!res.success) return res
+        if (res.data?.success === false) {
+          return { success: false, error: formatBackendErrorDetail(res.data, 200), data: res.data }
+        }
         const downloadTicket = await issueDownloadTicket()
         return downloadTicket ? { ...res.data, downloadTicket } : res.data
       },
@@ -1059,8 +1464,9 @@ export function apply(ctx, config) {
       },
       render(_args, value) {
         if (!value.success) return [{ type: 'text', text: `导出日历失败: ${value.error}` }]
+        const sep = String(value.downloadUrl || '').includes('?') ? '&' : '?'
         const downloadLine = value.downloadTicket
-          ? `• **下载链接**: [点击下载 .ics 日历文件 (一次性短效链接)](${serviceUrl}${value.downloadUrl}&token=${encodeURIComponent(value.downloadTicket)})`
+          ? `• **下载链接**: [点击下载 .ics 日历文件 (一次性短效链接)](${getActiveServiceUrl()}${value.downloadUrl}${sep}token=${encodeURIComponent(value.downloadTicket)})`
           : '• **下载方式**: 请在左侧「川大教务 → 课表」面板中点击「导出日历 (.ics)」直接下载。'
         return [{
           type: 'text',
@@ -1070,9 +1476,14 @@ export function apply(ctx, config) {
       async execute(args = {}) {
         const query = new URLSearchParams()
         if (args.startDate) query.set('startDate', args.startDate)
-        if (typeof args.alarmMinutes === 'number') query.set('alarmMinutes', args.alarmMinutes.toString())
+        if (typeof args.alarmMinutes === 'number' && Number.isFinite(args.alarmMinutes)) {
+          query.set('alarmMinutes', String(Math.trunc(args.alarmMinutes)))
+        }
         const res = await callBackend(`/api/schedule/export-ics?${query.toString()}`)
         if (!res.success) return res
+        if (res.data?.success === false) {
+          return { success: false, error: formatBackendErrorDetail(res.data, 200), data: res.data }
+        }
         const downloadTicket = await issueDownloadTicket()
         return downloadTicket ? { ...res.data, downloadTicket } : res.data
       },
@@ -1145,12 +1556,16 @@ export function apply(ctx, config) {
         const d = value.data
         const air = d.air || {}
         const light = d.light || {}
-        const airBal = air.balance !== undefined && air.balance !== null ? air.balance.toFixed(2) : '--'
-        const lightBal = light.balance !== undefined && light.balance !== null ? light.balance.toFixed(2) : '--'
-        const airCost = air.balance !== undefined && air.balance !== null ? (air.balance * (air.price || 0.5464)).toFixed(2) : '--'
-        const lightCost = light.balance !== undefined && light.balance !== null ? (light.balance * (light.price || 0.5464)).toFixed(2) : '--'
+        const airBal = fmtNum(air.balance)
+        const lightBal = fmtNum(light.balance)
+        const airPrice = Number.isFinite(Number(air.price)) && Number(air.price) > 0 ? Number(air.price) : 0.5464
+        const lightPrice = Number.isFinite(Number(light.price)) && Number(light.price) > 0 ? Number(light.price) : 0.5464
+        const airCost = Number.isFinite(Number(air.balance)) && air.balance !== null && air.balance !== '' ? (Number(air.balance) * airPrice).toFixed(2) : '--'
+        const lightCost = Number.isFinite(Number(light.balance)) && light.balance !== null && light.balance !== '' ? (Number(light.balance) * lightPrice).toFixed(2) : '--'
         let warningText = ''
-        if ((air.balance !== null && air.balance < 10) || (light.balance !== null && light.balance < 10)) {
+        const airNum = Number(air.balance)
+        const lightNum = Number(light.balance)
+        if ((air.balance !== null && air.balance !== undefined && Number.isFinite(airNum) && airNum < 10) || (light.balance !== null && light.balance !== undefined && Number.isFinite(lightNum) && lightNum < 10)) {
           warningText = '\n\n⚠️ **特别提醒**: 部分电量已不足 10 度，请及时通过微川大或智慧川大充值，防止夜间断电。'
         }
         return [{
@@ -1220,17 +1635,25 @@ export function apply(ctx, config) {
       },
       render(_args, value) {
         if (!value.success) return [{ type: 'text', text: `创建宿舍电费充值订单失败: ${value.error || value.message}` }]
-        const estKwh = (value.amount / 0.5464).toFixed(2)
+        const estKwh = fmtNum((Number(value.amount) || 0) / 0.5464)
         return [{
           type: 'text',
           text: `⚡ **四川大学宿舍电费购电订单已生成**:\n• **订单编号**: \`${value.orderNo}\`\n• **充值项目**: ${value.feeType} (${value.type === 1 ? '照明回路' : '空调动力回路'})\n• **充值金额**: **¥ ${value.amount} 元** (折合预估约 **${estKwh} 度**)\n• **充值房间**: ${value.roomName}\n• **支付网关**: 四川大学统一支付中心官方收银台\n\n💡 **支付方式**: 请在插件左侧的微服务大厅【宿舍用电】看板中点击【在线购电】，系统将自动拉起官方聚合支付收银台完成微信扫码支付；资金直达川大财务处，支付后系统将自动刷新电表度数。`,
         }]
       },
-      async execute(args) {
+      async execute(args = {}) {
+        const feeType = Number(args.type)
+        const amount = Number(args.amount)
+        if (feeType !== 1 && feeType !== 2) {
+          return { success: false, error: '无效的充值类型 type（仅支持 1=照明电费, 2=空调电费）' }
+        }
+        if (!Number.isFinite(amount) || amount < 1 || amount > 500) {
+          return { success: false, error: '充值金额 amount 须为 1 ~ 500 元之间的有效数字' }
+        }
         const res = await callBackend('/api/electricity/recharge', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ type: args.type, amount: args.amount }),
+          body: JSON.stringify({ type: feeType, amount }),
         }, '无法连接到本地充值服务')
         if (!res.success) return res
         const data = res.data
@@ -1262,18 +1685,19 @@ export function apply(ctx, config) {
       render(args, value) {
         if (!value.success) return [{ type: 'text', text: `查询校园一卡通失败: ${value.error}` }]
         const d = value.data
-        const records = (d.records || []).slice(0, args?.limit || 5)
+        const safeLimit = Math.max(1, Math.min(30, Number.isFinite(Number(args?.limit)) ? Math.trunc(Number(args.limit)) : 5))
+        const records = (d.records || []).slice(0, safeLimit)
         let recordListText = '\n\n近期暂无校园卡消费流水。'
         if (records.length > 0) {
           const rows = records.map((r, i) => {
             const isRecharge = r.type && (r.type.includes('充值') || r.type.includes('补助'))
-            return `${i + 1}. **${r.merchant}** · ${r.datetime || `${r.date} ${r.time}`} · ${isRecharge ? '+' : '-'}¥ ${r.amount.toFixed(2)}${r.balance ? ` (余 ¥ ${r.balance})` : ''}`
+            return `${i + 1}. **${r.merchant}** · ${r.datetime || `${r.date} ${r.time}`} · ${isRecharge ? '+' : '-'}¥ ${fmtNum(r.amount, 2, '0.00')}${r.balance ? ` (余 ¥ ${r.balance})` : ''}`
           })
           recordListText = `\n\n**近期消费流水明细 (前 ${records.length} 笔)**:\n` + rows.join('\n')
         }
         return [{
           type: 'text',
-          text: `**川大校园一卡通实时信息**:\n• **实体卡物理余额**: **¥ ${d.balance}** (卡片服务状态: **${d.cardStatus || '正常'}**)\n• **今日在校支出**: **¥ ${d.todaySpent !== undefined ? d.todaySpent.toFixed(2) : '--'}**\n• **近 30 天消费总计**: **¥ ${d.totalSpent !== undefined ? d.totalSpent.toFixed(2) : '--'}** (${d.recordCount || 0} 笔流水 · 统计区间: ${d.dateRange || '近30天'})\n• **最近同步时间**: ${d.lastUpdated || '--'}${recordListText}\n\n提示: 可通过微信【微川大】服务号或手机端【智慧川大 APP】进行在线充值，充值后可在食堂圈存机贴卡补登。`,
+          text: `**川大校园一卡通实时信息**:\n• **实体卡物理余额**: **¥ ${d.balance}** (卡片服务状态: **${d.cardStatus || '正常'}**)\n• **今日在校支出**: **¥ ${fmtNum(d.todaySpent)}**\n• **近 30 天消费总计**: **¥ ${fmtNum(d.totalSpent)}** (${d.recordCount || 0} 笔流水 · 统计区间: ${d.dateRange || '近30天'})\n• **最近同步时间**: ${d.lastUpdated || '--'}${recordListText}\n\n提示: 可通过微信【微川大】服务号或手机端【智慧川大 APP】进行在线充值，充值后可在食堂圈存机贴卡补登。`,
         }]
       },
       execute: (args = {}) => callBackend(`/api/wfw/card/status${args.refresh ? '?refresh=true' : ''}`, {}, '无法连接到本地微服务后端'),
@@ -1295,14 +1719,14 @@ export function apply(ctx, config) {
         const s = d.summary || {}
         let dailyText = ''
         if (d.dailyExpenseList && d.dailyExpenseList.length > 0) {
-          const rows = d.dailyExpenseList.slice(0, 5).map(item => `  - **${item.date} (${item.weekday})**: 支出 **¥ ${item.totalSpent.toFixed(2)}** (${item.count} 笔)${item.rechargeAmt > 0 ? ` · +¥ ${item.rechargeAmt.toFixed(2)} 充值` : ''}`)
+          const rows = d.dailyExpenseList.slice(0, 5).map(item => `  - **${item.date} (${item.weekday})**: 支出 **¥ ${fmtNum(item.totalSpent, 2, '0.00')}** (${item.count} 笔)${Number(item.rechargeAmt) > 0 ? ` · +¥ ${fmtNum(item.rechargeAmt, 2, '0.00')} 充值` : ''}`)
           if (rows.length > 0) dailyText = `\n\n**近期每日花费汇总**:\n` + rows.join('\n')
         }
-        const maxDay = s.maxDay ? `\n• **单日最高花费**: **¥ ${s.maxDay.amount.toFixed(2)}** (${s.maxDay.date} · 共 ${s.maxDay.count} 笔)` : ''
+        const maxDay = s.maxDay ? `\n• **单日最高花费**: **¥ ${fmtNum(s.maxDay.amount, 2, '0.00')}** (${s.maxDay.date} · 共 ${s.maxDay.count} 笔)` : ''
         const maxExp = s.maxExpense ? `\n• **单笔最高消费**: **¥ ${s.maxExpense.amount}** (${s.maxExpense.merchant} · ${s.maxExpense.datetime || s.maxExpense.date})` : ''
         return [{
           type: 'text',
-          text: `**川大校园一卡通每日花费统计**:\n• **物理卡当前余额**: **¥ ${d.balance || '0.00'}**\n• **今日总支出**: **¥ ${s.todaySpent !== undefined ? s.todaySpent.toFixed(2) : '--'}**\n• **本周累计支出**: **¥ ${s.weekSpent !== undefined ? s.weekSpent.toFixed(2) : '--'}** (周一至今)\n• **本月累计支出**: **¥ ${s.monthSpent !== undefined ? s.monthSpent.toFixed(2) : '--'}** (当月1日至今)\n• **区间日均花费**: 约 **¥ ${s.avgDailySpent !== undefined ? s.avgDailySpent.toFixed(2) : '--'} / 天**\n• **累计充值金额**: **¥ ${s.totalRecharge !== undefined ? s.totalRecharge.toFixed(2) : '0.00'}**${maxDay}${maxExp}${dailyText}\n\n提示: 可在插件左侧看板【校园一卡通】中查看每日花费柱状图、按天流水明细并为每笔交易随手添加自定义备注。`,
+          text: `**川大校园一卡通每日花费统计**:\n• **物理卡当前余额**: **¥ ${d.balance || '0.00'}**\n• **今日总支出**: **¥ ${fmtNum(s.todaySpent)}**\n• **本周累计支出**: **¥ ${fmtNum(s.weekSpent)}** (周一至今)\n• **本月累计支出**: **¥ ${fmtNum(s.monthSpent)}** (当月1日至今)\n• **区间日均花费**: 约 **¥ ${fmtNum(s.avgDailySpent)} / 天**\n• **累计充值金额**: **¥ ${fmtNum(s.totalRecharge, 2, '0.00')}**${maxDay}${maxExp}${dailyText}\n\n提示: 可在插件左侧看板【校园一卡通】中查看每日花费柱状图、按天流水明细并为每笔交易随手添加自定义备注。`,
         }]
       },
       execute: (args = {}) => callBackend(`/api/wfw/card/bookkeeping${args.refresh ? '?refresh=true' : ''}`, {}, '无法连接到本地微服务后端'),
@@ -1548,7 +1972,7 @@ export function apply(ctx, config) {
         const d = value.data
         return [{
           type: 'text',
-          text: `**川大图书馆读者证状态**:\n• **读者证号**: \`${d.readerNo || '--'}\` (${d.readerType || '本科生'})\n• **证件状态**: **${d.status || '正常'}**\n• **当前借阅**: **${d.currentBorrowed || 0} / ${d.maxBorrowable || 30} 册** (已用额度: ${d.borrowPercentage || 0}%)\n• **欠费金额**: **¥ ${d.arrears !== undefined ? d.arrears.toFixed(2) : '0.00'}**\n• **累计借阅**: **${d.totalBorrowed || 0} 册** (注册日期: ${d.registerDate || '--'})\n\n快速入口: [馆藏图书检索 ↗](${d.searchUrl || 'https://wfw.scu.edu.cn/site/library/collection'}) · [我的借阅历史 ↗](${d.historyUrl || 'https://wfw.scu.edu.cn/site/library/history'})`,
+          text: `**川大图书馆读者证状态**:\n• **读者证号**: \`${d.readerNo || '--'}\` (${d.readerType || '本科生'})\n• **证件状态**: **${d.status || '正常'}**\n• **当前借阅**: **${d.currentBorrowed || 0} / ${d.maxBorrowable || 30} 册** (已用额度: ${d.borrowPercentage || 0}%)\n• **欠费金额**: **¥ ${fmtNum(d.arrears, 2, '0.00')}**\n• **累计借阅**: **${d.totalBorrowed || 0} 册** (注册日期: ${d.registerDate || '--'})\n\n快速入口: [馆藏图书检索 ↗](${d.searchUrl || 'https://wfw.scu.edu.cn/site/library/collection'}) · [我的借阅历史 ↗](${d.historyUrl || 'https://wfw.scu.edu.cn/site/library/history'})`,
         }]
       },
       execute: async (args = {}) => {
@@ -1634,51 +2058,55 @@ export function apply(ctx, config) {
           return { success: false, error: '课程名称 (courseName) 与待办内容 (title) 均不能为空' }
         }
 
-        // 尝试自动对齐课表中的精确课程名称，让课表卡片右上角角标精准高亮
-        let matchedCourseName = rawCourse
-        try {
-          const schedRes = await callBackend('/api/schedule')
-          if (schedRes.success && Array.isArray(schedRes.data?.courses)) {
-            const lower = rawCourse.toLowerCase()
-            const exact = schedRes.data.courses.find(c => String(c.name || '').trim().toLowerCase() === lower)
-            const fuzzy = exact || schedRes.data.courses.find(c => String(c.name || '').toLowerCase().includes(lower))
-            if (fuzzy?.name) {
-              matchedCourseName = String(fuzzy.name).trim()
+        return withTodoWriteLock(async () => {
+          // 尝试自动对齐课表中的精确课程名称（设 1.2s 快速超时，避免未登录/外网慢阻塞记待办）
+          let matchedCourseName = rawCourse
+          try {
+            const schedRes = await callBackend('/api/schedule', {
+              signal: AbortSignal.timeout(1200),
+            })
+            if (schedRes.success && Array.isArray(schedRes.data?.courses)) {
+              const lower = rawCourse.toLowerCase()
+              const exact = schedRes.data.courses.find(c => String(c.name || '').trim().toLowerCase() === lower)
+              const fuzzy = exact || schedRes.data.courses.find(c => String(c.name || '').toLowerCase().includes(lower))
+              if (fuzzy?.name) {
+                matchedCourseName = String(fuzzy.name).trim()
+              }
             }
+          } catch (_) {}
+
+          const loadRes = await callBackend('/api/todos')
+          if (!loadRes.success) return loadRes
+          const existing = Array.isArray(loadRes.data?.todos) ? loadRes.data.todos : []
+
+          const nowUtc8 = new Date(Date.now() + 8 * 3600 * 1000)
+          const mm = String(nowUtc8.getUTCMonth() + 1).padStart(2, '0')
+          const dd = String(nowUtc8.getUTCDate()).padStart(2, '0')
+          const newTodo = {
+            id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+            courseName: matchedCourseName,
+            title,
+            completed: false,
+            createdAt: `${mm}/${dd}`,
           }
-        } catch (_) {}
 
-        const loadRes = await callBackend('/api/todos')
-        if (!loadRes.success) return loadRes
-        const existing = Array.isArray(loadRes.data?.todos) ? loadRes.data.todos : []
+          const nextTodos = [newTodo, ...existing]
+          const saveRes = await callBackend('/api/todos', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ todos: nextTodos }),
+          })
+          if (!saveRes.success) return saveRes
 
-        const now = new Date()
-        const mm = String(now.getMonth() + 1).padStart(2, '0')
-        const dd = String(now.getDate()).padStart(2, '0')
-        const newTodo = {
-          id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
-          courseName: matchedCourseName,
-          title,
-          completed: false,
-          createdAt: `${mm}/${dd}`,
-        }
-
-        const nextTodos = [newTodo, ...existing]
-        const saveRes = await callBackend('/api/todos', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ todos: nextTodos }),
+          return {
+            success: true,
+            data: {
+              todo: newTodo,
+              total: nextTodos.length,
+              pendingCount: nextTodos.filter(t => !t.completed).length,
+            },
+          }
         })
-        if (!saveRes.success) return saveRes
-
-        return {
-          success: true,
-          data: {
-            todo: newTodo,
-            total: nextTodos.length,
-            pendingCount: nextTodos.filter(t => !t.completed).length,
-          },
-        }
       },
     })
 
@@ -1709,38 +2137,40 @@ export function apply(ctx, config) {
         if (!['complete', 'reopen', 'delete'].includes(action)) {
           return { success: false, error: '无效的 action，仅支持 complete / reopen / delete' }
         }
-        const loadRes = await callBackend('/api/todos')
-        if (!loadRes.success) return loadRes
-        const existing = Array.isArray(loadRes.data?.todos) ? loadRes.data.todos : []
-        const id = String(args.id || '').trim()
-        const kw = String(args.keyword || '').trim().toLowerCase()
-        const idx = existing.findIndex(t => (id && t.id === id) || (kw && (`${t.courseName || ''} ${t.title || ''}`).toLowerCase().includes(kw)))
-        if (idx === -1) {
-          return { success: false, error: '未找到匹配的课程待办事项，请先调用 scu_get_todos 核对清单。' }
-        }
-        const target = existing[idx]
-        let nextTodos
-        if (action === 'delete') {
-          nextTodos = existing.filter((_, i) => i !== idx)
-        } else {
-          const updated = { ...target, completed: action === 'complete' }
-          nextTodos = existing.map((t, i) => (i === idx ? updated : t))
-        }
-        const saveRes = await callBackend('/api/todos', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ todos: nextTodos }),
+        return withTodoWriteLock(async () => {
+          const loadRes = await callBackend('/api/todos')
+          if (!loadRes.success) return loadRes
+          const existing = Array.isArray(loadRes.data?.todos) ? loadRes.data.todos : []
+          const id = String(args.id || '').trim()
+          const kw = String(args.keyword || '').trim().toLowerCase()
+          const idx = existing.findIndex(t => (id && t.id === id) || (kw && (`${t.courseName || ''} ${t.title || ''}`).toLowerCase().includes(kw)))
+          if (idx === -1) {
+            return { success: false, error: '未找到匹配的课程待办事项，请先调用 scu_get_todos 核对清单。' }
+          }
+          const target = existing[idx]
+          let nextTodos
+          if (action === 'delete') {
+            nextTodos = existing.filter((_, i) => i !== idx)
+          } else {
+            const updated = { ...target, completed: action === 'complete' }
+            nextTodos = existing.map((t, i) => (i === idx ? updated : t))
+          }
+          const saveRes = await callBackend('/api/todos', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ todos: nextTodos }),
+          })
+          if (!saveRes.success) return saveRes
+          return {
+            success: true,
+            data: {
+              action,
+              todo: target,
+              total: nextTodos.length,
+              pendingCount: nextTodos.filter(t => !t.completed).length,
+            },
+          }
         })
-        if (!saveRes.success) return saveRes
-        return {
-          success: true,
-          data: {
-            action,
-            todo: target,
-            total: nextTodos.length,
-            pendingCount: nextTodos.filter(t => !t.completed).length,
-          },
-        }
       },
     })
   })

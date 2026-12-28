@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react'
-import { apiFetch, getMcpConfig, getServiceUrl, isTauriRuntime } from '../api.js'
+import { apiFetch, getMcpConfig, getServiceUrl, isTauriRuntime, safeReadJson } from '../api.js'
 import {
   ShieldIcon,
   KeyIcon,
@@ -143,6 +143,20 @@ export function SettingsView({
   const [qrStatusText, setQrStatusText] = useState('')
   const [qrState, setQrState] = useState('idle') // idle | waiting | scanned | success | cancelled | expired | error
   const pollTimerRef = useRef(null)
+  const qrSessionSeqRef = useRef(0)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      qrSessionSeqRef.current += 1
+      if (pollTimerRef.current) {
+        clearTimeout(pollTimerRef.current)
+        pollTimerRef.current = null
+      }
+    }
+  }, [])
 
   const [mcpTab, setMcpTab] = useState('claude') // claude | cursor | generic | ai_prompt
   const [mcpConfig, setMcpConfig] = useState(null)
@@ -161,8 +175,8 @@ export function SettingsView({
     try {
       const r = await apiFetch('/api/status')
       if (r.ok) {
-        const d = await r.json()
-        setFallbackStatus(d)
+        const d = await safeReadJson(r, null)
+        if (d) setFallbackStatus(d)
       }
     } catch {}
   }, [])
@@ -170,7 +184,7 @@ export function SettingsView({
   useEffect(() => {
     let cancelled = false
     apiFetch('/api/auth/saved-credentials')
-      .then((r) => (r.ok ? r.json() : null))
+      .then((r) => (r.ok ? safeReadJson(r, null) : null))
       .then((d) => {
         if (cancelled || !d?.hasSaved || !d.username) return
         setSavedCreds(d)
@@ -217,22 +231,25 @@ export function SettingsView({
     }
   }, [inTauri, loadMcpConfig])
 
-  const stopQrPoll = () => {
+  const stopQrPoll = useCallback(() => {
+    qrSessionSeqRef.current += 1
     if (pollTimerRef.current) {
-      clearInterval(pollTimerRef.current)
+      clearTimeout(pollTimerRef.current)
       pollTimerRef.current = null
     }
-  }
+  }, [])
 
   const fetchNewQrCode = useCallback(async () => {
     stopQrPoll()
+    const mySeq = qrSessionSeqRef.current
     setQrLoading(true)
     setQrState('waiting')
     setQrStatusText('正在获取川大统一认证微信登录二维码...')
     setMsg({ text: '', isError: false })
     try {
       const resp = await apiFetch('/api/auth/qrcode/new')
-      const data = await resp.json().catch(() => ({}))
+      const data = await safeReadJson(resp, {})
+      if (mySeq !== qrSessionSeqRef.current || !mountedRef.current) return
       if (!resp.ok) {
         if (resp.status === 401) {
           throw new Error('本地服务鉴权未就绪，请点击「刷新二维码」重试或重启插件')
@@ -242,58 +259,93 @@ export function SettingsView({
       setQrCodeData(data)
       setQrState('waiting')
       setQrStatusText('请使用手机微信「扫一扫」登录')
-      pollTimerRef.current = setInterval(async () => {
+
+      const startedAt = Date.now()
+      const maxLifetimeMs = 300000 // 5 分钟硬上限，防无限后台轮询
+      let consecutiveErrors = 0
+
+      const pollOnce = async () => {
+        if (mySeq !== qrSessionSeqRef.current || !mountedRef.current) return
+        if (Date.now() - startedAt > maxLifetimeMs) {
+          setQrState('expired')
+          setQrStatusText('二维码已超时失效，请点击刷新重试')
+          return
+        }
+        let nextDelay = 1500
         try {
           const r = await apiFetch(`/api/auth/qrcode/status?code=${encodeURIComponent(data.code)}`)
-          const res = await r.json()
-          if (res.status === 'SUCCESS') {
-            stopQrPoll()
-            setQrState('success')
-            setQrStatusText('微信扫码认证成功')
-            setMsg({ text: res.message || '微信扫码成功，教务处与校园微服务已连通', isError: false })
-            toast.success('微信扫码认证成功，已连通教务与校园服务')
-            refreshLocalStatus()
-            onRefreshStatus?.()
-            onLoginSuccess(res.studentName || res.username)
-          } else if (res.status === 'SCANNED') {
-            setQrState('scanned')
-            setQrStatusText(res.message || '已扫码，请在手机微信中点击「确认登录」...')
-          } else if (res.status === 'CANCELLED') {
-            stopQrPoll()
-            setQrState('cancelled')
-            setQrStatusText(res.message || '您已在微信端取消登录，请点击刷新二维码重试')
-            toast.warning('已取消微信授权，请刷新二维码重试')
-          } else if (res.status === 'EXPIRED') {
-            stopQrPoll()
-            setQrState('expired')
-            setQrStatusText(res.message || '二维码已失效，请点击刷新')
-            toast.warning('微信登录二维码已过期，请刷新重试')
-          } else if (res.status === 'ERROR') {
-            stopQrPoll()
-            setQrState('error')
-            const errMsg = res.message || '微信扫码认证失败，请重试或改用学号密码登录'
-            setQrStatusText(errMsg)
-            setMsg({ text: errMsg, isError: true })
-            toast.error(errMsg)
-          } else if (res.message) {
-            setQrStatusText(res.message)
+          if (mySeq !== qrSessionSeqRef.current || !mountedRef.current) return
+          const res = await safeReadJson(r, {})
+          if (mySeq !== qrSessionSeqRef.current || !mountedRef.current) return
+          if (!r.ok) {
+            consecutiveErrors += 1
+            nextDelay = Math.min(12000, 1500 * Math.pow(2, Math.min(consecutiveErrors, 3)))
+          } else {
+            consecutiveErrors = 0
+            if (res.status === 'SUCCESS') {
+              stopQrPoll()
+              setQrState('success')
+              setQrStatusText('微信扫码认证成功')
+              setMsg({ text: res.message || '微信扫码成功，教务处与校园微服务已连通', isError: false })
+              toast.success('微信扫码认证成功，已连通教务与校园服务')
+              refreshLocalStatus()
+              onRefreshStatus?.()
+              onLoginSuccess(res.studentName || res.username, res.username)
+              return
+            } else if (res.status === 'SCANNED') {
+              setQrState('scanned')
+              setQrStatusText(res.message || '已扫码，请在手机微信中点击「确认登录」...')
+            } else if (res.status === 'CANCELLED') {
+              stopQrPoll()
+              setQrState('cancelled')
+              setQrStatusText(res.message || '您已在微信端取消登录，请点击刷新二维码重试')
+              toast.warning('已取消微信授权，请刷新二维码重试')
+              return
+            } else if (res.status === 'EXPIRED') {
+              stopQrPoll()
+              setQrState('expired')
+              setQrStatusText(res.message || '二维码已失效，请点击刷新')
+              toast.warning('微信登录二维码已过期，请刷新重试')
+              return
+            } else if (res.status === 'ERROR') {
+              stopQrPoll()
+              setQrState('error')
+              const errMsg = res.message || '微信扫码认证失败，请重试或改用学号密码登录'
+              setQrStatusText(errMsg)
+              setMsg({ text: errMsg, isError: true })
+              toast.error(errMsg)
+              return
+            } else if (res.message) {
+              setQrStatusText(res.message)
+            }
           }
-        } catch {}
-      }, 1500)
+        } catch {
+          consecutiveErrors += 1
+          nextDelay = Math.min(12000, 1500 * Math.pow(2, Math.min(consecutiveErrors, 3)))
+        }
+        if (mySeq === qrSessionSeqRef.current && mountedRef.current) {
+          pollTimerRef.current = setTimeout(pollOnce, nextDelay)
+        }
+      }
+
+      pollTimerRef.current = setTimeout(pollOnce, 1500)
     } catch (err) {
+      if (mySeq !== qrSessionSeqRef.current || !mountedRef.current) return
       setQrState('error')
       setQrStatusText(`获取失败: ${err.message}`)
       toast.error(`获取微信二维码失败：${err.message}`)
     } finally {
-      setQrLoading(false)
+      if (mySeq === qrSessionSeqRef.current && mountedRef.current) {
+        setQrLoading(false)
+      }
     }
-  }, [onLoginSuccess, onRefreshStatus, refreshLocalStatus, toast])
+  }, [onLoginSuccess, onRefreshStatus, refreshLocalStatus, stopQrPoll, toast])
 
   useEffect(() => {
     if (authTab === 'qrcode') fetchNewQrCode()
     else stopQrPoll()
     return stopQrPoll
-  }, [authTab, fetchNewQrCode])
+  }, [authTab, fetchNewQrCode, stopQrPoll])
 
   const handleQuickLogin = async () => {
     if (!savedCreds?.username) return
@@ -306,7 +358,7 @@ export function SettingsView({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ use_saved: true, username: savedCreds.username, authType }),
       })
-      const d = await resp.json()
+      const d = await safeReadJson(resp, {})
       if (!resp.ok) {
         const errText = d.detail || '快捷登录失败，请重新输入密码'
         setMsg({ text: errText, isError: true })
@@ -317,7 +369,7 @@ export function SettingsView({
         toast.success(okText)
         refreshLocalStatus()
         onRefreshStatus?.()
-        onLoginSuccess(d.studentName || savedCreds.username)
+        onLoginSuccess(d.studentName || savedCreds.username, d.username || savedCreds.username)
       }
     } catch (err) {
       const serviceHost = getServiceUrl().replace(/^https?:\/\//, '')
@@ -351,28 +403,29 @@ export function SettingsView({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       })
-      const d = await resp.json()
+      const d = await safeReadJson(resp, {})
       if (!resp.ok) {
         const errText = d.detail || '认证失败，请检查账号密码'
         setMsg({ text: errText, isError: true })
         toast.error(errText)
       } else {
         const okText = d.message || '登录成功'
+        const resolvedUser = username.trim() || d.username || savedCreds?.username || ''
         setMsg({ text: okText, isError: false })
         toast.success(okText)
         if (remember) {
           setSavedCreds({
             hasSaved: true,
-            username: username.trim() || savedCreds?.username || '',
+            username: resolvedUser,
             authType,
-            studentName: d.studentName || username,
+            studentName: d.studentName || resolvedUser,
           })
         } else {
           setSavedCreds(null)
         }
         refreshLocalStatus()
         onRefreshStatus?.()
-        onLoginSuccess(d.studentName || username || savedCreds?.username || '')
+        onLoginSuccess(d.studentName || resolvedUser, resolvedUser)
       }
     } catch (err) {
       const serviceHost = getServiceUrl().replace(/^https?:\/\//, '')

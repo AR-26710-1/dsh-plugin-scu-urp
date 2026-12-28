@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react'
-import { apiFetch, getAuthTicket, getAuthToken, getServiceUrl } from '../../api.js'
+import { apiFetch, getAuthTicket, getServiceUrl, safeReadJson } from '../../api.js'
+import { safeFixed } from '../../utils.js'
 import { ArrowLeftIcon, RefreshIcon, ZapIcon, MapPinIcon, SnowflakeIcon } from '../../icons.jsx'
 import { Modal, ErrorBanner, useToast } from '../../components/UiPrimitives.jsx'
 
@@ -34,24 +35,38 @@ export function ElectricityPanel({ onBack, eleData, loading, refreshing, lastUpd
   const [orderInfo, setOrderInfo] = useState(null)
   const [pollStatusText, setPollStatusText] = useState('')
   const pollRef = useRef(null)
+  const pollInFlightRef = useRef(false)
+  const mountedRef = useRef(true)
+  const trendSeqRef = useRef(0)
+  const campusSeqRef = useRef(0)
+  const buildingSeqRef = useRef(0)
 
   const stopPolling = useCallback(() => {
     if (pollRef.current) {
       clearInterval(pollRef.current)
       pollRef.current = null
     }
+    pollInFlightRef.current = false
   }, [])
 
-  useEffect(() => stopPolling, [stopPolling])
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      stopPolling()
+    }
+  }, [stopPolling])
 
   const fetchTrend = useCallback(async (days) => {
+    const seq = ++trendSeqRef.current
     setTrendLoading(true)
     try {
       const resp = await apiFetch(`/api/electricity/history?days=${days}`)
-      if (resp.ok) setTrendData(await resp.json())
+      if (seq !== trendSeqRef.current) return
+      if (resp.ok) setTrendData(await safeReadJson(resp, null))
     } catch {}
     finally {
-      setTrendLoading(false)
+      if (seq === trendSeqRef.current) setTrendLoading(false)
     }
   }, [])
 
@@ -75,7 +90,7 @@ export function ElectricityPanel({ onBack, eleData, loading, refreshing, lastUpd
       try {
         const resp = await apiFetch('/api/electricity/campuses')
         if (resp.ok) {
-          const d = await resp.json()
+          const d = await safeReadJson(resp, {})
           setCampuses(d.campuses || [])
         }
       } catch {}
@@ -83,6 +98,8 @@ export function ElectricityPanel({ onBack, eleData, loading, refreshing, lastUpd
   }
 
   const handleCampusChange = async (code) => {
+    const seq = ++campusSeqRef.current
+    buildingSeqRef.current += 1
     setSelCampus(code)
     setSelBuilding('')
     setSelUnit('')
@@ -91,18 +108,21 @@ export function ElectricityPanel({ onBack, eleData, loading, refreshing, lastUpd
     if (!code) return
     try {
       const resp = await apiFetch(`/api/electricity/buildings?schoolCode=${encodeURIComponent(code)}`)
-      if (resp.ok) setBuildings((await resp.json()).buildings || [])
+      if (seq !== campusSeqRef.current) return
+      if (resp.ok) setBuildings((await safeReadJson(resp, {})).buildings || [])
     } catch {}
   }
 
   const handleBuildingChange = async (code) => {
+    const seq = ++buildingSeqRef.current
     setSelBuilding(code)
     setSelUnit('')
     setUnits([])
     if (!code || !selCampus) return
     try {
       const resp = await apiFetch(`/api/electricity/units?schoolCode=${encodeURIComponent(selCampus)}&regCode=${encodeURIComponent(code)}`)
-      if (resp.ok) setUnits((await resp.json()).units || [])
+      if (seq !== buildingSeqRef.current) return
+      if (resp.ok) setUnits((await safeReadJson(resp, {})).units || [])
     } catch {}
   }
 
@@ -150,35 +170,48 @@ export function ElectricityPanel({ onBack, eleData, loading, refreshing, lastUpd
         throw new Error(d.message || d.detail || '创建订单失败')
       }
 
-      // 优先使用后端返回的 gatewayUrl；否则使用短时效 pay Ticket 拼接
+      // 优先使用后端返回的 gatewayUrl；否则仅允许申请短时效一次性 pay Ticket（严禁将 cli_* 拼入 URL）
       let resolvedGatewayUrl = d.gatewayUrl
       if (!resolvedGatewayUrl) {
-        const tk = (await getAuthTicket('pay')) || (await getAuthToken())
-        resolvedGatewayUrl = `${getServiceUrl()}/api/electricity/pay_gateway?orderNo=${encodeURIComponent(d.orderNo || '')}${tk ? `&token=${encodeURIComponent(tk)}` : ''}`
+        let tk = await getAuthTicket('pay')
+        if (!tk) tk = await getAuthTicket('pay')
+        if (!tk) {
+          if (payWin && !payWin.closed) payWin.close()
+          throw new Error('获取一次性支付票据失败，请稍后重试')
+        }
+        resolvedGatewayUrl = `${getServiceUrl()}/api/electricity/pay_gateway?orderNo=${encodeURIComponent(d.orderNo || '')}&token=${encodeURIComponent(tk)}`
       }
 
       setOrderInfo({ ...d, gatewayUrl: resolvedGatewayUrl })
       setRechargeStep('paying')
-      if (payWin) payWin.location.href = resolvedGatewayUrl
-      else window.open(resolvedGatewayUrl, '_blank', 'noopener,noreferrer')
+      try {
+        if (payWin) payWin.location.href = resolvedGatewayUrl
+        else window.open(resolvedGatewayUrl, '_blank', 'noopener,noreferrer')
+      } catch {
+        window.open(resolvedGatewayUrl, '_blank', 'noopener,noreferrer')
+      }
 
       const initialBal = (rechargeType === 1 ? eleData?.light?.balance : eleData?.air?.balance) ?? null
       let count = 0
       stopPolling()
       setPollStatusText('已拉起官方支付收银台，正在检测入账...')
       pollRef.current = setInterval(async () => {
+        if (pollInFlightRef.current) return
         count += 1
         if (count > 12) {
           stopPolling()
           setPollStatusText('系统通常 1~5 分钟内入账，可稍后手动刷新查看。')
           return
         }
+        pollInFlightRef.current = true
         try {
           const r = await apiFetch('/api/electricity/status?refresh=true')
+          if (!mountedRef.current) return
           if (r.ok) {
-            const res = await r.json()
+            const res = await safeReadJson(r, {})
+            if (!mountedRef.current) return
             const curBal = (rechargeType === 1 ? res?.light?.balance : res?.air?.balance) ?? null
-            if (curBal !== null && initialBal !== null && curBal > initialBal) {
+            if (curBal !== null && initialBal !== null && Number(curBal) > Number(initialBal)) {
               stopPolling()
               setRechargeStep('success')
               toast.success('购电成功并已到账！')
@@ -188,6 +221,9 @@ export function ElectricityPanel({ onBack, eleData, loading, refreshing, lastUpd
             }
           }
         } catch {}
+        finally {
+          pollInFlightRef.current = false
+        }
       }, 5000)
     } catch (e) {
       if (payWin && !payWin.closed) payWin.close()
@@ -209,7 +245,8 @@ export function ElectricityPanel({ onBack, eleData, loading, refreshing, lastUpd
     try {
       let freshUrl = ''
       if (orderNo) {
-        const tk = (await getAuthTicket('pay')) || (await getAuthToken())
+        let tk = await getAuthTicket('pay')
+        if (!tk) tk = await getAuthTicket('pay')
         if (!tk) {
           throw new Error('获取支付票据失败，请稍后重试')
         }
@@ -218,8 +255,12 @@ export function ElectricityPanel({ onBack, eleData, loading, refreshing, lastUpd
         freshUrl = orderInfo.gatewayUrl
       }
 
-      if (payWin) payWin.location.href = freshUrl
-      else window.open(freshUrl, '_blank', 'noopener,noreferrer')
+      try {
+        if (payWin) payWin.location.href = freshUrl
+        else window.open(freshUrl, '_blank', 'noopener,noreferrer')
+      } catch {
+        window.open(freshUrl, '_blank', 'noopener,noreferrer')
+      }
     } catch (e) {
       if (payWin && !payWin.closed) payWin.close()
       toast.error(e?.message || '重新打开支付页面失败，请稍后重试')
@@ -229,9 +270,12 @@ export function ElectricityPanel({ onBack, eleData, loading, refreshing, lastUpd
   }
 
   const renderFeeCard = (title, icon, tone, data, feeType) => {
-    const bal = data?.balance ?? null
-    const price = data?.price || 0.5464
-    const isLow = bal !== null && bal < 10
+    const rawBal = data?.balance
+    const balNum = rawBal !== undefined && rawBal !== null && rawBal !== '' && typeof rawBal !== 'boolean' ? Number(rawBal) : NaN
+    const hasBal = Number.isFinite(balNum)
+    const rawPrice = Number(data?.price)
+    const price = Number.isFinite(rawPrice) && rawPrice > 0 ? rawPrice : 0.5464
+    const isLow = hasBal && balNum < 10
     const iconBoxStyle =
       tone === 'warn'
         ? {
@@ -263,7 +307,7 @@ export function ElectricityPanel({ onBack, eleData, loading, refreshing, lastUpd
               </span>
               {title}
             </span>
-            {bal !== null && (
+            {hasBal && (
               <span className={`scu-badge ${isLow ? 'scu-badge--red' : 'scu-badge--green'}`}>
                 {isLow ? '电量偏低' : '电量充足'}
               </span>
@@ -271,12 +315,12 @@ export function ElectricityPanel({ onBack, eleData, loading, refreshing, lastUpd
           </div>
           <div style={{ display: 'flex', alignItems: 'baseline', gap: 6 }}>
             <span className="scu-num" style={{ fontSize: 32, fontWeight: 700, letterSpacing: '-0.02em' }}>
-              {bal !== null ? bal.toFixed(2) : loading ? '...' : '--'}
+              {hasBal ? safeFixed(balNum, 2) : loading ? '...' : '--'}
             </span>
             <span style={{ fontSize: 13, color: 'var(--dsw-alias-label-secondary, var(--scu-text-sub))' }}>度</span>
           </div>
           <div style={{ fontSize: 12, color: 'var(--dsw-alias-label-secondary, var(--scu-text-sub))', marginTop: 4 }} className="scu-num">
-            预估余额 ¥ {bal !== null ? (bal * price).toFixed(2) : '--'} · 单价 {price.toFixed(4)} 元/度
+            预估余额 ¥ {hasBal ? safeFixed(balNum * price, 2) : '--'} · 单价 {safeFixed(price, 4)} 元/度
           </div>
         </div>
         <div
@@ -329,9 +373,9 @@ export function ElectricityPanel({ onBack, eleData, loading, refreshing, lastUpd
     const maxV = Math.max(...timeline.map((p) => p.total || 0), 10)
     const getX = (i) => padL + (i / (timeline.length - 1)) * (w - padL - padR)
     const getY = (v) => padT + (h - padT - padB) * (1 - (v || 0) / maxV)
-    const totalPath = timeline.map((p, i) => `${i === 0 ? 'M' : 'L'} ${getX(i).toFixed(1)} ${getY(p.total).toFixed(1)}`).join(' ')
-    const airPath = timeline.map((p, i) => `${i === 0 ? 'M' : 'L'} ${getX(i).toFixed(1)} ${getY(p.air).toFixed(1)}`).join(' ')
-    const lightPath = timeline.map((p, i) => `${i === 0 ? 'M' : 'L'} ${getX(i).toFixed(1)} ${getY(p.light).toFixed(1)}`).join(' ')
+    const totalPath = timeline.map((p, i) => `${i === 0 ? 'M' : 'L'} ${safeFixed(getX(i), 1, '0')} ${safeFixed(getY(Number(p?.total) || 0), 1, '0')}`).join(' ')
+    const airPath = timeline.map((p, i) => `${i === 0 ? 'M' : 'L'} ${safeFixed(getX(i), 1, '0')} ${safeFixed(getY(Number(p?.air) || 0), 1, '0')}`).join(' ')
+    const lightPath = timeline.map((p, i) => `${i === 0 ? 'M' : 'L'} ${safeFixed(getX(i), 1, '0')} ${safeFixed(getY(Number(p?.light) || 0), 1, '0')}`).join(' ')
 
     const activeIdx = hoveredIdx !== null && hoveredIdx >= 0 && hoveredIdx < timeline.length ? hoveredIdx : null
     const hovered = activeIdx !== null ? timeline[activeIdx] : null
@@ -490,7 +534,7 @@ export function ElectricityPanel({ onBack, eleData, loading, refreshing, lastUpd
               <span>{hovered.date || hovered.shortDate}</span>
               {hovered.time && (
                 <span style={{ fontSize: 11, fontWeight: 400, color: 'var(--dsw-alias-label-secondary, var(--scu-text-sub))' }}>
-                  {hovered.time.slice(0, 5)}
+                  {String(hovered.time).slice(0, 5)}
                 </span>
               )}
             </div>

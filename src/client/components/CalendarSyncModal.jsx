@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react'
-import { apiFetch, downloadWithAuth, formatApiError } from '../api.js'
+import { apiFetch, downloadWithAuth, formatApiError, safeReadJson } from '../api.js'
 import {
   DownloadIcon,
   QrCodeIcon,
@@ -81,6 +81,13 @@ export function CalendarSyncModal({
   const [showBrandGuide, setShowBrandGuide] = useState(false)
 
   const activeTokenRef = useRef('')
+  const openRef = useRef(open)
+  const shareSeqRef = useRef(0)
+  const inspectSeqRef = useRef(0)
+
+  useEffect(() => {
+    openRef.current = open
+  }, [open])
 
   const {
     startDate = '2026-08-31',
@@ -102,6 +109,7 @@ export function CalendarSyncModal({
   }, [])
 
   const clearCurrentShare = useCallback(() => {
+    shareSeqRef.current += 1
     const oldToken = activeTokenRef.current
     activeTokenRef.current = ''
     setShareData(null)
@@ -115,6 +123,7 @@ export function CalendarSyncModal({
 
   const generateLanShare = useCallback(
     async (preferredIp = '') => {
+      const mySeq = ++shareSeqRef.current
       setShareLoading(true)
       setShareError('')
       const prevToken = activeTokenRef.current
@@ -148,19 +157,28 @@ export function CalendarSyncModal({
           method: 'POST',
           body: payload,
         })
-        const data = await resp.json().catch(() => ({}))
+        const data = await safeReadJson(resp, {})
         if (!resp.ok || !data?.success) {
           throw new Error(formatApiError(data, '生成扫码分享失败'))
+        }
+        // 弹窗已关闭或已被新一轮生成替代时，立即销毁孤儿局域网分享通道
+        if (!openRef.current || mySeq !== shareSeqRef.current) {
+          if (data.token) revokeShare(data.token)
+          return
         }
         activeTokenRef.current = data.token || ''
         setShareData(data)
         setShareDirty(false)
         setCountdownSec(Math.max(0, Number(data.expiresIn) || 300))
       } catch (e) {
-        setShareData(null)
-        setShareError(e.message || '生成扫码链接失败')
+        if (openRef.current && mySeq === shareSeqRef.current) {
+          setShareData(null)
+          setShareError(e.message || '生成扫码链接失败')
+        }
       } finally {
-        setShareLoading(false)
+        if (mySeq === shareSeqRef.current) {
+          setShareLoading(false)
+        }
       }
     },
     [
@@ -192,6 +210,7 @@ export function CalendarSyncModal({
 
   const inspectAdbDevice = useCallback(async (serial) => {
     const cleanSerial = (serial || '').trim()
+    const seq = ++inspectSeqRef.current
     if (!cleanSerial) {
       setAdbInspectInfo(null)
       return
@@ -200,7 +219,8 @@ export function CalendarSyncModal({
     setAdbError('')
     try {
       const resp = await apiFetch(`/api/calendar/adb/inspect?serial=${encodeURIComponent(cleanSerial)}`)
-      const data = await resp.json().catch(() => ({}))
+      const data = await safeReadJson(resp, {})
+      if (seq !== inspectSeqRef.current) return
       if (!resp.ok || !data?.success) {
         throw new Error(formatApiError(data, '探测手机日历权限失败'))
       }
@@ -209,10 +229,14 @@ export function CalendarSyncModal({
         setSelectedCalendarId(Number(data.defaultCalendarId))
       }
     } catch (e) {
-      setAdbInspectInfo(null)
-      setAdbError(e.message || '探测手机日历失败')
+      if (seq === inspectSeqRef.current) {
+        setAdbInspectInfo(null)
+        setAdbError(e.message || '探测手机日历失败')
+      }
     } finally {
-      setAdbInspecting(false)
+      if (seq === inspectSeqRef.current) {
+        setAdbInspecting(false)
+      }
     }
   }, [])
 

@@ -3,10 +3,12 @@ export let SERVICE_URL = 'http://127.0.0.1:48080'
 const CLIENT_ID_STORAGE_KEY = 'scu_urp_trusted_client_id'
 let dshClientCtx = null
 let cachedHostAuth = null
+let cachedBootstrapGrant = ''
 let cachedClientId = ''
 let cachedToken = ''
 let cachedTokenExpiresAt = 0
 let tokenPromise = null
+let forcedTokenPromise = null
 let backendConfigInitialized = false
 let backendConfigPromise = null
 let cachedBackendConfig = null
@@ -57,7 +59,7 @@ export async function initBackendConfig(forceRefresh = false) {
     return backendConfigPromise
   }
 
-  backendConfigPromise = (async () => {
+  const p = (async () => {
     try {
       const cfg = await invokeTauri('get_backend_config')
       if (cfg && typeof cfg.serviceUrl === 'string' && cfg.serviceUrl.trim()) {
@@ -76,11 +78,15 @@ export async function initBackendConfig(forceRefresh = false) {
         mode: 'tauri',
       }
     }
-  })().finally(() => {
-    backendConfigPromise = null
+  })()
+  backendConfigPromise = p
+  p.finally(() => {
+    if (backendConfigPromise === p) {
+      backendConfigPromise = null
+    }
   })
 
-  return backendConfigPromise
+  return p
 }
 
 /**
@@ -119,16 +125,36 @@ function consumeHostAuthConfig() {
   return null
 }
 
+function consumeBootstrapGrant() {
+  if (cachedBootstrapGrant) return cachedBootstrapGrant
+  try {
+    const raw = typeof window !== 'undefined' ? String(window.__SCU_URP_BOOTSTRAP_GRANT__ || '').trim() : ''
+    if (raw) {
+      cachedBootstrapGrant = raw
+      try {
+        delete window.__SCU_URP_BOOTSTRAP_GRANT__
+      } catch {}
+      return cachedBootstrapGrant
+    }
+  } catch {}
+  return ''
+}
+
+function clearBootstrapGrant() {
+  cachedBootstrapGrant = ''
+}
+
 /**
- * 绑定 DSH 客户端上下文（同时尽早回收宿主注入的握手配置）
+ * 绑定 DSH 客户端上下文（同时尽早回收宿主注入的握手配置与一次性引导码）
  */
 export function bindDshClientContext(ctx) {
   dshClientCtx = ctx || null
   consumeHostAuthConfig()
+  consumeBootstrapGrant()
 }
 
 export function hasHostAuthChannel() {
-  return Boolean(consumeHostAuthConfig())
+  return Boolean(consumeHostAuthConfig() || consumeBootstrapGrant())
 }
 
 /**
@@ -201,6 +227,7 @@ async function requestTokenViaHostAuth(clientId, origin) {
   }
 
   for (const target of targets) {
+    const { signal, cleanup } = createTimeoutController(10000, null)
     try {
       const fetchInit = {
         method: 'POST',
@@ -211,45 +238,160 @@ async function requestTokenViaHostAuth(clientId, origin) {
           'X-SCU-Host-Secret': hostAuth.secret,
         },
         body: JSON.stringify({ clientId, origin }),
+        signal,
       }
       if (target.sameOrigin) {
         fetchInit.credentials = 'same-origin'
       }
       const res = await window.fetch(target.url, fetchInit)
       if (res.ok) {
-        const d = await res.json().catch(() => null)
+        const d = await safeReadJson(res, null)
         if (d?.success && d?.token) {
           return storeClientToken(d.token, d.expiresIn, d.expiresAt)
         }
       }
     } catch (e) {
       console.warn(`[SCU-URP] 经 DSH Host 受信代理 (${target.url}) 申请客户端绑定令牌失败:`, e?.message || e)
+    } finally {
+      cleanup()
     }
   }
   return ''
 }
 
 async function requestTokenViaTauriIpc(clientId, origin) {
+  let timer = null
   try {
-    const d = await invokeTauri('issue_client_token', { clientId, origin })
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        const err = new Error('Tauri IPC 申请绑定令牌超时')
+        err.name = 'TimeoutError'
+        reject(err)
+      }, 15000)
+    })
+    const d = await Promise.race([
+      invokeTauri('issue_client_token', { clientId, origin }),
+      timeoutPromise,
+    ])
     if (d?.token) {
       return storeClientToken(d.token, d.expiresIn, d.expiresAt)
     }
   } catch (e) {
     console.warn('[SCU-URP] 经 Tauri IPC 申请客户端绑定令牌失败:', e?.message || e)
+  } finally {
+    if (timer) clearTimeout(timer)
   }
   return ''
 }
 
-async function requestTokenViaBootstrapGrant(clientId) {
-  let grant = ''
-  try {
-    grant = typeof window !== 'undefined' ? String(window.__SCU_URP_BOOTSTRAP_GRANT__ || '').trim() : ''
-    if (grant && typeof window !== 'undefined') {
-      delete window.__SCU_URP_BOOTSTRAP_GRANT__
+function resolveDefaultTimeoutMs(url, method = 'GET') {
+  const lower = String(url || '').toLowerCase()
+  if (
+    lower.includes('/api/health') ||
+    lower.includes('/api/auth/qrcode/status') ||
+    lower.includes('/api/grab/status')
+  ) {
+    return 5000
+  }
+  if (
+    lower.includes('/api/calendar/adb/install') ||
+    lower.includes('/api/calendar/adb/sync') ||
+    lower.includes('/api/calendar/adb/connect') ||
+    lower.includes('/api/calendar/adb/cleanup')
+  ) {
+    return 90000
+  }
+  if (
+    lower.includes('/api/auth/login') ||
+    lower.includes('/api/program/scheme') ||
+    lower.includes('/api/exams/discipline-quiz/submit')
+  ) {
+    return 40000
+  }
+  return method === 'GET' || method === 'HEAD' ? 22000 : 25000
+}
+
+/**
+ * 兼容旧版 WebView 的超时信号包装器（无 AbortSignal.timeout 时自动降级 AbortController + setTimeout）
+ */
+function createTimeoutController(timeoutMs, externalSignal) {
+  if (externalSignal) {
+    return { signal: externalSignal, cleanup: () => {} }
+  }
+  const ms = Number(timeoutMs)
+  if (!Number.isFinite(ms) || ms <= 0) {
+    return { signal: undefined, cleanup: () => {} }
+  }
+  if (typeof AbortController !== 'undefined') {
+    const ctrl = new AbortController()
+    const timer = setTimeout(() => {
+      try {
+        const err = new Error(`请求超时 (${Math.round(ms / 1000)}s)`)
+        err.name = 'TimeoutError'
+        ctrl.abort(err)
+      } catch {
+        ctrl.abort()
+      }
+    }, ms)
+    return {
+      signal: ctrl.signal,
+      cleanup: () => clearTimeout(timer),
     }
-  } catch {}
+  }
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    return { signal: AbortSignal.timeout(ms), cleanup: () => {} }
+  }
+  return { signal: undefined, cleanup: () => {} }
+}
+
+/**
+ * 安全读取 JSON 响应体，避免 502/504 HTML 或空包引发裸 SyntaxError
+ */
+export async function safeReadJson(resp, fallback = {}) {
+  if (!resp) return fallback
+  try {
+    if (typeof resp.text === 'function') {
+      const text = await resp.text()
+      if (!text || !text.trim()) return fallback
+      return JSON.parse(text)
+    }
+    if (typeof resp.json === 'function') {
+      return await resp.json()
+    }
+  } catch {
+    const status = resp?.status
+    if (status && status >= 400) {
+      return {
+        ...fallback,
+        detail: `服务响应格式异常 (HTTP ${status})`,
+      }
+    }
+  }
+  return fallback
+}
+
+/**
+ * 判定是否为本地桥接鉴权令牌失效（而非上游教务/微服会话过期）
+ */
+export function isLocalAuthTokenError(respOrStatus, data = null) {
+  const status = typeof respOrStatus === 'number' ? respOrStatus : respOrStatus?.status
+  if (status !== 401) return false
+  const msg = String(data?.detail || data?.message || '')
+  return /Missing or invalid|X-Auth-Token|Bearer token|Unauthorized:\s*缺少有效|Token|客户端绑定令牌/i.test(msg)
+}
+
+/**
+ * 判定是否为仅登录了教务旧密码（legacy_urp）访问微服/电费接口触发的 401
+ */
+export function isSsoRequiredForWfwError(data = null) {
+  const msg = String(data?.detail || data?.message || '')
+  return /统一身份认证/.test(msg) && /无法查询|无法访问|请先|需先|尚未完成|需要/.test(msg)
+}
+
+async function requestTokenViaBootstrapGrant(clientId) {
+  const grant = consumeBootstrapGrant()
   if (!grant) return ''
+  const { signal, cleanup } = createTimeoutController(5000, null)
   try {
     const res = await window.fetch(`${getServiceUrl()}/api/auth/token/exchange`, {
       method: 'POST',
@@ -258,20 +400,65 @@ async function requestTokenViaBootstrapGrant(clientId) {
         'X-Client-Id': clientId,
       },
       body: JSON.stringify({ grant, clientId }),
+      signal,
     })
     if (res.ok) {
-      const d = await res.json().catch(() => null)
+      const d = await safeReadJson(res, null)
       if (d?.success && d?.token) {
+        clearBootstrapGrant()
         return storeClientToken(d.token, d.expiresIn, d.expiresAt)
       }
+    } else if (res.status === 403 || res.status === 400) {
+      // 仅当后端明确判定引导码无效/过期时才销毁，连接失败或 5xx 保留供退避重试
+      clearBootstrapGrant()
     }
   } catch (_) {}
+  finally {
+    cleanup()
+  }
+  return ''
+}
+
+async function runTokenAcquisition(forceRefresh) {
+  const clientId = getClientId()
+  const origin = getCurrentOrigin()
+  if (!origin) {
+    console.warn('[SCU-URP] 当前页面缺少受信任 Origin，拒绝申请绑定客户端令牌')
+    return ''
+  }
+
+  if (isTauriRuntime()) {
+    await initBackendConfig(forceRefresh)
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const viaTauri = await requestTokenViaTauriIpc(clientId, origin)
+      if (viaTauri) {
+        // issue_client_token 内部可能触发后端自动避让端口，完成后同步刷新 SERVICE_URL
+        await initBackendConfig(true)
+        return viaTauri
+      }
+      if (attempt === 0) await new Promise((r) => setTimeout(r, 300))
+    }
+    return ''
+  }
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    // 信道 1：DSH Host WebServer 受信代理端点（同时兼容桌面版 dsh-app:// 与 Web 版，且自动唤醒后端）
+    const viaHostAuth = await requestTokenViaHostAuth(clientId, origin)
+    if (viaHostAuth) return viaHostAuth
+
+    // 信道 2：宿主预注入的一次性引导码兑换（网络失败保留，兑换成功/403 无效时销毁）
+    const viaGrant = await requestTokenViaBootstrapGrant(clientId)
+    if (viaGrant) return viaGrant
+
+    if (attempt === 0) await new Promise((r) => setTimeout(r, 300))
+  }
   return ''
 }
 
 /**
  * 仅通过受信宿主信道获取绑定到当前 (clientId, origin) 的短期客户端会话令牌 (`cli_*`)
- * 彻底移除无鉴权拉取本地通用主密钥的逻辑，防止其他本机进程窃取凭据
+ * 彻底移除无鉴权拉取本地通用主密钥的逻辑，防止其他本机进程窃取凭据；
+ * 强制刷新与普通刷新均共享单飞锁，杜绝并发 401 惊群重复签发令牌。
  */
 export async function getAuthToken(forceRefresh = false) {
   const now = Date.now()
@@ -279,43 +466,19 @@ export async function getAuthToken(forceRefresh = false) {
   if (cachedToken && !forceRefresh && (cachedTokenExpiresAt === 0 || now < cachedTokenExpiresAt - 60000)) {
     return cachedToken
   }
-  if (tokenPromise && !forceRefresh) return tokenPromise
+  if (forceRefresh) {
+    if (forcedTokenPromise) return forcedTokenPromise
+    clearAuthTokenCache()
+    forcedTokenPromise = runTokenAcquisition(true).finally(() => {
+      forcedTokenPromise = null
+    })
+    return forcedTokenPromise
+  }
 
-  tokenPromise = (async () => {
-    const clientId = getClientId()
-    const origin = getCurrentOrigin()
-    if (!origin) {
-      console.warn('[SCU-URP] 当前页面缺少受信任 Origin，拒绝申请绑定客户端令牌')
-      return ''
-    }
+  if (forcedTokenPromise) return forcedTokenPromise
+  if (tokenPromise) return tokenPromise
 
-    if (isTauriRuntime()) {
-      await initBackendConfig(forceRefresh)
-      for (let attempt = 0; attempt < 2; attempt++) {
-        const viaTauri = await requestTokenViaTauriIpc(clientId, origin)
-        if (viaTauri) {
-          // issue_client_token 内部可能触发后端自动避让端口，完成后同步刷新 SERVICE_URL
-          await initBackendConfig(true)
-          return viaTauri
-        }
-        if (attempt === 0) await new Promise((r) => setTimeout(r, 350))
-      }
-      return ''
-    }
-
-    for (let attempt = 0; attempt < 2; attempt++) {
-      // 信道 1：DSH Host WebServer 受信代理端点（同时兼容桌面版 dsh-app:// 与 Web 版，且自动唤醒后端）
-      const viaHostAuth = await requestTokenViaHostAuth(clientId, origin)
-      if (viaHostAuth) return viaHostAuth
-
-      // 信道 2：宿主预注入的一次性引导码兑换（用后即焚）
-      const viaGrant = await requestTokenViaBootstrapGrant(clientId)
-      if (viaGrant) return viaGrant
-
-      if (attempt === 0) await new Promise((r) => setTimeout(r, 350))
-    }
-    return ''
-  })().finally(() => {
+  tokenPromise = runTokenAcquisition(false).finally(() => {
     tokenPromise = null
   })
 
@@ -395,51 +558,57 @@ export async function apiFetch(path, options = {}) {
       }
     }
 
+    const effectiveTimeoutMs =
+      timeoutMs !== undefined ? timeoutMs : resolveDefaultTimeoutMs(resolveUrl(), method)
+    const isIdempotentMethod = method === 'GET' || method === 'HEAD'
+
     // timeoutMs 仅在实际向后端发起网络请求时开始计时，避免在 getAuthToken() 唤醒冷启动后端期间提前超时
-    const makeSignal = () => {
-      if (fetchOpts.signal) return fetchOpts.signal
-      if (timeoutMs && typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
-        return AbortSignal.timeout(timeoutMs)
+    const execFetch = async () => {
+      const { signal, cleanup } = createTimeoutController(effectiveTimeoutMs, fetchOpts.signal)
+      try {
+        return await window.fetch(resolveUrl(), { ...fetchOpts, headers, signal })
+      } finally {
+        cleanup()
       }
-      return undefined
     }
 
     let resp
     try {
-      resp = await window.fetch(resolveUrl(), { ...fetchOpts, headers, signal: makeSignal() })
+      resp = await execFetch()
     } catch (fetchErr) {
       const externallyAborted = Boolean(fetchOpts.signal?.aborted)
+      const isTimeoutErr = fetchErr?.name === 'TimeoutError'
+      // 仅对幂等 GET/HEAD 且确属连接级故障（非 TimeoutError）自动唤醒重签令牌重试一次，严禁重发非幂等 POST
       const isReconnectable =
+        isIdempotentMethod &&
         !isPublicEndpoint &&
         !_retried &&
         !externallyAborted &&
+        !isTimeoutErr &&
         (fetchErr?.name === 'TypeError' ||
-          fetchErr?.name === 'TimeoutError' ||
-          /fetch|network|refused|reset|timeout|failed/i.test(String(fetchErr?.message || '')))
+          /fetch|network|refused|reset|failed/i.test(String(fetchErr?.message || '')))
 
       if (!isReconnectable) throw fetchErr
 
       // 本地后端掉线或重启中：清空本地令牌缓存，经由受信宿主信道自动唤醒后端并重签令牌后重试一次
-      clearAuthTokenCache()
       const freshToken = await getAuthToken(true)
       if (!freshToken) throw fetchErr
       headers.set('X-Client-Id', getClientId())
       headers.set('X-Auth-Token', freshToken)
       headers.set('Authorization', `Bearer ${freshToken}`)
-      resp = await window.fetch(resolveUrl(), { ...fetchOpts, headers, signal: makeSignal() })
+      resp = await execFetch()
     }
 
-    // 如果客户端绑定令牌过期或本地服务重启，自动通过受信宿主重新签发并重试一次
-    if (resp.status === 401 && !isPublicEndpoint && !_retried) {
-      const bodyClone = await resp.clone().json().catch(() => null)
-      if (bodyClone?.detail?.includes('Token') || bodyClone?.detail?.includes('Unauthorized')) {
-        clearAuthTokenCache()
+    // 仅当后端明确判定本地客户端令牌失效/服务重启时自动重签并重试一次（绝不误重试上游业务 401，且尊重外部 abort）
+    if (resp.status === 401 && !isPublicEndpoint && !_retried && !fetchOpts.signal?.aborted) {
+      const bodyClone = await safeReadJson(resp.clone(), null)
+      if (isLocalAuthTokenError(resp, bodyClone)) {
         const freshToken = await getAuthToken(true)
         if (freshToken) {
           headers.set('X-Client-Id', getClientId())
           headers.set('X-Auth-Token', freshToken)
           headers.set('Authorization', `Bearer ${freshToken}`)
-          resp = await window.fetch(resolveUrl(), { ...fetchOpts, headers, signal: makeSignal() })
+          resp = await execFetch()
         }
       }
     }
@@ -471,7 +640,7 @@ export async function getAuthTicket(scope = 'download') {
       body: JSON.stringify({ scope }),
     })
     if (resp.ok) {
-      const data = await resp.json().catch(() => null)
+      const data = await safeReadJson(resp, null)
       const ticket = data?.ticket
       if (ticket) return ticket
     }
@@ -481,7 +650,7 @@ export async function getAuthTicket(scope = 'download') {
 
 export async function apiJson(path, options = {}) {
   const resp = await apiFetch(path, options)
-  const data = await resp.json().catch(() => ({}))
+  const data = await safeReadJson(resp, {})
   if (!resp.ok) {
     const err = new Error(formatApiError(data, `HTTP ${resp.status}`))
     err.status = resp.status
@@ -548,35 +717,134 @@ export async function downloadWithAuth(path, fallbackFilename, fetchOptions = {}
  * 本地 SWR 缓存管理（L1 内存 Map + L2 localStorage 双级缓存，消除重复 JSON.parse）
  */
 const _MEM_CACHE = new Map()
+let _cacheEpoch = 0
+const ACTIVE_USER_KEY = 'scu_active_user_v1'
+const TODO_STORAGE_KEY = 'scu_course_todos'
+const STUDY_PLAN_DISMISSED_KEY = 'scu_study_plan_dismissed_v1'
+const _pendingCacheWrites = new Map()
+let _idleFlushScheduled = false
+
+function evictOldestCacheEntries(count = 2) {
+  try {
+    const entries = []
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i)
+      if (!k || !k.startsWith('scu_cache_')) continue
+      let ts = 0
+      try {
+        const parsed = JSON.parse(localStorage.getItem(k) || '{}')
+        ts = Number(parsed?.timestamp) || 0
+      } catch {}
+      entries.push({ key: k, ts })
+    }
+    entries.sort((a, b) => a.ts - b.ts)
+    entries.slice(0, count).forEach((item) => {
+      try {
+        localStorage.removeItem(item.key)
+      } catch {}
+      const shortKey = item.key.slice('scu_cache_'.length)
+      _MEM_CACHE.delete(shortKey)
+      _pendingCacheWrites.delete(shortKey)
+    })
+  } catch {}
+}
+
+function flushPendingCacheWrites() {
+  _idleFlushScheduled = false
+  if (_pendingCacheWrites.size === 0) return
+  const batch = Array.from(_pendingCacheWrites.entries())
+  _pendingCacheWrites.clear()
+  for (const [key, entry] of batch) {
+    const storageKey = `scu_cache_${key}`
+    let serialized = ''
+    try {
+      serialized = JSON.stringify(entry)
+    } catch {
+      continue
+    }
+    try {
+      localStorage.setItem(storageKey, serialized)
+    } catch (err) {
+      if (err?.name === 'QuotaExceededError' || /quota/i.test(String(err?.message || ''))) {
+        evictOldestCacheEntries(3)
+        try {
+          localStorage.setItem(storageKey, serialized)
+        } catch {}
+      }
+    }
+  }
+}
+
+function scheduleCacheWrite(key, entry) {
+  _pendingCacheWrites.set(key, entry)
+  if (_idleFlushScheduled) return
+  _idleFlushScheduled = true
+  if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
+    window.requestIdleCallback(() => flushPendingCacheWrites(), { timeout: 600 })
+  } else {
+    setTimeout(flushPendingCacheWrites, 0)
+  }
+}
 
 export const SCU_CACHE = {
+  getEpoch() {
+    return _cacheEpoch
+  },
   get(key) {
     if (_MEM_CACHE.has(key)) {
       return _MEM_CACHE.get(key)
     }
+    const storageKey = `scu_cache_${key}`
     try {
-      const raw = localStorage.getItem(`scu_cache_${key}`)
-      const parsed = raw ? JSON.parse(raw) : null
+      const raw = localStorage.getItem(storageKey)
+      if (!raw) return null
+      const parsed = JSON.parse(raw)
+      if (
+        !parsed ||
+        typeof parsed !== 'object' ||
+        Array.isArray(parsed) ||
+        parsed.data === undefined ||
+        typeof parsed.timestamp !== 'number' ||
+        !Number.isFinite(parsed.timestamp)
+      ) {
+        try {
+          localStorage.removeItem(storageKey)
+        } catch {}
+        return null
+      }
       _MEM_CACHE.set(key, parsed)
       return parsed
     } catch {
+      try {
+        localStorage.removeItem(storageKey)
+      } catch {}
       return null
     }
   },
-  set(key, data) {
+  set(key, data, expectedEpoch = null) {
+    if (expectedEpoch !== null && expectedEpoch !== _cacheEpoch) {
+      return null
+    }
     const entry = {
       data,
       timestamp: Date.now(),
       updatedAt: new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }),
     }
     _MEM_CACHE.set(key, entry)
-    try {
-      localStorage.setItem(`scu_cache_${key}`, JSON.stringify(entry))
-    } catch {}
+    scheduleCacheWrite(key, entry)
     return entry
   },
+  remove(key) {
+    _MEM_CACHE.delete(key)
+    _pendingCacheWrites.delete(key)
+    try {
+      localStorage.removeItem(`scu_cache_${key}`)
+    } catch {}
+  },
   clearAll() {
+    _cacheEpoch += 1
     _MEM_CACHE.clear()
+    _pendingCacheWrites.clear()
     try {
       const keysToRemove = []
       for (let i = 0; i < localStorage.length; i++) {
@@ -592,67 +860,131 @@ export const SCU_CACHE = {
 }
 
 /**
- * 随堂待办持久化存储
+ * 随堂待办持久化存储（Array 严格守卫 + localStorage 配额异常解耦，不阻断服务端同步）
  */
 export const SCU_TODO_STORE = {
   async load() {
     try {
       const resp = await apiFetch('/api/todos')
       if (resp.ok) {
-        const d = await resp.json()
-        const todos = d.todos || []
-        localStorage.setItem('scu_course_todos', JSON.stringify(todos))
+        const d = await safeReadJson(resp, {})
+        const todos = Array.isArray(d?.todos) ? d.todos : []
+        try {
+          localStorage.setItem(TODO_STORAGE_KEY, JSON.stringify(todos))
+        } catch {}
         return todos
       }
     } catch {}
     try {
-      const local = localStorage.getItem('scu_course_todos')
-      return local ? JSON.parse(local) : []
+      const local = localStorage.getItem(TODO_STORAGE_KEY)
+      const parsed = local ? JSON.parse(local) : []
+      return Array.isArray(parsed) ? parsed : []
     } catch {
       return []
     }
   },
   async save(todos) {
+    const safeList = Array.isArray(todos) ? todos : []
     try {
-      localStorage.setItem('scu_course_todos', JSON.stringify(todos))
-      await apiFetch('/api/todos', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ todos }),
-      })
+      localStorage.setItem(TODO_STORAGE_KEY, JSON.stringify(safeList))
     } catch {}
+    const resp = await apiFetch('/api/todos', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ todos: safeList }),
+    })
+    if (!resp.ok) {
+      const d = await safeReadJson(resp, {})
+      throw new Error(formatApiError(d, '保存随堂待办失败'))
+    }
+    return true
   },
 }
 
 /**
- * 自定义课表/排课覆盖存储（带 L1 内存缓存，零重复 JSON.parse）
+ * 自定义课表/排课覆盖存储（L1 内存缓存 + 不可变浅拷贝返回，彻底避免 React 跳过重渲染）
  */
 let _customScheduleMem = null
+
+function cloneCustomSchedule(src) {
+  const safeOverrides =
+    src && src.overrides && typeof src.overrides === 'object' && !Array.isArray(src.overrides)
+      ? { ...src.overrides }
+      : {}
+  const safeCustomCourses = Array.isArray(src?.customCourses)
+    ? [...src.customCourses]
+    : []
+  return { overrides: safeOverrides, customCourses: safeCustomCourses }
+}
 
 export const SCU_CUSTOM_SCHEDULE_STORE = {
   KEY: 'scu_custom_schedule_v2',
   load() {
-    if (_customScheduleMem) return _customScheduleMem
+    if (_customScheduleMem) return cloneCustomSchedule(_customScheduleMem)
     try {
       const raw = localStorage.getItem(this.KEY)
       if (!raw) {
         _customScheduleMem = { overrides: {}, customCourses: [] }
-        return _customScheduleMem
+        return cloneCustomSchedule(_customScheduleMem)
       }
       const parsed = JSON.parse(raw)
-      _customScheduleMem = {
-        overrides: parsed.overrides || {},
-        customCourses: Array.isArray(parsed.customCourses) ? parsed.customCourses : [],
-      }
-      return _customScheduleMem
+      _customScheduleMem = cloneCustomSchedule(parsed)
+      return cloneCustomSchedule(_customScheduleMem)
     } catch {
-      return { overrides: {}, customCourses: [] }
+      _customScheduleMem = { overrides: {}, customCourses: [] }
+      return cloneCustomSchedule(_customScheduleMem)
     }
   },
   save(data) {
-    _customScheduleMem = data
+    const next = cloneCustomSchedule(data)
+    _customScheduleMem = next
+    const serialized = JSON.stringify(next)
     try {
-      localStorage.setItem(this.KEY, JSON.stringify(data))
+      localStorage.setItem(this.KEY, serialized)
+    } catch (err) {
+      if (err?.name === 'QuotaExceededError' || /quota/i.test(String(err?.message || ''))) {
+        evictOldestCacheEntries(5)
+        try {
+          localStorage.setItem(this.KEY, serialized)
+        } catch {}
+      }
+    }
+    return cloneCustomSchedule(next)
+  },
+  clear() {
+    _customScheduleMem = { overrides: {}, customCourses: [] }
+    try {
+      localStorage.removeItem(this.KEY)
     } catch {}
   },
+}
+
+export function getActiveStoredUser() {
+  try {
+    return String(localStorage.getItem(ACTIVE_USER_KEY) || '').trim()
+  } catch {
+    return ''
+  }
+}
+
+export function setActiveStoredUser(username) {
+  const clean = String(username || '').trim()
+  try {
+    if (clean) localStorage.setItem(ACTIVE_USER_KEY, clean)
+    else localStorage.removeItem(ACTIVE_USER_KEY)
+  } catch {}
+}
+
+/**
+ * 退出登录或切换学号时全量清扫本地隐私、在途 GET 去重表与缓存，防止跨账号数据串号
+ */
+export function clearAllUserLocalState() {
+  inflightGetMap.clear()
+  SCU_CACHE.clearAll()
+  SCU_CUSTOM_SCHEDULE_STORE.clear()
+  setActiveStoredUser('')
+  try {
+    localStorage.removeItem(TODO_STORAGE_KEY)
+    localStorage.removeItem(STUDY_PLAN_DISMISSED_KEY)
+  } catch {}
 }

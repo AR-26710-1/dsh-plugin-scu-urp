@@ -1,4 +1,5 @@
 import React, { createContext, useContext, useState, useEffect, useRef, useCallback, useMemo } from 'react'
+import { SCU_CACHE } from '../api.js'
 import { XIcon, RefreshIcon, CheckCircleIcon, AlertTriangleIcon, InfoIcon } from '../icons.jsx'
 
 let modalIdSeq = 0
@@ -196,8 +197,9 @@ export function Modal({ open, onClose, title, subtitle, maxWidth = 520, footer, 
 export class ErrorBoundary extends React.Component {
   constructor(props) {
     super(props)
-    this.state = { hasError: false, error: null }
+    this.state = { hasError: false, error: null, retrySeq: 0 }
     this.handleRetry = this.handleRetry.bind(this)
+    this.handleHardReset = this.handleHardReset.bind(this)
   }
 
   static getDerivedStateFromError(error) {
@@ -217,15 +219,28 @@ export class ErrorBoundary extends React.Component {
   }
 
   handleRetry() {
-    this.setState({ hasError: false, error: null })
+    this.setState((prev) => ({ hasError: false, error: null, retrySeq: prev.retrySeq + 1 }))
     if (typeof this.props.onReset === 'function') {
       this.props.onReset()
     }
   }
 
+  handleHardReset() {
+    try {
+      if (this.props.cacheKey) {
+        SCU_CACHE.remove(this.props.cacheKey)
+      }
+    } catch {}
+    if (typeof this.props.onHardReset === 'function') {
+      this.props.onHardReset()
+    }
+    this.setState((prev) => ({ hasError: false, error: null, retrySeq: prev.retrySeq + 1 }))
+  }
+
   render() {
     if (this.state.hasError) {
       const errMsg = this.state.error?.message || String(this.state.error || '未知渲染错误')
+      const canHardReset = Boolean(this.props.cacheKey || typeof this.props.onHardReset === 'function')
       return (
         <div className="scu-card" style={{ maxWidth: 540, margin: '28px auto', padding: '24px 22px' }} role="alert">
           <div style={{ display: 'flex', alignItems: 'flex-start', gap: 12 }}>
@@ -249,7 +264,7 @@ export class ErrorBoundary extends React.Component {
                 {this.props.title || '当前视图遇到了意外错误'}
               </div>
               <div style={{ fontSize: 12, color: 'var(--scu-text-sub)', lineHeight: 1.55, marginBottom: 12 }}>
-                组件渲染已被安全隔离，不会影响其他模块。你可以尝试重新加载当前视图。
+                组件渲染已被安全隔离，不会影响其他模块。你可以尝试重新加载当前视图{canHardReset ? '，或清除本地缓存后恢复' : ''}。
               </div>
               <div
                 className="scu-card--flat scu-mono"
@@ -263,16 +278,23 @@ export class ErrorBoundary extends React.Component {
               >
                 {errMsg}
               </div>
-              <button type="button" className="scu-btn scu-btn--primary scu-btn--sm" onClick={this.handleRetry}>
-                <RefreshIcon size={13} />
-                重新加载视图
-              </button>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <button type="button" className="scu-btn scu-btn--primary scu-btn--sm" onClick={this.handleRetry}>
+                  <RefreshIcon size={13} />
+                  {this.props.retryLabel || '重新加载视图'}
+                </button>
+                {canHardReset && (
+                  <button type="button" className="scu-btn scu-btn--sm" onClick={this.handleHardReset}>
+                    清除缓存并恢复
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         </div>
       )
     }
-    return this.props.children
+    return <React.Fragment key={this.state.retrySeq}>{this.props.children}</React.Fragment>
   }
 }
 

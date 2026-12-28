@@ -1,5 +1,6 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react'
-import { apiFetch, downloadWithAuth, SCU_CACHE } from '../api.js'
+import React, { useState, useEffect, useCallback, useMemo, useId } from 'react'
+import { apiFetch, downloadWithAuth, safeReadJson, SCU_CACHE } from '../api.js'
+import { safeArray } from '../utils.js'
 import { ChartIcon, DownloadIcon, RefreshIcon, SearchIcon, ChevronUpIcon, ChevronDownIcon } from '../icons.jsx'
 import { SkeletonCards, ErrorBanner, EmptyState, useToast } from '../components/UiPrimitives.jsx'
 
@@ -166,6 +167,8 @@ function GpaRing({ gpa, score, title, baselineNote }) {
 
 function TermTrendChart({ termStats, selectedTerm, onSelectTerm }) {
   const [hoveredIdx, setHoveredIdx] = useState(null)
+  const rawGradId = useId()
+  const areaGradId = `scuGpaAreaGrad_${rawGradId.replace(/[^a-zA-Z0-9_-]/g, '')}`
   if (!termStats?.length) return null
 
   const width = 640
@@ -264,7 +267,7 @@ function TermTrendChart({ termStats, selectedTerm, onSelectTerm }) {
 
         <svg viewBox={`0 0 ${width} ${height}`} style={{ width: '100%', height: 'auto', display: 'block', overflow: 'visible' }}>
           <defs>
-            <linearGradient id="scuGpaAreaGrad" x1="0" y1="0" x2="0" y2="1">
+            <linearGradient id={areaGradId} x1="0" y1="0" x2="0" y2="1">
               <stop offset="0%" stopColor="var(--dsw-alias-state-business-primary, var(--scu-accent))" stopOpacity="0.2" />
               <stop offset="100%" stopColor="var(--dsw-alias-state-business-primary, var(--scu-accent))" stopOpacity="0" />
             </linearGradient>
@@ -300,7 +303,7 @@ function TermTrendChart({ termStats, selectedTerm, onSelectTerm }) {
             />
           )}
 
-          {areaPath && <path d={areaPath} fill="url(#scuGpaAreaGrad)" />}
+          {areaPath && <path d={areaPath} fill={`url(#${areaGradId})`} />}
           {points.length > 1 && (
             <path d={linePath} fill="none" stroke={accentVar} strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
           )}
@@ -344,7 +347,7 @@ function TermTrendChart({ termStats, selectedTerm, onSelectTerm }) {
                   fontWeight={active ? 600 : 400}
                   className="scu-num"
                 >
-                  {p.data.term.replace(/20(\d{2})-20(\d{2})/, '$1-$2')}
+                  {String(p.data?.term || '').replace(/20(\d{2})-20(\d{2})/, '$1-$2')}
                 </text>
               </g>
             )
@@ -379,10 +382,18 @@ export function GradesView({ onRequireLogin }) {
       setError('')
       try {
         const resp = await apiFetch(`/api/grades${force ? '?refresh=true' : ''}`)
-        if (resp.status === 401) return onRequireLogin()
-        const d = await resp.json()
+        const d = await safeReadJson(resp, {})
+        if (resp.status === 401) {
+          const cached = SCU_CACHE.get('grades')
+          if (silent && cached?.data?.grades) {
+            setData(cached.data)
+            setCacheNotice(`会话待续期 · 离线快照 ${cached.updatedAt}`)
+            return
+          }
+          return onRequireLogin()
+        }
         if (!resp.ok) throw new Error(d.detail || '获取成绩失败')
-        setData(d)
+        setData({ ...d, grades: safeArray(d.grades), terms: safeArray(d.terms), termStats: safeArray(d.termStats) })
         SCU_CACHE.set('grades', d)
         setCacheNotice('')
         if (force) toast.success('成绩数据已同步更新')
@@ -411,7 +422,7 @@ export function GradesView({ onRequireLogin }) {
     }
   }, [fetchGrades, cachedGrades])
 
-  const allGrades = data.grades || []
+  const allGrades = safeArray(data?.grades)
   const filtered = useMemo(() => {
     const kw = searchKw.trim().toLowerCase()
     return allGrades.filter((g) => {

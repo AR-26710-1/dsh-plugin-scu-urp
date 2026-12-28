@@ -1,12 +1,13 @@
-import React, { useState, useEffect, useCallback } from 'react'
-import { apiFetch } from '../../api.js'
+import React, { useState, useEffect, useCallback, useMemo } from 'react'
+import { apiFetch, safeReadJson, SCU_CACHE } from '../../api.js'
 import { ArrowLeftIcon, RefreshIcon, CreditCardIcon, EditIcon, XIcon } from '../../icons.jsx'
 import { Modal, ErrorBanner, SkeletonCards, EmptyState, useToast } from '../../components/UiPrimitives.jsx'
 
 export function CardPanel({ onBack, cardData, loading, refreshing, lastUpdated, errorMsg, onRefresh }) {
   const { toast } = useToast()
-  const [bookData, setBookData] = useState(null)
-  const [bookLoading, setBookLoading] = useState(true)
+  const cachedBook = useMemo(() => SCU_CACHE.get('wfw_card_book'), [])
+  const [bookData, setBookData] = useState(() => cachedBook?.data || null)
+  const [bookLoading, setBookLoading] = useState(!cachedBook?.data)
   const [bookErr, setBookErr] = useState('')
   const [activeDate, setActiveDate] = useState('all')
   const [hoveredIdx, setHoveredIdx] = useState(null)
@@ -19,15 +20,20 @@ export function CardPanel({ onBack, cardData, loading, refreshing, lastUpdated, 
     setBookErr('')
     try {
       const resp = await apiFetch(`/api/wfw/card/bookkeeping${force ? '?refresh=true' : ''}`)
-      const d = await resp.json().catch(() => ({}))
+      const d = await safeReadJson(resp, {})
       if (!resp.ok) throw new Error(d.detail || d.message || '获取一卡通账单失败')
       setBookData(d)
+      SCU_CACHE.set('wfw_card_book', d)
     } catch (e) {
-      setBookErr(e.message)
+      if (!SCU_CACHE.get('wfw_card_book')?.data) {
+        setBookErr(e.message)
+      } else if (force) {
+        toast.warning('账单刷新失败，已保留本地缓存快照')
+      }
     } finally {
       setBookLoading(false)
     }
-  }, [])
+  }, [toast])
 
   useEffect(() => {
     fetchBookkeeping(false)
@@ -52,7 +58,9 @@ export function CardPanel({ onBack, cardData, loading, refreshing, lastUpdated, 
           ...day,
           records: (day.records || []).map((r) => (r.id === noteItem.id ? { ...r, userNote: cleanNote } : r)),
         }))
-        setBookData({ ...bookData, dailyExpenseList: nextDays })
+        const nextBook = { ...bookData, dailyExpenseList: nextDays }
+        setBookData(nextBook)
+        SCU_CACHE.set('wfw_card_book', nextBook)
       }
       setNoteItem(null)
       toast.success('消费备注已保存')
@@ -240,7 +248,7 @@ export function CardPanel({ onBack, cardData, loading, refreshing, lastUpdated, 
                 fill="transparent"
                 style={{ cursor: 'pointer' }}
                 onMouseEnter={() => setHoveredIdx(i)}
-                onClick={() => setActiveDate(isSel ? 'all' : d.date)}
+                onClick={() => d?.date && setActiveDate(isSel ? 'all' : d.date)}
               />
             )
           })}
@@ -411,7 +419,7 @@ export function CardPanel({ onBack, cardData, loading, refreshing, lastUpdated, 
                 </div>
                 {activeDate !== 'all' && (
                   <button type="button" className="scu-btn scu-btn--sm" onClick={() => setActiveDate('all')}>
-                    <XIcon size={12} /> 取消筛选 ({activeDate.slice(5)})
+                    <XIcon size={12} /> 取消筛选 ({String(activeDate || '').slice(5)})
                   </button>
                 )}
               </div>

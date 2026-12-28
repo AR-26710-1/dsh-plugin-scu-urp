@@ -1,5 +1,5 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react'
-import { apiFetch } from '../../api.js'
+import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react'
+import { apiFetch, isSsoRequiredForWfwError, safeReadJson, SCU_CACHE } from '../../api.js'
 import {
   ArrowLeftIcon,
   RefreshIcon,
@@ -419,8 +419,9 @@ export function NetworkPanel({ onBack, netData, loading, refreshing, errorMsg, o
 
 // ================= 2. 校园交通车时刻表 =================
 export function BusPanel({ onRequireLogin, onBack }) {
-  const [busData, setBusData] = useState(null)
-  const [loading, setLoading] = useState(true)
+  const cachedBus = useMemo(() => SCU_CACHE.get('wfw_bus'), [])
+  const [busData, setBusData] = useState(() => cachedBus?.data || null)
+  const [loading, setLoading] = useState(!cachedBus?.data)
   const [errorMsg, setErrorMsg] = useState('')
   const [activeRouteId, setActiveRouteId] = useState('ja_wj')
   const [onlyUpcoming, setOnlyUpcoming] = useState(false)
@@ -430,12 +431,21 @@ export function BusPanel({ onRequireLogin, onBack }) {
     setErrorMsg('')
     try {
       const resp = await apiFetch('/api/wfw/bus/schedule')
-      if (resp.status === 401) return onRequireLogin()
-      const d = await resp.json()
+      const d = await safeReadJson(resp, {})
+      if (resp.status === 401) {
+        if (isSsoRequiredForWfwError(d)) {
+          setErrorMsg('校车时刻表需使用统一身份认证登录，请前往设置切换认证方式')
+          return
+        }
+        return onRequireLogin()
+      }
       if (!resp.ok) throw new Error(d.detail || d.message || '获取校车时刻表失败')
       setBusData(d)
+      SCU_CACHE.set('wfw_bus', d)
     } catch (e) {
-      setErrorMsg(e.message)
+      if (!SCU_CACHE.get('wfw_bus')?.data) {
+        setErrorMsg(e.message)
+      }
     } finally {
       setLoading(false)
     }
@@ -711,21 +721,30 @@ export function LostFoundPanel({ onRequireLogin, onBack }) {
   const [loading, setLoading] = useState(true)
   const [studentId, setStudentId] = useState('')
   const [errorMsg, setErrorMsg] = useState('')
+  const reqSeqRef = useRef(0)
 
   const load = useCallback(async (sid = '') => {
+    const seq = ++reqSeqRef.current
     setLoading(true)
     setErrorMsg('')
     try {
       const q = sid ? `?student_id=${encodeURIComponent(sid)}` : ''
       const resp = await apiFetch(`/api/wfw/card/lost_found${q}`)
-      if (resp.status === 401) return onRequireLogin()
-      const d = await resp.json()
+      const d = await safeReadJson(resp, {})
+      if (seq !== reqSeqRef.current) return
+      if (resp.status === 401) {
+        if (isSsoRequiredForWfwError(d)) {
+          setErrorMsg('失物招领查询需使用统一身份认证登录，请前往设置切换认证方式')
+          return
+        }
+        return onRequireLogin()
+      }
       if (!resp.ok) throw new Error(d.detail || d.message || '获取失物招领失败')
       setLostData(d)
     } catch (e) {
-      setErrorMsg(e.message)
+      if (seq === reqSeqRef.current) setErrorMsg(e.message)
     } finally {
-      setLoading(false)
+      if (seq === reqSeqRef.current) setLoading(false)
     }
   }, [onRequireLogin])
 
@@ -945,8 +964,14 @@ export function LibraryPanel({ onRequireLogin, onBack }) {
     setErrorMsg('')
     try {
       const resp = await apiFetch(`/api/wfw/library/status${force ? '?refresh=true' : ''}`)
-      if (resp.status === 401) return onRequireLogin()
-      const d = await resp.json()
+      const d = await safeReadJson(resp, {})
+      if (resp.status === 401) {
+        if (isSsoRequiredForWfwError(d)) {
+          setErrorMsg('图书馆借阅看板需使用统一身份认证登录，请前往设置切换认证方式')
+          return
+        }
+        return onRequireLogin()
+      }
       if (!resp.ok) throw new Error(d.detail || d.message || '获取图书馆信息失败')
       setLibData(d)
     } catch (e) {
@@ -1092,8 +1117,9 @@ export function LibraryPanel({ onRequireLogin, onBack }) {
 
 // ================= 5. 全校微应用广场 =================
 export function AppSquarePanel({ onRequireLogin, onBack }) {
-  const [squareData, setSquareData] = useState(null)
-  const [loading, setLoading] = useState(true)
+  const cachedApps = useMemo(() => SCU_CACHE.get('wfw_apps'), [])
+  const [squareData, setSquareData] = useState(() => cachedApps?.data || null)
+  const [loading, setLoading] = useState(!cachedApps?.data)
   const [errorMsg, setErrorMsg] = useState('')
   const [searchKw, setSearchKw] = useState('')
   const [activeCat, setActiveCat] = useState('all')
@@ -1103,12 +1129,21 @@ export function AppSquarePanel({ onRequireLogin, onBack }) {
     setErrorMsg('')
     try {
       const resp = await apiFetch(`/api/wfw/apps/all${force ? '?refresh=true' : ''}`)
-      if (resp.status === 401) return onRequireLogin()
-      const d = await resp.json()
+      const d = await safeReadJson(resp, {})
+      if (resp.status === 401) {
+        if (isSsoRequiredForWfwError(d)) {
+          setErrorMsg('微应用广场需使用统一身份认证登录，请前往设置切换认证方式')
+          return
+        }
+        return onRequireLogin()
+      }
       if (!resp.ok) throw new Error(d.detail || d.message || '加载微应用广场失败')
       setSquareData(d)
+      SCU_CACHE.set('wfw_apps', d)
     } catch (e) {
-      setErrorMsg(e.message)
+      if (!SCU_CACHE.get('wfw_apps')?.data) {
+        setErrorMsg(e.message)
+      }
     } finally {
       setLoading(false)
     }

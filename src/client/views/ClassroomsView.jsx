@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react'
-import { apiFetch } from '../api.js'
+import { apiFetch, safeReadJson } from '../api.js'
 import { getOfficialScuTimetable, formatLocalDate } from '../utils.js'
 import { RefreshIcon, SnowflakeIcon, SearchIcon, LibraryIcon, ClockIcon } from '../icons.jsx'
 import { Modal, SkeletonCards, ErrorBanner, EmptyState } from '../components/UiPrimitives.jsx'
@@ -65,15 +65,34 @@ function getOccupiedSessions(room) {
 }
 
 export function ClassroomsView({ onRequireLogin }) {
-  const todayStr = useMemo(() => formatLocalDate(new Date(), 0), [])
-  const tomorrowStr = useMemo(() => formatLocalDate(new Date(), 1), [])
-  const dayAfterStr = useMemo(() => formatLocalDate(new Date(), 2), [])
+  const [baseDateStr, setBaseDateStr] = useState(() => formatLocalDate(new Date(), 0))
+  const todayStr = baseDateStr
+  const tomorrowStr = useMemo(() => formatLocalDate(new Date(baseDateStr.replace(/-/g, '/')), 1), [baseDateStr])
+  const dayAfterStr = useMemo(() => formatLocalDate(new Date(baseDateStr.replace(/-/g, '/')), 2), [baseDateStr])
 
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [campus, setCampus] = useState('03')
   const [building, setBuilding] = useState('301')
-  const [selectedDate, setSelectedDate] = useState(todayStr)
+  const [selectedDate, setSelectedDate] = useState(baseDateStr)
+
+  // 常驻跨午夜自动推进“今天 / 明天 / 后天”基准日期
+  useEffect(() => {
+    const checkRollover = () => {
+      if (document.visibilityState !== 'visible') return
+      const nowStr = formatLocalDate(new Date(), 0)
+      if (nowStr !== baseDateStr) {
+        setBaseDateStr(nowStr)
+        setSelectedDate((prev) => (prev === baseDateStr ? nowStr : prev))
+      }
+    }
+    window.addEventListener('focus', checkRollover)
+    document.addEventListener('visibilitychange', checkRollover)
+    return () => {
+      window.removeEventListener('focus', checkRollover)
+      document.removeEventListener('visibilitychange', checkRollover)
+    }
+  }, [baseDateStr])
   const [selectedSession, setSelectedSession] = useState(0)
   const [selectedTimeSlot, setSelectedTimeSlot] = useState('all')
   const [filterMode, setFilterMode] = useState('ALL')
@@ -110,7 +129,7 @@ export function ClassroomsView({ onRequireLogin }) {
     try {
       const resp = await apiFetch(`/api/classrooms/free?${cacheKey}`, { signal: controller.signal })
       if (resp.status === 401) return onRequireLogin()
-      const d = await resp.json()
+      const d = await safeReadJson(resp, {})
       if (!resp.ok) throw new Error(d.detail || '获取自习室数据失败')
       if (roomCacheRef.current.size > 40) roomCacheRef.current.clear()
       roomCacheRef.current.set(cacheKey, { ts: Date.now(), data: d })
@@ -338,7 +357,7 @@ export function ClassroomsView({ onRequireLogin }) {
         </div>
       </div>
 
-      <ErrorBanner message={error} onRetry={fetchClassrooms} />
+      <ErrorBanner message={error} onRetry={() => fetchClassrooms(true)} />
 
       {loading ? (
         <SkeletonCards count={6} height={116} />

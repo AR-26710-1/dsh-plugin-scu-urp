@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react'
-import { apiFetch, formatApiError, SCU_CACHE } from '../api.js'
+import { apiFetch, formatApiError, safeReadJson, SCU_CACHE } from '../api.js'
+import { safeArray } from '../utils.js'
 import {
   ClockIcon,
   MapPinIcon,
@@ -129,12 +130,12 @@ export function ExamsView({ onRequireLogin }) {
     const entry = SCU_CACHE.get('exams')
     return entry?.data && !entry.data.quizRequired ? entry : null
   }, [])
-  const [loading, setLoading] = useState(!cachedExams?.data?.exams)
+  const [loading, setLoading] = useState(!Array.isArray(cachedExams?.data?.exams))
   const [refreshing, setRefreshing] = useState(false)
   const [error, setError] = useState('')
-  const [exams, setExams] = useState(() => cachedExams?.data?.exams || [])
+  const [exams, setExams] = useState(() => safeArray(cachedExams?.data?.exams))
   const [cacheNotice, setCacheNotice] = useState(() =>
-    cachedExams?.data?.exams ? `缓存快照 · ${cachedExams.updatedAt}` : ''
+    Array.isArray(cachedExams?.data?.exams) ? `缓存快照 · ${cachedExams.updatedAt}` : ''
   )
   const [quizRequired, setQuizRequired] = useState(false)
   const [quiz, setQuiz] = useState(null)
@@ -174,10 +175,21 @@ export function ExamsView({ onRequireLogin }) {
       if (force) setRefreshing(true)
       else if (!silent) setLoading(true)
       setError('')
+      const reqEpoch = SCU_CACHE.getEpoch()
       try {
         const resp = await apiFetch(`/api/exams${force ? '?refresh=true' : ''}`)
-        if (resp.status === 401) return onRequireLogin()
-        const d = await resp.json().catch(() => ({}))
+        const d = await safeReadJson(resp, {})
+        if (reqEpoch !== SCU_CACHE.getEpoch()) return
+        if (resp.status === 401) {
+          const cached = SCU_CACHE.get('exams')
+          if (silent && cached?.data && !cached.data.quizRequired && Array.isArray(cached.data.exams)) {
+            setQuizRequired(false)
+            setExams(safeArray(cached.data.exams))
+            setCacheNotice(`会话待续期 · 离线快照 ${cached.updatedAt}`)
+            return
+          }
+          return onRequireLogin()
+        }
         if (!resp.ok) throw new Error(formatApiError(d, '获取考试安排失败'))
 
         if (d.quizRequired) {
@@ -191,15 +203,15 @@ export function ExamsView({ onRequireLogin }) {
         setQuiz(null)
         setCustomExamsWhenLocked([])
         setQuizError('')
-        setExams(d.exams || [])
-        SCU_CACHE.set('exams', d)
+        setExams(safeArray(d.exams))
+        SCU_CACHE.set('exams', d, reqEpoch)
         setCacheNotice('')
         if (force) toast.success('考试日程已同步最新数据')
       } catch (e) {
         const cached = SCU_CACHE.get('exams')
-        if (cached?.data && !cached.data.quizRequired && cached.data.exams) {
+        if (cached?.data && !cached.data.quizRequired && Array.isArray(cached.data.exams)) {
           setQuizRequired(false)
-          setExams(cached.data.exams)
+          setExams(safeArray(cached.data.exams))
           setCacheNotice(`离线快照 · ${cached.updatedAt}`)
           if (force) toast.warning(`同步失败（${e.message || '网络异常'}），已保留本地缓存快照`)
         } else {
@@ -399,19 +411,21 @@ export function ExamsView({ onRequireLogin }) {
       if (!resp.ok || !d?.success) {
         throw new Error(formatApiError(d, '保存自主考试失败'))
       }
-      const saved = d.exam
+      const saved = d?.exam || null
+      const savedName = saved?.courseName || customForm.courseName.trim()
       if (quizRequired) {
-        setCustomExamsWhenLocked(d.customExams || [])
+        setCustomExamsWhenLocked(safeArray(d.customExams))
       } else {
         setExams((prev) => {
           const officialOnly = prev.filter((item) => !item.isCustom)
-          const nextList = [...officialOnly, ...(d.customExams || [saved])]
+          const nextCustom = Array.isArray(d.customExams) ? d.customExams : (saved ? [saved] : [])
+          const nextList = [...officialOnly, ...nextCustom]
           syncExamsCache(nextList)
           return nextList
         })
       }
       setShowCustomModal(false)
-      toast.success(customForm.id ? `已更新《${saved.courseName}》考试安排` : `已添加自主考试《${saved.courseName}》`)
+      toast.success(customForm.id ? `已更新《${savedName}》考试安排` : `已添加自主考试《${savedName}》`)
     } catch (err) {
       toast.error(err.message || '保存自主考试失败')
     } finally {

@@ -2,12 +2,17 @@ import React, { useState, useEffect, useCallback, useRef } from 'react'
 import {
   apiFetch,
   bindDshClientContext,
+  clearAllUserLocalState,
   clearAuthTokenCache,
+  getActiveStoredUser,
   getServiceUrl,
   hasHostAuthChannel,
   initBackendConfig,
   isTauriRuntime,
+  safeReadJson,
   SCU_CACHE,
+  SCU_CUSTOM_SCHEDULE_STORE,
+  setActiveStoredUser,
 } from './api.js'
 import { SCU_CSS_TEXT } from './styles.js'
 import { ErrorBoundary, ToastProvider } from './components/UiPrimitives.jsx'
@@ -85,7 +90,19 @@ function loadAutoCheckUpdate() {
   }
 }
 
+const RETRY_DELAYS_MS = [250, 500, 1000, 1800, 3000, 4000]
+
+function hasLocalAcademicSnapshot() {
+  return Boolean(
+    SCU_CACHE.get('schedule')?.data?.courses?.length ||
+      SCU_CACHE.get('grades')?.data?.grades?.length ||
+      SCU_CACHE.get('exams')?.data?.exams?.length ||
+      SCU_CACHE.get('studyPlan')?.data
+  )
+}
+
 function ScuWorkspace({ themeMode = 'auto', onCycleTheme }) {
+  const [hasSnapshot, setHasSnapshot] = useState(() => hasLocalAcademicSnapshot())
   const [activeTab, setActiveTab] = useState('schedule')
   // 惰性挂载 + Keep-Alive 保活已访问的只读/计算视图，切换 Tab 0ms 瞬开不重建 DOM
   const [visitedTabs, setVisitedTabs] = useState(() => ({ schedule: true }))
@@ -104,6 +121,8 @@ function ScuWorkspace({ themeMode = 'auto', onCycleTheme }) {
   const [checkingUpdate, setCheckingUpdate] = useState(false)
 
   const retryTimerRef = useRef(null)
+  const probeTimerRef = useRef(null)
+  const probeAttemptRef = useRef(0)
   const mountedRef = useRef(true)
   const autoCheckedOnceRef = useRef(false)
 
@@ -115,6 +134,10 @@ function ScuWorkspace({ themeMode = 'auto', onCycleTheme }) {
         clearTimeout(retryTimerRef.current)
         retryTimerRef.current = null
       }
+      if (probeTimerRef.current) {
+        clearTimeout(probeTimerRef.current)
+        probeTimerRef.current = null
+      }
     }
   }, [])
 
@@ -124,6 +147,7 @@ function ScuWorkspace({ themeMode = 'auto', onCycleTheme }) {
       retryTimerRef.current = null
     }
 
+    const canHandshake = isTauriRuntime() || hasHostAuthChannel()
     try {
       await initBackendConfig().catch(() => null)
       // apiFetch('/api/status') 会先通过受信宿主信道申请绑定令牌并自动唤醒后端，timeoutMs 仅在唤醒完成后的实际请求阶段计时
@@ -132,11 +156,36 @@ function ScuWorkspace({ themeMode = 'auto', onCycleTheme }) {
       if (!mountedRef.current) return
 
       if (healthResp?.ok) {
-        setServiceHealth(await healthResp.json().catch(() => null))
+        setServiceHealth(await safeReadJson(healthResp, null))
       }
       if (statusResp.ok) {
-        const d = await statusResp.json()
+        const d = await safeReadJson(statusResp, {})
         if (!mountedRef.current) return
+        // 冷启动过渡期后端可能先于宿主令牌就绪返回 authenticated: false，此时应自动退避重握手而非锁死错误页
+        if (d.authenticated === false && canHandshake && retry < RETRY_DELAYS_MS.length) {
+          clearAuthTokenCache()
+          setServiceReachable(true)
+          setIsStartingService(true)
+          setAuthHandshakeMissing(false)
+          retryTimerRef.current = setTimeout(() => {
+            checkStatus(retry + 1, { silent })
+          }, RETRY_DELAYS_MS[retry] || 1500)
+          return
+        }
+
+        const nextUser = String(d.username || '').trim()
+        const prevUser = getActiveStoredUser()
+        if (d.authenticated !== false && nextUser) {
+          if (prevUser && prevUser !== nextUser) {
+            clearAllUserLocalState()
+            setHasSnapshot(false)
+            setSessionEpoch((n) => n + 1)
+            setVisitedTabs({ schedule: true })
+          }
+          setActiveStoredUser(nextUser)
+        }
+
+        probeAttemptRef.current = 0
         setServiceReachable(true)
         setAuthHandshakeMissing(d.authenticated === false)
         setStatusDetail(d)
@@ -153,11 +202,11 @@ function ScuWorkspace({ themeMode = 'auto', onCycleTheme }) {
     } catch {}
 
     if (!mountedRef.current) return
-    if (retry < 6) {
+    if (retry < RETRY_DELAYS_MS.length) {
       setIsStartingService(true)
       retryTimerRef.current = setTimeout(() => {
         checkStatus(retry + 1, { silent })
-      }, 700)
+      }, RETRY_DELAYS_MS[retry] || 1500)
     } else {
       setServiceReachable(false)
       setIsStartingService(false)
@@ -169,23 +218,47 @@ function ScuWorkspace({ themeMode = 'auto', onCycleTheme }) {
     checkStatus(0)
   }, [checkStatus])
 
-  // 若本地服务暂未连接，定期轻量化探测并在服务就绪后自动恢复
+  // 若本地服务暂未连接或握手未就绪，按指数退避 (4s -> 8s -> 16s -> 30s) 轻量化探测，窗口聚焦时立即探测
   useEffect(() => {
-    if (!statusChecked || serviceReachable) return
-    const timer = setInterval(() => {
+    if (!statusChecked || (serviceReachable && !authHandshakeMissing)) return
+    let cancelled = false
+    const scheduleNext = () => {
+      if (cancelled) return
+      const delay = Math.min(30000, 4000 * Math.pow(2, Math.min(probeAttemptRef.current, 3)))
+      probeTimerRef.current = setTimeout(async () => {
+        if (cancelled) return
+        if (document.visibilityState === 'visible') {
+          probeAttemptRef.current += 1
+          await checkStatus(RETRY_DELAYS_MS.length, { silent: true })
+        }
+        scheduleNext()
+      }, delay)
+    }
+    const handleFocus = () => {
       if (document.visibilityState === 'visible') {
-        checkStatus(6)
+        probeAttemptRef.current = 0
+        if (probeTimerRef.current) clearTimeout(probeTimerRef.current)
+        checkStatus(0, { silent: true }).finally(scheduleNext)
       }
-    }, 4000)
-    return () => clearInterval(timer)
-  }, [statusChecked, serviceReachable, checkStatus])
+    }
+    scheduleNext()
+    window.addEventListener('focus', handleFocus)
+    return () => {
+      cancelled = true
+      window.removeEventListener('focus', handleFocus)
+      if (probeTimerRef.current) {
+        clearTimeout(probeTimerRef.current)
+        probeTimerRef.current = null
+      }
+    }
+  }, [statusChecked, serviceReachable, authHandshakeMissing, checkStatus])
 
   const checkForUpdates = useCallback(async (force = false) => {
     setCheckingUpdate(true)
     try {
       const resp = await apiFetch(`/api/system/check-update${force ? '?refresh=true' : ''}`, { timeoutMs: 8000 })
       if (!resp.ok) return null
-      const d = await resp.json()
+      const d = await safeReadJson(resp, null)
       if (!mountedRef.current) return d
       setUpdateInfo(d)
       return d
@@ -239,8 +312,9 @@ function ScuWorkspace({ themeMode = 'auto', onCycleTheme }) {
   }, [switchTab])
 
   const handleLogoutSuccess = useCallback(() => {
-    SCU_CACHE.clearAll()
+    clearAllUserLocalState()
     clearAuthTokenCache()
+    setHasSnapshot(false)
     setIsLoggedIn(false)
     setHasCreds(false)
     setStudentName('')
@@ -259,18 +333,29 @@ function ScuWorkspace({ themeMode = 'auto', onCycleTheme }) {
         : null
     )
     setActiveTab('settings')
-    checkStatus(6, { silent: true })
+    checkStatus(RETRY_DELAYS_MS.length, { silent: true })
   }, [checkStatus])
 
   const handleLoginSuccess = useCallback(
-    (name) => {
+    (name, username) => {
+      const nextUser = String(username || '').trim()
+      const prevUser = getActiveStoredUser()
+      if (!prevUser || !nextUser || prevUser !== nextUser) {
+        clearAllUserLocalState()
+        setHasSnapshot(false)
+      } else {
+        // 同账号凭据刷新：仅清学术缓存快照，保留自定义排课与待办
+        SCU_CACHE.clearAll()
+        setHasSnapshot(false)
+      }
+      if (nextUser) setActiveStoredUser(nextUser)
       setIsLoggedIn(true)
       setHasCreds(true)
       setStudentName(name || '')
       setVisitedTabs({ schedule: true })
       setSessionEpoch((n) => n + 1)
       setActiveTab('schedule')
-      checkStatus(6, { silent: true })
+      checkStatus(RETRY_DELAYS_MS.length, { silent: true })
     },
     [checkStatus]
   )
@@ -381,11 +466,11 @@ function ScuWorkspace({ themeMode = 'auto', onCycleTheme }) {
         </div>
       </header>
 
-      {!statusChecked ? (
+      {!statusChecked && !hasSnapshot ? (
         <div className="scu-card" style={{ textAlign: 'center', padding: '52px 20px', color: 'var(--scu-text-sub)' }}>
           正在连接本地服务...
         </div>
-      ) : !serviceReachable ? (
+      ) : !serviceReachable && statusChecked && !hasSnapshot ? (
         <div className="scu-card" style={{ maxWidth: 520, margin: '24px auto', textAlign: 'center', padding: '30px 24px' }}>
           <div style={{ fontSize: 16, fontWeight: 600, marginBottom: 8 }}>无法连接到本地教务服务</div>
           <div style={{ fontSize: 13, color: 'var(--scu-text-sub)', lineHeight: 1.7, marginBottom: 18 }}>
@@ -403,7 +488,7 @@ function ScuWorkspace({ themeMode = 'auto', onCycleTheme }) {
             重新检测连接
           </button>
         </div>
-      ) : authHandshakeMissing ? (
+      ) : authHandshakeMissing && statusChecked && !hasSnapshot ? (
         <div className="scu-card" style={{ maxWidth: 520, margin: '24px auto', textAlign: 'center', padding: '30px 24px' }}>
           <div style={{ fontSize: 16, fontWeight: 600, marginBottom: 8 }}>
             {isTauri ? '桌面端客户端安全握手未完成' : '需要重启 DeepSeek Harness 完成安全握手'}
@@ -442,30 +527,59 @@ function ScuWorkspace({ themeMode = 'auto', onCycleTheme }) {
         </ErrorBoundary>
       ) : (
         <main key={sessionEpoch}>
+          {(!statusChecked || !serviceReachable || authHandshakeMissing) && (
+            <div className="scu-alert scu-alert--warn" style={{ fontSize: 12.5, padding: '8px 12px' }}>
+              <span>
+                {!statusChecked || isStartingService
+                  ? '本地教务服务唤醒中，已优先展示本地离线快照...'
+                  : authHandshakeMissing
+                    ? '安全握手尚未完成，当前展示本地离线快照；若持续出现请重启宿主窗口。'
+                    : `本地服务 (${currentServiceHost}) 暂未连接，当前展示本地离线快照。`}
+              </span>
+              <button type="button" className="scu-btn scu-btn--sm" onClick={() => checkStatus(0)}>
+                重新连接
+              </button>
+            </div>
+          )}
           {visitedTabs.schedule && (
             <div style={{ display: activeTab === 'schedule' ? 'block' : 'none' }}>
-              <ErrorBoundary resetKey={`${sessionEpoch}-schedule`} title="课表模块渲染异常">
+              <ErrorBoundary
+                resetKey={`${sessionEpoch}-schedule`}
+                cacheKey="schedule"
+                onHardReset={() => {
+                  SCU_CUSTOM_SCHEDULE_STORE.clear()
+                  try { localStorage.removeItem('scu_course_todos') } catch {}
+                }}
+                title="课表模块渲染异常"
+              >
                 <ScheduleView isActive={activeTab === 'schedule'} onRequireLogin={() => setActiveTab('settings')} />
               </ErrorBoundary>
             </div>
           )}
           {visitedTabs.grades && (
             <div style={{ display: activeTab === 'grades' ? 'block' : 'none' }}>
-              <ErrorBoundary resetKey={`${sessionEpoch}-grades`} title="成绩模块渲染异常">
+              <ErrorBoundary resetKey={`${sessionEpoch}-grades`} cacheKey="grades" title="成绩模块渲染异常">
                 <GradesView onRequireLogin={() => setActiveTab('settings')} />
               </ErrorBoundary>
             </div>
           )}
           {visitedTabs.studyPlan && (
             <div style={{ display: activeTab === 'studyPlan' ? 'block' : 'none' }}>
-              <ErrorBoundary resetKey={`${sessionEpoch}-studyPlan`} title="培养方案模块渲染异常">
+              <ErrorBoundary
+                resetKey={`${sessionEpoch}-studyPlan`}
+                cacheKey="studyPlan"
+                onHardReset={() => {
+                  try { localStorage.removeItem('scu_study_plan_dismissed_v1') } catch {}
+                }}
+                title="培养方案模块渲染异常"
+              >
                 <StudyPlanView onRequireLogin={() => setActiveTab('settings')} />
               </ErrorBoundary>
             </div>
           )}
           {visitedTabs.exams && (
             <div style={{ display: activeTab === 'exams' ? 'block' : 'none' }}>
-              <ErrorBoundary resetKey={`${sessionEpoch}-exams`} title="考试模块渲染异常">
+              <ErrorBoundary resetKey={`${sessionEpoch}-exams`} cacheKey="exams" title="考试模块渲染异常">
                 <ExamsView onRequireLogin={() => setActiveTab('settings')} />
               </ErrorBoundary>
             </div>
@@ -479,7 +593,15 @@ function ScuWorkspace({ themeMode = 'auto', onCycleTheme }) {
           )}
           {visitedTabs.services && (
             <div style={{ display: activeTab === 'services' ? 'block' : 'none' }}>
-              <ErrorBoundary resetKey={`${sessionEpoch}-services`} title="微服务模块渲染异常">
+              <ErrorBoundary
+                resetKey={`${sessionEpoch}-services`}
+                onHardReset={() => {
+                  ;['electricity', 'wfw_card', 'wfw_card_book', 'wfw_network', 'wfw_bus', 'wfw_apps'].forEach((k) =>
+                    SCU_CACHE.remove(k)
+                  )
+                }}
+                title="微服务模块渲染异常"
+              >
                 <ServicesView onRequireLogin={() => setActiveTab('settings')} />
               </ErrorBoundary>
             </div>
@@ -527,7 +649,7 @@ export function ScuMainView() {
       data-scu-runtime={isDshEnv ? 'dsh' : 'standalone'}
     >
       <style>{SCU_CSS_TEXT}</style>
-      <ErrorBoundary title="川大教务工作台发生异常">
+      <ErrorBoundary title="川大教务工作台发生异常" onHardReset={clearAllUserLocalState}>
         <ToastProvider>
           <ScuWorkspace themeMode={themeMode} onCycleTheme={handleCycleTheme} />
         </ToastProvider>

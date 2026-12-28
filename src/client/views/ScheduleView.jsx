@@ -1,11 +1,12 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react'
-import { apiFetch, SCU_CACHE, SCU_TODO_STORE, SCU_CUSTOM_SCHEDULE_STORE } from '../api.js'
+import { apiFetch, safeReadJson, SCU_CACHE, SCU_TODO_STORE, SCU_CUSTOM_SCHEDULE_STORE } from '../api.js'
 import {
   getCourseUniqueKey,
   parseWeekDescription,
   calculateCurrentAcademicWeek,
   getCoursePalette,
   getOfficialScuTimetable,
+  safeArray,
   DAY_NAMES,
 } from '../utils.js'
 import {
@@ -128,10 +129,10 @@ export function ScheduleView({ isActive = true, onRequireLogin }) {
   const cachedSchedule = useMemo(() => SCU_CACHE.get('schedule'), [])
   const initialFirstMonday = cachedSchedule?.data?.firstMondayDate || '2026-08-31'
 
-  const [loading, setLoading] = useState(!cachedSchedule?.data?.courses)
+  const [loading, setLoading] = useState(!Array.isArray(cachedSchedule?.data?.courses))
   const [refreshing, setRefreshing] = useState(false)
   const [error, setError] = useState('')
-  const [rawCourses, setRawCourses] = useState(() => cachedSchedule?.data?.courses || [])
+  const [rawCourses, setRawCourses] = useState(() => safeArray(cachedSchedule?.data?.courses))
   const [customStore, setCustomStore] = useState(() => SCU_CUSTOM_SCHEDULE_STORE.load())
   const [meta, setMeta] = useState(() => ({
     semesterName: cachedSchedule?.data?.semesterName || '当前学期',
@@ -179,26 +180,43 @@ export function ScheduleView({ isActive = true, onRequireLogin }) {
   })
 
   const todayDay = new Date().getDay() || 7
+  const todoWriteEpochRef = useRef(0)
 
-  // 每分钟刷新一次当前时刻，保持“正在上课 / 下一节”高光准确
+  // 仅在视图激活且窗口可见时每分钟刷新当前时刻，激活瞬间立即校准一次
   useEffect(() => {
-    const timer = setInterval(() => setNowMins(getCurrentMinutes()), 60000)
+    if (!isActive) return undefined
+    setNowMins(getCurrentMinutes())
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        setNowMins(getCurrentMinutes())
+      }
+    }, 60000)
     return () => clearInterval(timer)
-  }, [])
+  }, [isActive])
 
   const fetchSchedule = useCallback(
     async (silent = false, force = false) => {
       if (force) setRefreshing(true)
       else if (!silent) setLoading(true)
       setError('')
+      const reqEpoch = SCU_CACHE.getEpoch()
       try {
         const resp = await apiFetch(`/api/schedule${force ? '?refresh=true' : ''}`)
-        if (resp.status === 401) return onRequireLogin()
-        const d = await resp.json()
+        const d = await safeReadJson(resp, {})
+        if (reqEpoch !== SCU_CACHE.getEpoch()) return
+        if (resp.status === 401) {
+          const cached = SCU_CACHE.get('schedule')
+          if (silent && Array.isArray(cached?.data?.courses)) {
+            setRawCourses(safeArray(cached.data.courses))
+            setCacheNotice(`会话待续期 · 离线快照 ${cached.updatedAt}`)
+            return
+          }
+          return onRequireLogin()
+        }
         if (!resp.ok) throw new Error(d.detail || '获取课表失败')
 
         const nextFirstMonday = d.firstMondayDate || '2026-08-31'
-        setRawCourses(d.courses || [])
+        setRawCourses(safeArray(d.courses))
         setMeta({
           semesterName: d.semesterName || '当前学期',
           firstMondayDate: nextFirstMonday,
@@ -214,13 +232,13 @@ export function ScheduleView({ isActive = true, onRequireLogin }) {
           setSelectedWeek(String(computedWeek))
         }
 
-        SCU_CACHE.set('schedule', d)
+        SCU_CACHE.set('schedule', d, reqEpoch)
         setCacheNotice('')
         if (force) toast.success('课表已同步最新数据')
       } catch (e) {
         const cached = SCU_CACHE.get('schedule')
         if (cached?.data?.courses) {
-          setRawCourses(cached.data.courses)
+          setRawCourses(safeArray(cached.data.courses))
           setCacheNotice(`离线快照 · ${cached.updatedAt}`)
           if (force) toast.warning('网络同步失败，已保留本地缓存快照')
         } else {
@@ -240,28 +258,35 @@ export function ScheduleView({ isActive = true, onRequireLogin }) {
     } else {
       fetchSchedule(false, false)
     }
-    SCU_TODO_STORE.load().then(setTodos)
+    const loadEpoch = todoWriteEpochRef.current
+    SCU_TODO_STORE.load()
+      .then((list) => {
+        if (loadEpoch === todoWriteEpochRef.current) setTodos(safeArray(list))
+      })
+      .catch(() => {})
     setCustomStore(SCU_CUSTOM_SCHEDULE_STORE.load())
   }, [fetchSchedule, cachedSchedule])
 
-  // 当切回课表、窗口重获焦点或 Agent 工具更新待办后，静默拉取最新待办实现零刷新联动
+  // 仅在视图激活时监听窗口聚焦与待办变更事件，配合代次守卫防止旧 load 覆盖新写入
   useEffect(() => {
+    if (!isActive) return undefined
     const syncTodos = () => {
-      SCU_TODO_STORE.load().then(setTodos).catch(() => {})
+      if (document.visibilityState !== 'visible') return
+      const reqEpoch = todoWriteEpochRef.current
+      SCU_TODO_STORE.load()
+        .then((list) => {
+          if (reqEpoch === todoWriteEpochRef.current) setTodos(safeArray(list))
+        })
+        .catch(() => {})
     }
-    if (isActive) {
-      syncTodos()
-    }
-    const handleVisibility = () => {
-      if (document.visibilityState === 'visible') syncTodos()
-    }
+    syncTodos()
     window.addEventListener('focus', syncTodos)
     window.addEventListener('scu-todos-updated', syncTodos)
-    document.addEventListener('visibilitychange', handleVisibility)
+    document.addEventListener('visibilitychange', syncTodos)
     return () => {
       window.removeEventListener('focus', syncTodos)
       window.removeEventListener('scu-todos-updated', syncTodos)
-      document.removeEventListener('visibilitychange', handleVisibility)
+      document.removeEventListener('visibilitychange', syncTodos)
     }
   }, [isActive])
 
@@ -401,6 +426,7 @@ export function ScheduleView({ isActive = true, onRequireLogin }) {
 
   const handleAddTodo = async (courseName, title) => {
     if (!title?.trim() || !courseName) return
+    todoWriteEpochRef.current += 1
     const next = [
       {
         id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
@@ -409,24 +435,38 @@ export function ScheduleView({ isActive = true, onRequireLogin }) {
         completed: false,
         createdAt: new Date().toLocaleDateString('zh-CN', { month: '2-digit', day: '2-digit' }),
       },
-      ...todos,
+      ...safeArray(todos),
     ]
     setTodos(next)
-    await SCU_TODO_STORE.save(next)
-    toast.success('已添加随堂待办')
+    try {
+      await SCU_TODO_STORE.save(next)
+      toast.success('已添加随堂待办')
+    } catch (e) {
+      toast.warning(`已暂存本地，服务端同步失败：${e?.message || '请稍后重试'}`)
+    }
   }
 
   const handleToggleTodo = async (id) => {
-    const next = todos.map((t) => (t.id === id ? { ...t, completed: !t.completed } : t))
+    todoWriteEpochRef.current += 1
+    const next = safeArray(todos).map((t) => (t.id === id ? { ...t, completed: !t.completed } : t))
     setTodos(next)
-    await SCU_TODO_STORE.save(next)
+    try {
+      await SCU_TODO_STORE.save(next)
+    } catch (e) {
+      toast.warning(`状态同步失败：${e?.message || '请稍后重试'}`)
+    }
   }
 
   const handleDeleteTodo = async (id) => {
-    const next = todos.filter((t) => t.id !== id)
+    todoWriteEpochRef.current += 1
+    const next = safeArray(todos).filter((t) => t.id !== id)
     setTodos(next)
-    await SCU_TODO_STORE.save(next)
-    toast.info('已移除该条待办')
+    try {
+      await SCU_TODO_STORE.save(next)
+      toast.info('已移除该条待办')
+    } catch (e) {
+      toast.warning(`删除同步失败：${e?.message || '请稍后重试'}`)
+    }
   }
 
   const openEditModal = (course) => {
@@ -465,20 +505,26 @@ export function ScheduleView({ isActive = true, onRequireLogin }) {
         ]
       : []
 
-    if (course.isCustom) {
-      store.customCourses = store.customCourses.map((cc) =>
-        cc.id === course.id ? { ...cc, classroom: classroom.trim(), campus, userNote: note.trim(), schedules: newSchedules } : cc
-      )
-    } else {
-      store.overrides[getCourseUniqueKey(course)] = {
-        classroom: classroom.trim(),
-        campus,
-        userNote: note.trim(),
-        schedules: newSchedules,
-      }
-    }
-    SCU_CUSTOM_SCHEDULE_STORE.save(store)
-    setCustomStore(store)
+    const nextStore = course.isCustom
+      ? {
+          overrides: { ...store.overrides },
+          customCourses: store.customCourses.map((cc) =>
+            cc.id === course.id ? { ...cc, classroom: classroom.trim(), campus, userNote: note.trim(), schedules: newSchedules } : cc
+          ),
+        }
+      : {
+          overrides: {
+            ...store.overrides,
+            [getCourseUniqueKey(course)]: {
+              classroom: classroom.trim(),
+              campus,
+              userNote: note.trim(),
+              schedules: newSchedules,
+            },
+          },
+          customCourses: [...store.customCourses],
+        }
+    setCustomStore(SCU_CUSTOM_SCHEDULE_STORE.save(nextStore))
     setEditModal(null)
     setActiveItem(null)
     toast.success(`已保存《${course.name}》的排课调整`)
@@ -486,9 +532,13 @@ export function ScheduleView({ isActive = true, onRequireLogin }) {
 
   const resetEdit = (course) => {
     const store = SCU_CUSTOM_SCHEDULE_STORE.load()
-    delete store.overrides[getCourseUniqueKey(course)]
-    SCU_CUSTOM_SCHEDULE_STORE.save(store)
-    setCustomStore(store)
+    const nextOverrides = { ...store.overrides }
+    delete nextOverrides[getCourseUniqueKey(course)]
+    const nextStore = {
+      overrides: nextOverrides,
+      customCourses: [...store.customCourses],
+    }
+    setCustomStore(SCU_CUSTOM_SCHEDULE_STORE.save(nextStore))
     setEditModal(null)
     setActiveItem(null)
     toast.success(`已还原《${course.name}》的教务官方排课`)
@@ -528,9 +578,11 @@ export function ScheduleView({ isActive = true, onRequireLogin }) {
           ]
         : [],
     }
-    store.customCourses = [newCourse, ...(store.customCourses || [])]
-    SCU_CUSTOM_SCHEDULE_STORE.save(store)
-    setCustomStore(store)
+    const nextStore = {
+      overrides: { ...store.overrides },
+      customCourses: [newCourse, ...safeArray(store.customCourses)],
+    }
+    setCustomStore(SCU_CUSTOM_SCHEDULE_STORE.save(nextStore))
     setShowAddModal(false)
     setAddForm({ ...addForm, name: '', teacher: '', classroom: '', note: '' })
     toast.success(`已新增自定义日程《${newCourse.name}》`)
@@ -538,14 +590,16 @@ export function ScheduleView({ isActive = true, onRequireLogin }) {
 
   const deleteCustomCourse = (course) => {
     const store = SCU_CUSTOM_SCHEDULE_STORE.load()
-    store.customCourses = (store.customCourses || []).filter((cc) => cc.id !== course.id)
-    SCU_CUSTOM_SCHEDULE_STORE.save(store)
-    setCustomStore(store)
+    const nextStore = {
+      overrides: { ...store.overrides },
+      customCourses: safeArray(store.customCourses).filter((cc) => cc.id !== course.id),
+    }
+    setCustomStore(SCU_CUSTOM_SCHEDULE_STORE.save(nextStore))
     setActiveItem(null)
     toast.success(`已删除自定义日程《${course.name}》`)
   }
 
-  const uncompletedTodos = todos.filter((t) => !t.completed).length
+  const uncompletedTodos = safeArray(todos).filter((t) => !t?.completed).length
   const customOverrideCount = Object.keys(customStore.overrides || {}).length
   const customCourseCount = (customStore.customCourses || []).length
   const cachedExamCount = useMemo(() => {

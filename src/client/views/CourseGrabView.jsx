@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react'
-import { apiFetch, getAuthTicket, getServiceUrl } from '../api.js'
+import { apiFetch, getAuthTicket, getServiceUrl, safeReadJson } from '../api.js'
 import {
   SearchIcon,
   PlusIcon,
@@ -153,6 +153,11 @@ export function CourseGrabView({ onRequireLogin }) {
   const lastLogIdRef = useRef(0)
   const isRunningRef = useRef(false)
   const prevSuccessCountRef = useRef(0)
+  const selectedReqSeqRef = useRef(0)
+  const searchReqSeqRef = useRef(0)
+  const reorderingRef = useRef(false)
+  const queueInFlightRef = useRef(false)
+  const queueBackoffRef = useRef(0)
 
   useEffect(() => {
     isRunningRef.current = isRunning
@@ -160,6 +165,7 @@ export function CourseGrabView({ onRequireLogin }) {
 
   const fetchSelectedSchedule = useCallback(
     async (sourceOverride, phaseOverride, silent = false) => {
+      const seq = ++selectedReqSeqRef.current
       const src = sourceOverride || scheduleSource
       const ph = phaseOverride || selectedPhase
       if (!silent) setSelectedLoading(true)
@@ -168,8 +174,10 @@ export function CourseGrabView({ onRequireLogin }) {
         const resp = await apiFetch(
           `/api/grab/selected?phase=${encodeURIComponent(ph)}&source=${encodeURIComponent(src)}`
         )
+        if (seq !== selectedReqSeqRef.current) return
         if (resp.status === 401) return onRequireLogin()
-        const d = await resp.json().catch(() => ({}))
+        const d = await safeReadJson(resp, {})
+        if (seq !== selectedReqSeqRef.current) return
         if (!resp.ok) throw new Error(d.detail || d.message || '获取选课结果失败')
         setSelectedData({
           courses: Array.isArray(d.courses) ? d.courses : [],
@@ -178,26 +186,33 @@ export function CourseGrabView({ onRequireLogin }) {
           totalCredits: d.totalCredits ?? 0,
         })
       } catch (e) {
-        setSelectedError(e.message || '获取选课结果失败')
+        if (seq === selectedReqSeqRef.current) {
+          setSelectedError(e.message || '获取选课结果失败')
+        }
       } finally {
-        if (!silent) setSelectedLoading(false)
+        if (!silent && seq === selectedReqSeqRef.current) setSelectedLoading(false)
       }
     },
     [scheduleSource, selectedPhase, onRequireLogin]
   )
 
   const refreshQueueAndStatus = useCallback(async () => {
+    if (queueInFlightRef.current) return false
+    queueInFlightRef.current = true
+    let okAny = false
     try {
       const [tResp, sResp] = await Promise.all([
         apiFetch('/api/grab/tasks').catch(() => null),
         apiFetch('/api/grab/status').catch(() => null),
       ])
       if (tResp?.ok) {
-        const td = await tResp.json()
-        if (Array.isArray(td.tasks)) setTasks(td.tasks)
+        okAny = true
+        const td = await safeReadJson(tResp, {})
+        if (Array.isArray(td.tasks) && !reorderingRef.current) setTasks(td.tasks)
       }
       if (sResp?.ok) {
-        const sd = await sResp.json()
+        okAny = true
+        const sd = await safeReadJson(sResp, {})
         const running = Boolean(sd.isRunning ?? sd.is_running)
         setIsRunning(running)
         const nextSuccess = sd.successCount ?? sd.success_count ?? 0
@@ -228,6 +243,11 @@ export function CourseGrabView({ onRequireLogin }) {
         }
       }
     } catch {}
+    finally {
+      queueInFlightRef.current = false
+      queueBackoffRef.current = okAny ? 0 : Math.min(queueBackoffRef.current + 1, 5)
+    }
+    return okAny
   }, [fetchSelectedSchedule])
 
   useEffect(() => {
@@ -241,7 +261,7 @@ export function CourseGrabView({ onRequireLogin }) {
       if (cancelled) return
       let initPhase = 'free'
       if (pResp?.ok) {
-        const pd = await pResp.json()
+        const pd = await safeReadJson(pResp, {})
         if (Array.isArray(pd.phases) && pd.phases.length) setPhases(pd.phases)
         if (pd.currentPhase || pd.current_phase) {
           initPhase = pd.currentPhase || pd.current_phase
@@ -250,7 +270,7 @@ export function CourseGrabView({ onRequireLogin }) {
       }
       let loadedMajorId = ''
       if (cResp?.ok) {
-        const cd = await cResp.json()
+        const cd = await safeReadJson(cResp, {})
         if (cd.sleepTime !== undefined) setSleepTime(cd.sleepTime)
         if (cd.sleepJitter !== undefined) setSleepJitter(cd.sleepJitter)
         if (cd.maxFailures !== undefined) setMaxFailures(cd.maxFailures)
@@ -262,7 +282,7 @@ export function CourseGrabView({ onRequireLogin }) {
       }
       if (!loadedMajorId) {
         apiFetch('/api/grab/major-id')
-          .then((r) => (r.ok ? r.json() : null))
+          .then((r) => (r.ok ? safeReadJson(r, null) : null))
           .then((md) => {
             if (!cancelled && md?.majorId) {
               setMajorId(String(md.majorId))
@@ -271,7 +291,7 @@ export function CourseGrabView({ onRequireLogin }) {
           .catch(() => {})
       }
       if (schResp?.ok) {
-        const sd = await schResp.json()
+        const sd = await safeReadJson(schResp, {})
         if (sd.isWaiting || sd.isScheduled || sd.hasScheduled) {
           setIsScheduled(true)
           if (sd.scheduledTime) setScheduledTime(sd.scheduledTime)
@@ -286,21 +306,37 @@ export function CourseGrabView({ onRequireLogin }) {
     return () => { cancelled = true }
   }, [refreshQueueAndStatus]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  // 优先使用短时效 SSE Ticket 建立日志流，异常时平滑降级为增量轮询
+  // 优先使用短时效 SSE Ticket 建立日志流；异常时指数退避降级轮询并定期自动尝试回升 SSE
   useEffect(() => {
     let es = null
     let pollTimer = null
     let unmounted = false
+    let pollFailures = 0
+    let pollSuccessTicks = 0
+
+    const stopFallbackPoll = () => {
+      if (pollTimer) {
+        clearTimeout(pollTimer)
+        pollTimer = null
+      }
+    }
 
     const scheduleFallbackPoll = () => {
       if (unmounted) return
+      stopFallbackPoll()
       setStreamMode('poll')
       const tick = async () => {
         if (unmounted) return
+        if (document.visibilityState === 'hidden' && !isRunningRef.current) {
+          pollTimer = setTimeout(tick, 10000)
+          return
+        }
+        let ok = false
         try {
           const r = await apiFetch(`/api/grab/logs?since_id=${lastLogIdRef.current}`)
           if (r.ok) {
-            const d = await r.json()
+            ok = true
+            const d = await safeReadJson(r, {})
             if (Array.isArray(d.logs) && d.logs.length > 0) {
               setLogs((prev) => {
                 const existingIds = new Set(prev.map((x) => x.id).filter(Boolean))
@@ -312,11 +348,29 @@ export function CourseGrabView({ onRequireLogin }) {
             }
           }
         } catch {}
-        if (!unmounted) {
-          pollTimer = setTimeout(tick, isRunningRef.current ? 1500 : 4500)
+        if (unmounted) return
+        if (ok) {
+          pollFailures = 0
+          pollSuccessTicks += 1
+          // 连续稳定轮询后尝试平滑升级回 SSE 实时流
+          if (pollSuccessTicks >= 5 && typeof window !== 'undefined' && window.EventSource) {
+            pollSuccessTicks = 0
+            connectSse()
+            return
+          }
+        } else {
+          pollSuccessTicks = 0
+          pollFailures = Math.min(pollFailures + 1, 5)
         }
+        const baseDelay = document.visibilityState === 'hidden'
+          ? 10000
+          : isRunningRef.current
+            ? 1500
+            : 4500
+        const delay = ok ? baseDelay : Math.min(30000, Math.max(baseDelay, 2000 * Math.pow(2, pollFailures - 1)))
+        pollTimer = setTimeout(tick, delay)
       }
-      tick()
+      pollTimer = setTimeout(tick, 1200)
     }
 
     async function connectSse() {
@@ -331,10 +385,19 @@ export function CourseGrabView({ onRequireLogin }) {
           scheduleFallbackPoll()
           return
         }
-        const qs = ticket ? `?token=${encodeURIComponent(ticket)}` : ''
+        if (es) {
+          es.close()
+          es = null
+        }
+        const qs = `?token=${encodeURIComponent(ticket)}`
         es = new EventSource(`${getServiceUrl()}/api/grab/logs/stream${qs}`)
         es.onopen = () => {
-          if (!unmounted) setStreamMode('sse')
+          if (!unmounted) {
+            stopFallbackPoll()
+            pollFailures = 0
+            pollSuccessTicks = 0
+            setStreamMode('sse')
+          }
         }
         es.onmessage = (e) => {
           if (!e.data || unmounted) return
@@ -355,7 +418,7 @@ export function CourseGrabView({ onRequireLogin }) {
             es.close()
             es = null
           }
-          if (!pollTimer) scheduleFallbackPoll()
+          if (!unmounted && !pollTimer) scheduleFallbackPoll()
         }
       } catch {
         scheduleFallbackPoll()
@@ -367,17 +430,50 @@ export function CourseGrabView({ onRequireLogin }) {
     return () => {
       unmounted = true
       if (es) es.close()
-      if (pollTimer) clearTimeout(pollTimer)
+      stopFallbackPoll()
     }
   }, [])
 
-  // 状态与队列同步定时器（根据运行状态动态调整刷新节奏）
+  // 状态与队列同步：串行互斥 + 失败指数退避（最大 30s）+ 窗口隐藏降频/挂起
   useEffect(() => {
-    const timer = setInterval(refreshQueueAndStatus, isRunning ? 2000 : 6000)
+    let cancelled = false
+    let timer = null
+
+    const scheduleNext = () => {
+      if (cancelled) return
+      const failures = queueBackoffRef.current
+      let delay
+      if (document.visibilityState === 'hidden') {
+        delay = isRunningRef.current ? 10000 : 30000
+      } else {
+        const base = isRunningRef.current ? 2000 : 6000
+        delay = failures > 0 ? Math.min(30000, 2000 * Math.pow(2, failures - 1)) : base
+      }
+      timer = setTimeout(async () => {
+        if (cancelled) return
+        if (document.visibilityState === 'visible' || isRunningRef.current) {
+          await refreshQueueAndStatus()
+        }
+        scheduleNext()
+      }, delay)
+    }
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        queueBackoffRef.current = 0
+        if (timer) clearTimeout(timer)
+        refreshQueueAndStatus().finally(scheduleNext)
+      }
+    }
+
+    scheduleNext()
     window.addEventListener('scu-grab-refresh', refreshQueueAndStatus)
+    document.addEventListener('visibilitychange', handleVisibility)
     return () => {
-      clearInterval(timer)
+      cancelled = true
+      if (timer) clearTimeout(timer)
       window.removeEventListener('scu-grab-refresh', refreshQueueAndStatus)
+      document.removeEventListener('visibilitychange', handleVisibility)
     }
   }, [isRunning, refreshQueueAndStatus])
 
@@ -444,21 +540,26 @@ export function CourseGrabView({ onRequireLogin }) {
       toast.warning('请输入课程名称或课程号')
       return
     }
+    const seq = ++searchReqSeqRef.current
     setSearching(true)
     setSearchMsg('')
     try {
       const resp = await apiFetch(`/api/grab/search?keyword=${encodeURIComponent(kw)}&phase=${encodeURIComponent(selectedPhase)}`)
+      if (seq !== searchReqSeqRef.current) return
       if (resp.status === 401) return onRequireLogin()
-      const d = await resp.json().catch(() => ({}))
+      const d = await safeReadJson(resp, {})
+      if (seq !== searchReqSeqRef.current) return
       if (!resp.ok) throw new Error(d.detail || d.message || '检索课程失败')
       const list = Array.isArray(d.courses) ? d.courses : []
       setSearchResults(list)
       if (!list.length) setSearchMsg('未匹配到符合条件的课程，可尝试更换选课批次或关键词')
     } catch (e) {
-      setSearchMsg(e.message)
-      toast.error(e.message || '检索课程失败')
+      if (seq === searchReqSeqRef.current) {
+        setSearchMsg(e.message)
+        toast.error(e.message || '检索课程失败')
+      }
     } finally {
-      setSearching(false)
+      if (seq === searchReqSeqRef.current) setSearching(false)
     }
   }
 
@@ -539,12 +640,20 @@ export function CourseGrabView({ onRequireLogin }) {
     if (target < 0 || target >= tasks.length) return
     const next = [...tasks]
     ;[next[idx], next[target]] = [next[target], next[idx]]
+    reorderingRef.current = true
     setTasks(next)
-    await apiFetch('/api/grab/tasks/reorder', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ orderedKcIds: next.map((t) => t.kcId) }),
-    }).catch(() => {})
+    try {
+      await apiFetch('/api/grab/tasks/reorder', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ orderedKcIds: next.map((t) => t.kcId) }),
+      })
+    } catch {}
+    finally {
+      setTimeout(() => {
+        reorderingRef.current = false
+      }, 400)
+    }
   }
 
   const handleClearTasks = async () => {
