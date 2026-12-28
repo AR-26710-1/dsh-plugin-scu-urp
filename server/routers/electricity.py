@@ -2,9 +2,10 @@
 宿舍电费领域路由：实时查询、历史趋势、校区/楼栋/单元字典、房间切换、在线充值与防注入支付中转页
 """
 import html
+import os
 import urllib.parse
 
-from fastapi import APIRouter, Body, HTTPException, Query
+from fastapi import APIRouter, Body, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
@@ -15,6 +16,47 @@ from ele_history import get_electricity_trend, record_snapshot
 router = APIRouter()
 
 ALLOWED_PAY_GATEWAY_HOST = "pay.scu.edu.cn"
+
+
+def _resolve_local_port(request=None) -> int:
+    """动态解析当前服务监听端口，彻底修复 SCU_PORT 非 48080 时电费收银台跳转断裂"""
+    if request is not None:
+        url_port = getattr(request.url, "port", None)
+        if isinstance(url_port, int) and 1 <= url_port <= 65535:
+            return url_port
+    raw = os.environ.get("SCU_PORT", "").strip()
+    if raw:
+        try:
+            p = int(raw)
+            if 1 <= p <= 65535:
+                return p
+        except ValueError:
+            pass
+    return 48080
+
+
+def _call_ele_with_reauth(fn):
+    """
+    统一电费子路由调用封装：
+    - 若首次调用后检测到 ele_client.is_logged_in 被置 False 或抛出认证失效异常，
+      自动触发一次 Single-Flight force_refresh=True 静默续期并重试
+    - 避免把上游超时/未认证裸抛成纯文本 500
+    """
+    state.ensure_electricity_authenticated()
+    try:
+        res = fn()
+        if not state.ele_client.is_logged_in:
+            state.ensure_electricity_authenticated(force_refresh=True)
+            res = fn()
+        return res
+    except HTTPException:
+        raise
+    except Exception as exc:
+        msg = str(exc)
+        if any(k in msg for k in ("会话", "过期", "登录", "未认证", "302", "401")):
+            state.ensure_electricity_authenticated(force_refresh=True)
+            return fn()
+        raise HTTPException(status_code=503, detail=f"电费系统调用异常: {msg}")
 
 
 def is_valid_scu_pay_url(pay_url: str) -> bool:
@@ -50,38 +92,41 @@ class ElectricityRechargeRequest(BaseModel):
 
 @router.get("/api/electricity/status")
 def get_electricity_status_api(refresh: bool = Query(default=False, description="是否跳过30秒缓存强制刷新")):
-    """获取当前宿舍的空调电费与照明电费数据 (支持30秒内存缓存，自动打点持久化)"""
+    """获取当前宿舍的空调电费与照明电费数据 (Single-Flight 30秒内存缓存，自动打点持久化)"""
     state.ensure_electricity_authenticated()
-    if not refresh:
-        cached = state.api_cache.get("electricity_status", ttl_seconds=30)
-        if cached is not None:
-            return cached
 
-    data = state.ele_client.query_electricity()
-    if not data.get("success"):
+    def _fetch_ele() -> dict:
+        data = state.ele_client.query_electricity()
+        if not data.get("success"):
+            try:
+                state.ensure_electricity_authenticated(force_refresh=True)
+                data = state.ele_client.query_electricity()
+            except HTTPException:
+                raise
+            except Exception:
+                pass
+        if not data.get("success"):
+            raise HTTPException(status_code=503, detail=data.get("message") or "获取电费信息失败")
         try:
-            state.ensure_electricity_authenticated(force_refresh=True)
-            data = state.ele_client.query_electricity()
-        except Exception:
-            pass
-    if not data.get("success"):
-        raise HTTPException(status_code=500, detail=data.get("message") or "获取电费信息失败")
+            air_b = data.get("air", {}).get("balance") if data.get("air") else None
+            light_b = data.get("light", {}).get("balance") if data.get("light") else None
+            record_snapshot(data.get("roomDisplay", ""), air_b, light_b, 0.5464)
+        except Exception as e:
+            print(f"[EleHistory] 自动记录快照异常: {e}")
+        return data
 
-    state.api_cache.set("electricity_status", data)
-
-    try:
-        air_b = data.get("air", {}).get("balance") if data.get("air") else None
-        light_b = data.get("light", {}).get("balance") if data.get("light") else None
-        record_snapshot(data.get("roomDisplay", ""), air_b, light_b, 0.5464)
-    except Exception as e:
-        print(f"[EleHistory] 自动记录快照异常: {e}")
-
-    return data
+    return state.api_cache.get_or_fetch(
+        "electricity_status",
+        ttl_seconds=30,
+        fetcher=_fetch_ele,
+        force_refresh=refresh,
+        cache_if=lambda d: isinstance(d, dict) and bool(d.get("success")),
+    )
 
 
 @router.get("/api/electricity/history")
-async def get_electricity_history_api(days: int = Query(default=14, description="查询近N天耗电历史")):
-    """获取宿舍电费历史抄表快照、每日耗电量变化与趋势分析数据（带文件指纹结果缓存）"""
+def get_electricity_history_api(days: int = Query(default=14, description="查询近N天耗电历史")):
+    """获取宿舍电费历史抄表快照、每日耗电量变化与趋势分析数据（同步路由避免事件循环锁争抢）"""
     try:
         return get_electricity_trend(days=max(3, min(90, days)))
     except Exception as e:
@@ -91,15 +136,13 @@ async def get_electricity_history_api(days: int = Query(default=14, description=
 @router.get("/api/electricity/campuses")
 def get_electricity_campuses():
     """获取电费系统的校区列表"""
-    state.ensure_electricity_authenticated()
-    return {"campuses": state.ele_client.get_campuses()}
+    return {"campuses": _call_ele_with_reauth(state.ele_client.get_campuses)}
 
 
 @router.get("/api/electricity/buildings")
 def get_electricity_buildings(schoolCode: str = Query(..., description="校区代码")):
     """根据校区代码获取楼栋列表"""
-    state.ensure_electricity_authenticated()
-    return {"buildings": state.ele_client.get_buildings(schoolCode)}
+    return {"buildings": _call_ele_with_reauth(lambda: state.ele_client.get_buildings(schoolCode))}
 
 
 @router.get("/api/electricity/units")
@@ -108,29 +151,27 @@ def get_electricity_units(
     regCode: str = Query(..., description="楼栋代码"),
 ):
     """根据校区与楼栋代码获取单元列表"""
-    state.ensure_electricity_authenticated()
-    return {"units": state.ele_client.get_units(schoolCode, regCode)}
+    return {"units": _call_ele_with_reauth(lambda: state.ele_client.get_units(schoolCode, regCode))}
 
 
 @router.post("/api/electricity/verify-room")
 def verify_room_api(payload: dict = Body(...)):
     """校验并切换绑定到新宿舍房间"""
-    state.ensure_electricity_authenticated()
-    school_code = payload.get("schoolCode", "")
-    reg_code = payload.get("regCode", "")
-    unit_code = payload.get("unitCode", "")
-    room_no = payload.get("roomNo", "")
+    school_code = str(payload.get("schoolCode") or "").strip()
+    reg_code = str(payload.get("regCode") or "").strip()
+    unit_code = str(payload.get("unitCode") or "").strip()
+    room_no = str(payload.get("roomNo") or "").strip()
 
     if not school_code or not reg_code or not room_no:
         raise HTTPException(status_code=400, detail="校区、楼栋与房间号均不能为空")
 
-    ok, msg = state.ele_client.verify_room(school_code, reg_code, unit_code, room_no)
+    ok, msg = _call_ele_with_reauth(lambda: state.ele_client.verify_room(school_code, reg_code, unit_code, room_no))
     if not ok:
         raise HTTPException(status_code=400, detail=msg)
 
     state.api_cache.invalidate("electricity_status")
-    latest = state.ele_client.query_electricity()
-    if latest.get("success"):
+    latest = _call_ele_with_reauth(state.ele_client.query_electricity)
+    if isinstance(latest, dict) and latest.get("success"):
         state.api_cache.set("electricity_status", latest)
     return {
         "success": True,
@@ -140,30 +181,30 @@ def verify_room_api(payload: dict = Body(...)):
 
 
 @router.post("/api/electricity/recharge")
-def recharge_electricity_api(req: ElectricityRechargeRequest):
+def recharge_electricity_api(request: Request, req: ElectricityRechargeRequest):
     """
     创建宿舍电费在线充值订单并获取四川大学官方统一支付网关凭证与收银台表单
     - type=1 为宿舍照明电，type=2 为空调动力电，金额 1~500 元
-    - gatewayUrl 使用短时效一次性 pay Ticket 替代长期主 Token，防止 URL 泄露主密钥
+    - gatewayUrl 动态使用当前服务端口 + 短时效一次性 pay Ticket
     """
-    state.ensure_electricity_authenticated()
     if req.type not in (1, 2):
         raise HTTPException(status_code=400, detail="用电回路类型仅支持 1 (宿舍照明电) 或 2 (空调动力电)")
     if req.amount < 1 or req.amount > 500:
         raise HTTPException(status_code=400, detail="单次充值金额须在 1 ~ 500 元范围之内")
 
-    res = state.ele_client.create_recharge_order(fee_type=req.type, amount=req.amount)
+    res = _call_ele_with_reauth(lambda: state.ele_client.create_recharge_order(fee_type=req.type, amount=req.amount))
     if not res.get("success"):
-        raise HTTPException(status_code=500, detail=res.get("message", "创建电费充值订单失败"))
+        raise HTTPException(status_code=503, detail=res.get("message", "创建电费充值订单失败"))
 
     order_no = str(res.get("orderNo") or "")
     if order_no:
         state.save_recharge_order(order_no, res)
 
+    port = _resolve_local_port(request)
     ticket_info = issue_ticket(scope="pay")
     encoded_order_no = urllib.parse.quote(order_no, safe="")
     encoded_ticket = urllib.parse.quote(ticket_info["ticket"], safe="")
-    res["gatewayUrl"] = f"http://127.0.0.1:48080/api/electricity/pay_gateway?orderNo={encoded_order_no}&token={encoded_ticket}"
+    res["gatewayUrl"] = f"http://127.0.0.1:{port}/api/electricity/pay_gateway?orderNo={encoded_order_no}&token={encoded_ticket}"
     res["payTicketExpiresIn"] = ticket_info["expiresIn"]
     return res
 

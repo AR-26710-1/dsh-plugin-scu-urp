@@ -6,9 +6,10 @@
 3. 近 14 天每日花费走势 (用于直观每日开销柱状图)
 4. 本地单笔交易自定义记账备注持久化 (server/data/card_notes.json)
 """
-import os
-import json
+import copy
 import datetime
+import json
+import os
 import threading
 import time
 from typing import Dict, Any, List, Optional, Tuple
@@ -71,18 +72,23 @@ def save_card_note(record_id: str, note: str, tag: str = "") -> bool:
     return ok
 
 
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    if val is None or val == "":
+        return default
+    try:
+        return float(val)
+    except (ValueError, TypeError):
+        return default
+
+
 def _records_signature(records: List[Dict[str, Any]]) -> Tuple[Any, ...]:
-    n = len(records)
-    if n == 0:
+    """全量轻量化签名，彻底消除固定窗口中间记录变化时的签名碰撞"""
+    if not isinstance(records, list) or not records:
         return (0,)
-    first = records[0]
-    last = records[-1]
-    return (
-        n,
-        first.get("id") if isinstance(first, dict) else None,
-        first.get("amount") if isinstance(first, dict) else None,
-        last.get("id") if isinstance(last, dict) else None,
-        last.get("amount") if isinstance(last, dict) else None,
+    return tuple(
+        (r.get("id"), r.get("amount"), r.get("date"))
+        for r in records
+        if isinstance(r, dict)
     )
 
 
@@ -100,7 +106,7 @@ def analyze_card_records(records: List[Dict[str, Any]]) -> Dict[str, Any]:
     with _ANALYSIS_CACHE_LOCK:
         cached = _ANALYSIS_CACHE.get(cache_key)
         if cached is not None and (mono_now - cached[0]) <= _ANALYSIS_CACHE_TTL:
-            return dict(cached[1])
+            return copy.deepcopy(cached[1])
 
     notes = load_card_notes()
 
@@ -122,13 +128,15 @@ def analyze_card_records(records: List[Dict[str, Any]]) -> Dict[str, Any]:
     enhanced_records = []
     max_expense_record = None
 
-    for item in records:
-        r_id = item.get("id", "")
-        r_date = item.get("date", "")
-        amount = float(item.get("amount", 0.0))
-        t_type = item.get("type", "消费")
-        merchant = item.get("merchant", "")
-        raw_to = item.get("rawToname", "")
+    for item in (records or ()):
+        if not isinstance(item, dict):
+            continue
+        r_id = str(item.get("id") or "")
+        r_date = str(item.get("date") or "")
+        amount = _safe_float(item.get("amount"), 0.0)
+        t_type = str(item.get("type") or "消费")
+        merchant = str(item.get("merchant") or "")
+        raw_to = str(item.get("rawToname") or "")
         text = f"{merchant} {raw_to} {t_type}".lower()
 
         # 判断是否为充值补助类流水
@@ -247,4 +255,4 @@ def analyze_card_records(records: List[Dict[str, Any]]) -> Dict[str, Any]:
         if len(_ANALYSIS_CACHE) > 8:
             _ANALYSIS_CACHE.clear()
         _ANALYSIS_CACHE[cache_key] = (mono_now, result)
-    return dict(result)
+    return copy.deepcopy(result)

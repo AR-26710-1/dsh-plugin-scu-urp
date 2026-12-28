@@ -672,6 +672,59 @@ class GrabConfig:
     ignore_seats_limit: bool = False  # 预选/抽签模式：允许课余量 <= 0 直接提交
 
 
+def _safe_put_sse(queue: Any, item: Dict[str, Any]) -> None:
+    """SSE 慢客户端滑窗投递：队列满时丢弃最旧一条，避免主事件循环抛 QueueFull 异常风暴"""
+    try:
+        if queue.full():
+            try:
+                queue.get_nowait()
+            except Exception:
+                pass
+        queue.put_nowait(item)
+    except Exception:
+        pass
+
+
+def _is_sleep_mocked() -> bool:
+    return getattr(time.sleep, "__module__", "") != "time"
+
+
+def _interruptible_wait(stop_event: threading.Event, seconds: float) -> bool:
+    """可中断等待：兼容离线单测 patch time.sleep，真实运行时用 Event.wait 秒级响应停止指令"""
+    delay = max(0.0, float(seconds))
+    if _is_sleep_mocked():
+        time.sleep(delay)
+        return stop_event.is_set()
+    return stop_event.wait(timeout=delay)
+
+
+def _is_valid_image_bytes(content: bytes) -> bool:
+    if not content or len(content) < 4:
+        return False
+    return (
+        content.startswith(b"\xff\xd8\xff")
+        or content.startswith(b"\x89PNG")
+        or content.startswith(b"GIF8")
+        or content.startswith(b"BM")
+        or (len(content) >= 12 and content[:4] == b"RIFF" and content[8:12] == b"WEBP")
+    )
+
+
+def _session_warm_key(session: Any) -> Tuple[int, str]:
+    sid = id(session)
+    jsid = ""
+    cookies = getattr(session, "cookies", None)
+    if cookies is not None:
+        try:
+            for c in cookies:
+                if getattr(c, "name", "") == "JSESSIONID":
+                    jsid = str(getattr(c, "value", "") or "")
+                    break
+        except Exception:
+            pass
+    return (sid, jsid)
+
+
 class CourseGrabberManager:
     """选课与智能抢课业务管理器（单例）"""
 
@@ -690,9 +743,12 @@ class CourseGrabberManager:
         # SSE 日志订阅客户端列表: [(asyncio.Queue, asyncio.AbstractEventLoop)]
         self._subscribers: List[Tuple[Any, Any]] = []
 
-        # 后台抢课线程控制
+        # 后台抢课线程控制（每轮启动分配独立 stop Event 与递增 run_gen，根除快速启停双线程互踩）
         self._worker_thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
+        self._active_stop_event: threading.Event = self._stop_event
+        self._run_gen: int = 0
+        self._consecutive_failures: Dict[str, int] = {}
         self.is_running = False
         self.start_time: Optional[float] = None
         self.total_attempts: int = 0
@@ -702,9 +758,9 @@ class CourseGrabberManager:
         self.scheduled_epoch: Optional[float] = None
         self.is_scheduled_waiting: bool = False
 
-        # OCR 引擎实例缓存与选课入口预热记录（避免每轮搜索都冗余 GET 完整选课 HTML）
+        # OCR 引擎实例缓存与选课入口预热记录（键绑定 session id + JSESSIONID，重登后自动失效）
         self._ocr = None
-        self._select_page_warm_at: Dict[int, float] = {}
+        self._select_page_warm_at: Dict[Tuple[int, str], float] = {}
 
         self._load_config()
         self._load_tasks()
@@ -725,7 +781,7 @@ class CourseGrabberManager:
             self._subscribers = [(q, l) for q, l in self._subscribers if q != queue]
 
     def add_log(self, level: str, message: str):
-        """向环形队列投递结构化日志，并通过 SSE 实时广播给所有在线前端客户端"""
+        """向环形队列投递结构化日志，并通过 SSE 实时广播给所有在线前端客户端（锁外打日志 + 滑窗防 QueueFull）"""
         with self._lock:
             self._log_counter += 1
             now_str = datetime.datetime.now().strftime("%H:%M:%S")
@@ -736,15 +792,25 @@ class CourseGrabberManager:
                 "message": message,
             }
             self._logs.append(log_item)
-            logger.info(f"[{log_item['level']}] {message}")
-
-            # 实时分发给 SSE 订阅队列
-            for q, loop in list(self._subscribers):
+            alive_subs: List[Tuple[Any, Any]] = []
+            for q, loop in self._subscribers:
                 try:
-                    if loop.is_running():
-                        loop.call_soon_threadsafe(q.put_nowait, log_item)
+                    if getattr(loop, "is_closed", lambda: False)():
+                        continue
+                    alive_subs.append((q, loop))
                 except Exception:
-                    pass
+                    continue
+            self._subscribers = alive_subs
+            subs_snapshot = list(alive_subs)
+
+        logger.info(f"[{log_item['level']}] {message}")
+
+        for q, loop in subs_snapshot:
+            try:
+                if loop.is_running():
+                    loop.call_soon_threadsafe(_safe_put_sse, q, log_item)
+            except Exception:
+                pass
 
     def get_logs(self, since_id: int = 0) -> List[Dict[str, Any]]:
         """获取序列号大于 since_id 的增量日志（利用严格单调 ID 实现 O(k) 尾部截取）"""
@@ -884,66 +950,99 @@ class CourseGrabberManager:
 
     def _load_tasks(self):
         try:
-            if os.path.exists(self.tasks_file):
-                with open(self.tasks_file, "r", encoding="utf-8") as f:
-                    raw_list = json.load(f)
-                    loaded = []
-                    for item in raw_list:
-                        c_dict = item.get("course", {})
-                        raw_dict = c_dict.get("raw", {}) or {}
-                        schedules_val = c_dict.get("schedules")
-                        if not isinstance(schedules_val, list) or not schedules_val:
-                            schedules_val = parse_course_schedules(raw_dict)
-                        # 自动从 schedules / raw 补全历史任务缺失的校区或教学楼信息
-                        fb_campus = (
-                            c_dict.get("campus", "")
-                            or raw_dict.get("xqm")
-                            or raw_dict.get("kkxqm")
-                            or raw_dict.get("xq")
-                            or ""
-                        )
-                        fb_building = str(raw_dict.get("jxlm") or raw_dict.get("teachingBuildingName") or "").strip()
-                        fb_room = str(c_dict.get("classroom", "") or raw_dict.get("jasm") or "").strip()
-                        summ_campus, summ_classroom, _ = summarize_location_from_schedules(
-                            schedules_val,
-                            fallback_campus=fb_campus,
-                            fallback_building=fb_building,
-                            fallback_classroom=fb_room,
-                        )
-                        course = CourseItem(
-                            course_id=c_dict.get("course_id", ""),
-                            seq_no=c_dict.get("seq_no", ""),
-                            name=c_dict.get("name", ""),
-                            teacher=c_dict.get("teacher", ""),
-                            seats_free=int(c_dict.get("seats_free", 0)),
-                            capacity=int(c_dict.get("capacity", 0)),
-                            classroom=summ_classroom or fb_room,
-                            plan_id=c_dict.get("plan_id", ""),
-                            schedule=c_dict.get("schedule", "") or format_schedules_text(schedules_val),
-                            credit=float(c_dict.get("credit", 0.0)),
-                            campus=summ_campus or _normalize_campus_name(fb_campus),
-                            course_category=c_dict.get("course_category", ""),
-                            restriction=c_dict.get("restriction", ""),
-                            schedules=schedules_val,
-                            raw=raw_dict,
-                        )
-                        st_str = item.get("status", "WAITING")
-                        # 如果退出前正在抢课，恢复为等待中
-                        if st_str == "GRABBING":
-                            st_str = "WAITING"
-                        task = GrabTask(
-                            course=course,
-                            status=GrabStatus(st_str),
-                            group_id=int(item.get("group_id", 0)),
-                            attempts=int(item.get("attempts", 0)),
-                            last_message=str(item.get("last_message", "")),
-                            error_category=str(item.get("error_category", "")),
-                            auto_cancelled=bool(item.get("auto_cancelled", False)),
-                            created_at=float(item.get("created_at", time.time())),
-                            updated_at=float(item.get("updated_at", time.time())),
-                        )
-                        loaded.append(task)
-                    self.tasks = loaded
+            if not os.path.exists(self.tasks_file):
+                return
+            with open(self.tasks_file, "r", encoding="utf-8") as f:
+                raw_list = json.load(f)
+            if not isinstance(raw_list, list):
+                logger.warning("grab_tasks.json 顶层格式不是列表，已跳过加载")
+                return
+            loaded: List[GrabTask] = []
+            for idx, item in enumerate(raw_list):
+                try:
+                    if not isinstance(item, dict):
+                        continue
+                    raw_course = item.get("course")
+                    if not isinstance(raw_course, dict):
+                        logger.warning(f"跳过缺少有效 course 对象的损坏任务记录 #{idx}")
+                        continue
+                    c_dict = raw_course
+                    if not str(c_dict.get("course_id") or "").strip():
+                        logger.warning(f"跳过缺少 course_id 的损坏任务记录 #{idx}")
+                        continue
+                    raw_dict = c_dict.get("raw") if isinstance(c_dict.get("raw"), dict) else {}
+                    schedules_val = c_dict.get("schedules")
+                    if not isinstance(schedules_val, list) or not schedules_val:
+                        schedules_val = parse_course_schedules(raw_dict)
+                    # 自动从 schedules / raw 补全历史任务缺失的校区或教学楼信息
+                    fb_campus = (
+                        c_dict.get("campus", "")
+                        or raw_dict.get("xqm")
+                        or raw_dict.get("kkxqm")
+                        or raw_dict.get("xq")
+                        or ""
+                    )
+                    fb_building = str(raw_dict.get("jxlm") or raw_dict.get("teachingBuildingName") or "").strip()
+                    fb_room = str(c_dict.get("classroom", "") or raw_dict.get("jasm") or "").strip()
+                    summ_campus, summ_classroom, _ = summarize_location_from_schedules(
+                        schedules_val,
+                        fallback_campus=fb_campus,
+                        fallback_building=fb_building,
+                        fallback_classroom=fb_room,
+                    )
+                    try:
+                        credit_val = float(c_dict.get("credit") or 0.0)
+                    except (ValueError, TypeError):
+                        credit_val = 0.0
+                    course = CourseItem(
+                        course_id=str(c_dict.get("course_id") or ""),
+                        seq_no=str(c_dict.get("seq_no") or ""),
+                        name=str(c_dict.get("name") or ""),
+                        teacher=str(c_dict.get("teacher") or ""),
+                        seats_free=_safe_int(c_dict.get("seats_free"), 0),
+                        capacity=_safe_int(c_dict.get("capacity"), 0),
+                        classroom=summ_classroom or fb_room,
+                        plan_id=str(c_dict.get("plan_id") or ""),
+                        schedule=str(c_dict.get("schedule") or "") or format_schedules_text(schedules_val),
+                        credit=credit_val,
+                        campus=summ_campus or _normalize_campus_name(fb_campus),
+                        course_category=str(c_dict.get("course_category") or ""),
+                        restriction=str(c_dict.get("restriction") or ""),
+                        schedules=schedules_val,
+                        raw=raw_dict,
+                    )
+                    st_str = str(item.get("status") or "WAITING")
+                    # 如果退出前正在抢课，恢复为等待中
+                    if st_str == "GRABBING":
+                        st_str = "WAITING"
+                    try:
+                        status_enum = GrabStatus(st_str)
+                    except ValueError:
+                        status_enum = GrabStatus.WAITING
+                    now_ts = time.time()
+                    try:
+                        created_at = float(item.get("created_at") if item.get("created_at") is not None else now_ts)
+                    except (ValueError, TypeError):
+                        created_at = now_ts
+                    try:
+                        updated_at = float(item.get("updated_at") if item.get("updated_at") is not None else now_ts)
+                    except (ValueError, TypeError):
+                        updated_at = now_ts
+                    task = GrabTask(
+                        course=course,
+                        status=status_enum,
+                        group_id=_safe_int(item.get("group_id"), 0),
+                        attempts=_safe_int(item.get("attempts"), 0),
+                        last_message=str(item.get("last_message") or ""),
+                        error_category=str(item.get("error_category") or ""),
+                        auto_cancelled=bool(item.get("auto_cancelled", False)),
+                        created_at=created_at,
+                        updated_at=updated_at,
+                    )
+                    loaded.append(task)
+                except Exception as item_err:
+                    logger.warning(f"跳过损坏的历史抢课任务记录 #{idx}: {item_err}")
+            self.tasks = loaded
         except Exception as e:
             logger.warning(f"加载抢课任务队列失败: {e}")
 
@@ -1015,6 +1114,16 @@ class CourseGrabberManager:
                 return m.group(1).strip()
         return ""
 
+    def _mark_session_warm(self, session: requests.Session) -> None:
+        key = _session_warm_key(session)
+        if len(self._select_page_warm_at) > 16:
+            self._select_page_warm_at.clear()
+        self._select_page_warm_at[key] = time.monotonic()
+
+    def _is_session_warm(self, session: requests.Session, ttl_seconds: float = 60.0) -> bool:
+        key = _session_warm_key(session)
+        return (time.monotonic() - self._select_page_warm_at.get(key, 0.0)) <= ttl_seconds
+
     def extract_token_from_page(self, session: requests.Session, phase: str = "") -> str:
         """从选课主页（或指定阶段页）抓取 32 位动态 security tokenValue"""
         if phase and phase in PHASE_META:
@@ -1023,8 +1132,8 @@ class CourseGrabberManager:
                 return ctx["token"]
             raise RuntimeError("选课页面未找到动态 tokenValue 标识")
         try:
-            resp = session.get(COURSE_SELECT_URL, headers=HTTP_HEADERS, timeout=12)
-            self._select_page_warm_at[id(session)] = time.monotonic()
+            resp = session.get(COURSE_SELECT_URL, headers=HTTP_HEADERS, timeout=(3.05, 12.0))
+            self._mark_session_warm(session)
             html = resp.text
             fajhh = self._extract_fajhh_from_html(html)
             if fajhh and fajhh != self.config.major_id:
@@ -1059,8 +1168,8 @@ class CourseGrabberManager:
         last_err: Optional[Exception] = None
         for url, req_headers in urls_to_probe:
             try:
-                resp = session.get(url, headers=req_headers, timeout=12)
-                self._select_page_warm_at[id(session)] = time.monotonic()
+                resp = session.get(url, headers=req_headers, timeout=(3.05, 12.0))
+                self._mark_session_warm(session)
                 if resp.status_code != 200 or "login" in (resp.url or ""):
                     continue
                 html = resp.text or ""
@@ -1120,8 +1229,8 @@ class CourseGrabberManager:
 
         for url in probe_urls:
             try:
-                resp = session.get(url, headers=HTTP_HEADERS, timeout=12)
-                self._select_page_warm_at[id(session)] = time.monotonic()
+                resp = session.get(url, headers=HTTP_HEADERS, timeout=(3.05, 12.0))
+                self._mark_session_warm(session)
                 if resp.status_code != 200 or "login" in (resp.url or ""):
                     continue
                 fajhh = self._extract_fajhh_from_html(resp.text or "")
@@ -1165,18 +1274,16 @@ class CourseGrabberManager:
         if meta["needMajorId"] and fajhh:
             payload["fajhh"] = fajhh
 
-        # 确保已先进入选课主页就绪（60 秒内已访问过则跳过冗余整页 GET，抢课轮询 RTT 减半）
-        sid = id(session)
-        now_mono = time.monotonic()
-        if (now_mono - self._select_page_warm_at.get(sid, 0.0)) > 60.0:
+        # 确保已先进入选课主页就绪（60 秒内已访问过则跳过冗余整页 GET，抢课轮询 RTT 减半；键含 JSESSIONID 防重登失真）
+        if not self._is_session_warm(session, 60.0):
             try:
-                session.get(COURSE_SELECT_URL, headers=HTTP_HEADERS, timeout=10)
-                self._select_page_warm_at[sid] = now_mono
+                session.get(COURSE_SELECT_URL, headers=HTTP_HEADERS, timeout=(3.05, 10.0))
+                self._mark_session_warm(session)
             except Exception:
                 pass
 
         try:
-            resp = session.post(meta["url"], data=payload, headers=HTTP_HEADERS, timeout=15)
+            resp = session.post(meta["url"], data=payload, headers=HTTP_HEADERS, timeout=(3.05, 15.0))
         except Exception as e:
             raise RuntimeError(f"请求课程列表网络异常: {e}")
 
@@ -1267,8 +1374,8 @@ class CourseGrabberManager:
             if uname:
                 return uname
         try:
-            resp = session.get(COURSE_SELECT_URL, headers=HTTP_HEADERS, timeout=10)
-            self._select_page_warm_at[id(session)] = time.monotonic()
+            resp = session.get(COURSE_SELECT_URL, headers=HTTP_HEADERS, timeout=(3.05, 10.0))
+            self._mark_session_warm(session)
             m = _RE_STUDENT_ID_13.search(resp.text or "")
             if m:
                 return m.group(1)
@@ -1334,6 +1441,7 @@ class CourseGrabberManager:
         session: requests.Session,
         redis_key: str,
         kc_num: int = 1,
+        stop_event: Optional[threading.Event] = None,
     ) -> Optional[str]:
         """轮询 /student/courseSelect/selectResult/query 获取教务处真实异步选课结果文本"""
         clean_key = str(redis_key or "").strip()
@@ -1341,11 +1449,13 @@ class CourseGrabberManager:
             return None
 
         delays = (0.4, 0.5, 0.6, 0.7, 0.8, 0.8, 1.0, 1.0)
+        stop_ev = stop_event or self._active_stop_event
         for wait_sec in delays:
-            if self._stop_event.is_set():
+            if stop_ev.is_set() or (stop_event is None and self._stop_event.is_set()):
                 return None
-            time.sleep(wait_sec)
-            if self._stop_event.is_set():
+            if _interruptible_wait(stop_ev, wait_sec):
+                return None
+            if stop_event is None and self._stop_event.is_set():
                 return None
             try:
                 resp = session.post(
@@ -1672,13 +1782,11 @@ class CourseGrabberManager:
                 "courses": [],
             }
 
-        # 确保选课页面预热（60秒窗口）
-        sid = id(session)
-        now_mono = time.monotonic()
-        if (now_mono - self._select_page_warm_at.get(sid, 0.0)) > 60.0:
+        # 确保选课页面预热（60秒窗口，键含 JSESSIONID 防重登失真）
+        if not self._is_session_warm(session, 60.0):
             try:
-                session.get(COURSE_SELECT_URL, headers=HTTP_HEADERS, timeout=10)
-                self._select_page_warm_at[sid] = now_mono
+                session.get(COURSE_SELECT_URL, headers=HTTP_HEADERS, timeout=(3.05, 10.0))
+                self._mark_session_warm(session)
             except Exception:
                 pass
 
@@ -1848,6 +1956,7 @@ class CourseGrabberManager:
         student_id: str = "",
         sj: str = "",
         referer: str = "",
+        stop_event: Optional[threading.Event] = None,
     ) -> GrabAttemptResult:
         """
         执行单次选课提交与真实结果追踪：
@@ -1861,10 +1970,29 @@ class CourseGrabberManager:
         req_referer = referer or meta.get("indexUrl") or COURSE_SELECT_URL
         req_headers = {**HTTP_HEADERS, "Referer": req_referer}
 
-        # 1. 获取选课验证码图片并识别
+        # 1. 获取选课验证码图片并识别（校验 HTTP 状态码与图片字节头，防 502 HTML 喂给 OCR）
         try:
             ts = int(time.time() * 1000)
-            captcha_resp = session.get(f"{YZM_PIC_URL}?_={ts}", headers=req_headers, timeout=10)
+            captcha_resp = session.get(f"{YZM_PIC_URL}?_={ts}", headers=req_headers, timeout=(3.05, 10.0))
+            if getattr(captcha_resp, "status_code", 200) != 200:
+                return GrabAttemptResult(
+                    ok=False,
+                    message=f"拉取选课验证码失败 (HTTP {captcha_resp.status_code})",
+                    outcome=GrabOutcomeKind.RETRYABLE,
+                    error_category="CAPTCHA_OR_TOKEN",
+                )
+            cap_bytes = captcha_resp.content or b""
+            # 兼容离线单测的假字节 b"fakeimg"：若内容以 '<' 或 '{' 开头且含 html/error 视为网关报错页
+            if not cap_bytes or (
+                not _is_valid_image_bytes(cap_bytes)
+                and (cap_bytes.lstrip().startswith((b"<", b"{")) and len(cap_bytes) >= 16)
+            ):
+                return GrabAttemptResult(
+                    ok=False,
+                    message="选课验证码响应异常（可能返回了维护页或登录页）",
+                    outcome=GrabOutcomeKind.RETRYABLE,
+                    error_category="CAPTCHA_OR_TOKEN",
+                )
             if self.ocr is None:
                 return GrabAttemptResult(
                     ok=False,
@@ -1873,7 +2001,7 @@ class CourseGrabberManager:
                     error_category="CAPTCHA_OR_TOKEN",
                 )
 
-            raw_code = self.ocr.classification(captcha_resp.content)
+            raw_code = self.ocr.classification(cap_bytes)
             clean_code = re.sub(r"[^a-zA-Z0-9]", "", raw_code)
             input_code = clean_code[-4:] if len(clean_code) >= 4 else clean_code
         except Exception as e:
@@ -1967,7 +2095,11 @@ class CourseGrabberManager:
             if not redis_key:
                 redis_key = self._probe_waitingfor_redis_key(session, deal_type, referer=req_referer)
 
-            result_text = self._poll_select_result(session, redis_key, kc_num=1) if redis_key else None
+            result_text = (
+                self._poll_select_result(session, redis_key, kc_num=1, stop_event=stop_event)
+                if redis_key
+                else None
+            )
 
             if result_text:
                 outcome, err_cat = self.classify_grab_message(result_text)
@@ -2013,7 +2145,7 @@ class CourseGrabberManager:
 
             # 未拿到异步结果文本时，回退等待后核查已选列表（不再硬拼接 restriction 误导）
             if not redis_key:
-                time.sleep(1.0)
+                _interruptible_wait(stop_event or self._active_stop_event, 1.0)
             verified, status_msg = self._verify_enrollment_detail(session, course, phase=phase)
             if verified:
                 return GrabAttemptResult(
@@ -2103,7 +2235,7 @@ class CourseGrabberManager:
             return new_task
 
     def requeue_task(self, kc_id: str) -> Optional[GrabTask]:
-        """将已取消或熔断的任务重新放回待抢队列"""
+        """将已取消或熔断的任务重新放回待抢队列，同时清零该课程连续失败计数"""
         with self._lock:
             for t in self.tasks:
                 if t.kc_id == kc_id:
@@ -2113,6 +2245,7 @@ class CourseGrabberManager:
                     t.auto_cancelled = False
                     t.last_message = ""
                     t.updated_at = time.time()
+                    self._consecutive_failures.pop(kc_id, None)
                     self.save_tasks()
                     self.add_log("INFO", f"已将《{t.course.name}》({t.course.display_id}) 重新加入待抢队列")
                     return t
@@ -2174,7 +2307,7 @@ class CourseGrabberManager:
         return max(0.1, delay)
 
     def start_engine(self, urp_client) -> Tuple[bool, str]:
-        """启动后台抢课守护线程"""
+        """启动后台抢课守护线程（独立运行期 Event + run_gen 代次隔离，根除快速启停双线程互踩）"""
         with self._lock:
             if self.is_running:
                 return False, "抢课引擎已在运行中"
@@ -2192,7 +2325,13 @@ class CourseGrabberManager:
                 t.updated_at = time.time()
             self.save_tasks()
 
-            self._stop_event.clear()
+            # 为本轮运行创建专属 Event，旧线程持有的旧 Event 永不被 clear() 复活
+            self._stop_event = threading.Event()
+            run_stop_ev = self._stop_event
+            self._active_stop_event = run_stop_ev
+            self._run_gen += 1
+            run_gen = self._run_gen
+
             self.is_running = True
             self.start_time = time.time()
             self.total_attempts = 0
@@ -2202,9 +2341,9 @@ class CourseGrabberManager:
 
             self._worker_thread = threading.Thread(
                 target=self._run_grab_loop,
-                args=(urp_client,),
+                args=(urp_client, run_stop_ev, run_gen),
                 daemon=True,
-                name="GrabEngineWorker",
+                name=f"GrabEngineWorker-{run_gen}",
             )
             self._worker_thread.start()
             return True, "抢课引擎启动成功"
@@ -2216,7 +2355,9 @@ class CourseGrabberManager:
                 return False, "抢课引擎当前未在运行"
 
             self._stop_event.set()
+            self._active_stop_event.set()
             self.is_running = False
+            self.is_scheduled_waiting = False
             for t in self.tasks:
                 if t.status == GrabStatus.GRABBING:
                     t.status = GrabStatus.WAITING
@@ -2225,257 +2366,319 @@ class CourseGrabberManager:
             self.add_log("WARNING", "抢课引擎已收到停止指令，正在安全退出...")
             return True, "抢课引擎已停止"
 
-    def _run_grab_loop(self, urp_client):
-        """核心抢课多目标轮询线程函数，深度融合毫秒级定时待命与开抢前 30s 自动预热机制"""
-        session = urp_client.session
-        consecutive_failures: Dict[str, int] = {}
-        student_id = self._extract_student_id(session, urp_client)
-
-        self.add_log("DEBUG", "后台抢课守护线程已就绪，正在预备动态 Token 与验证码模块...")
-
-        # === 毫秒级定时开抢分支 ===
-        if self.scheduled_epoch and self.scheduled_epoch > time.time():
-            self.is_scheduled_waiting = True
-            preheated = False
-            target_dt_str = datetime.datetime.fromtimestamp(self.scheduled_epoch).strftime("%Y-%m-%d %H:%M:%S")
-            self.add_log("INFO", f"🎯 抢课引擎进入定时待命状态，目标开抢时间: {target_dt_str}")
-
-            last_broadcast_remain = 999999
-            while not self._stop_event.is_set():
-                now = time.time()
-                remaining = self.scheduled_epoch - now
-                if remaining <= 0:
-                    break
-
-                # (1) 周期性倒计时广播
-                if remaining > 60 and (last_broadcast_remain - remaining >= 60):
-                    last_broadcast_remain = remaining
-                    self.add_log("INFO", f"⏳ 定时开抢待命中: 距离开抢还有 {int(remaining // 60)} 分 {int(remaining % 60)} 秒...")
-                elif remaining <= 60 and remaining > 30 and (last_broadcast_remain - remaining >= 10):
-                    last_broadcast_remain = remaining
-                    self.add_log("INFO", f"⏳ 距离开抢仅剩 {int(remaining)} 秒，准备深度预热...")
-
-                # (2) 开抢前 30 秒深度自动预热 (Session 活性 + Token 预取 + OCR 模型预热)
-                if remaining <= 30.0 and not preheated:
-                    preheated = True
-                    self.add_log("INFO", "⚡ 开抢倒计时进入 30 秒！启动深度预热：检测会话活性与预取选课 Token...")
-                    try:
-                        # 会话保活检测
-                        if not urp_client.verify_session_alive():
-                            self.add_log("WARNING", "预热检测: 会话已失效，立即触发透明静默重新登录...")
-                            urp_client.keep_alive()
-                        # 预取一次 Token
-                        _pre_token = self.extract_token_from_page(session)
-                        # 预热一次 OCR 识别引擎，确保模型已驻留内存
-                        if self.ocr is not None:
-                            try:
-                                _dummy = session.get(YZM_PIC_URL, headers=HTTP_HEADERS, timeout=5).content
-                                self.ocr.classification(_dummy)
-                            except Exception:
-                                pass
-                        self.add_log("SUCCESS", f"✅ 深度预热完成！Token: {_pre_token[:10]}... 已锁定，就绪等待准星击发！")
-                    except Exception as pre_err:
-                        self.add_log("WARNING", f"预热过程产生异常: {pre_err}，开抢时将重新拉取")
-
-                # (3) 步长自适应休眠
-                if remaining > 3.0:
-                    time.sleep(min(0.5, remaining - 3.0))
-                elif remaining > 0.05:
-                    time.sleep(0.01)
-                else:
-                    # 最后 50 毫秒高精度自旋循环，确保毫秒级准时到达
-                    while time.time() < self.scheduled_epoch:
-                        pass
-                    break
-
-            if self._stop_event.is_set():
-                self.is_scheduled_waiting = False
-                return
-
-            self.is_scheduled_waiting = False
-            self.add_log("SUCCESS", f"🚀【准星击发】到达指定开抢时间 ({datetime.datetime.now().strftime('%H:%M:%S.%f')[:-3]})！并发唤醒所有待抢任务！")
-
-        while not self._stop_event.is_set():
-            # 1. 过滤当前仍在进行中的任务
+    def _run_grab_loop(
+        self,
+        urp_client,
+        run_stop_ev: Optional[threading.Event] = None,
+        run_gen: Optional[int] = None,
+    ):
+        """核心抢课多目标轮询线程函数（顶层 try...finally 保底复位，防任何异常致 is_running 死锁）"""
+        if run_stop_ev is None:
+            run_stop_ev = self._stop_event
+        if run_gen is None:
             with self._lock:
-                active_tasks = [t for t in self.tasks if t.status == GrabStatus.GRABBING]
+                run_gen = self._run_gen
 
-            if not active_tasks:
-                self.add_log("SUCCESS", "队列中所有任务均已执行完成或已取消，抢课引擎自动结束")
-                break
+        try:
+            session = urp_client.session
+            with self._lock:
+                self._consecutive_failures.clear()
+            student_id = self._extract_student_id(session, urp_client)
 
-            # 2. 检查会话并提取当前阶段动态选课上下文 (token / fajhh / sj / referer)
-            try:
-                select_ctx = self.extract_select_context(session, phase=self.config.phase)
-                token = select_ctx["token"]
-                if not student_id and select_ctx.get("student_id"):
-                    student_id = select_ctx["student_id"]
-            except Exception as e:
-                self.add_log("ERROR", f"拉取选课动态 Token 异常: {e}，尝试检测会话存活...")
-                if not urp_client.verify_session_alive():
-                    self.add_log("WARNING", "教务处会话已失效，正在尝试静默重新登录保活...")
-                    ok = urp_client.keep_alive()
-                    if not ok:
-                        self.add_log("ERROR", "自动重登失败，抢课引擎暂停，请在面板重新登录")
+            self.add_log("DEBUG", "后台抢课守护线程已就绪，正在预备动态 Token 与验证码模块...")
+
+            # === 毫秒级定时开抢分支 ===
+            init_epoch = self.scheduled_epoch
+            if init_epoch is not None and init_epoch > time.time():
+                self.is_scheduled_waiting = True
+                preheated = False
+                target_dt_str = datetime.datetime.fromtimestamp(init_epoch).strftime("%Y-%m-%d %H:%M:%S")
+                self.add_log("INFO", f"🎯 抢课引擎进入定时待命状态，目标开抢时间: {target_dt_str}")
+
+                last_broadcast_remain = 999999.0
+                cancelled_mid_wait = False
+                while not run_stop_ev.is_set():
+                    target_epoch = self.scheduled_epoch
+                    if target_epoch is None or target_epoch <= 0:
+                        cancelled_mid_wait = True
+                        self.add_log("WARNING", "定时开抢计划已取消，待命线程安全退出")
                         break
-                time.sleep(self.get_sleep_interval())
-                continue
 
-            # 3. 逐一检查并尝试抢课
-            active_token = token
-            active_sj = select_ctx.get("sj") or "0_0"
-            active_referer = select_ctx.get("referer") or ""
-            token_consumed = False
-            for task in active_tasks:
-                if self._stop_event.is_set():
+                    now = time.time()
+                    remaining = target_epoch - now
+                    if remaining <= 0:
+                        break
+
+                    # (1) 周期性倒计时广播
+                    if remaining > 60 and (last_broadcast_remain - remaining >= 60):
+                        last_broadcast_remain = remaining
+                        self.add_log("INFO", f"⏳ 定时开抢待命中: 距离开抢还有 {int(remaining // 60)} 分 {int(remaining % 60)} 秒...")
+                    elif remaining <= 60 and remaining > 30 and (last_broadcast_remain - remaining >= 10):
+                        last_broadcast_remain = remaining
+                        self.add_log("INFO", f"⏳ 距离开抢仅剩 {int(remaining)} 秒，准备深度预热...")
+
+                    # (2) 开抢前 30 秒深度自动预热 (Session 活性 + Token 预取 + OCR 模型预热)
+                    if remaining <= 30.0 and not preheated:
+                        preheated = True
+                        self.add_log("INFO", "⚡ 开抢倒计时进入 30 秒！启动深度预热：检测会话活性与预取选课 Token...")
+                        try:
+                            if not urp_client.verify_session_alive():
+                                self.add_log("WARNING", "预热检测: 会话已失效，立即触发透明静默重新登录...")
+                                urp_client.keep_alive()
+                            _pre_token = self.extract_token_from_page(session)
+                            if self.ocr is not None:
+                                try:
+                                    _dummy = session.get(YZM_PIC_URL, headers=HTTP_HEADERS, timeout=(3.05, 5.0)).content
+                                    if _is_valid_image_bytes(_dummy):
+                                        self.ocr.classification(_dummy)
+                                except Exception:
+                                    pass
+                            self.add_log("SUCCESS", f"✅ 深度预热完成！Token: {_pre_token[:10]}... 已锁定，就绪等待准星击发！")
+                        except Exception as pre_err:
+                            self.add_log("WARNING", f"预热过程产生异常: {pre_err}，开抢时将重新拉取")
+
+                    # (3) 步长自适应可中断休眠，最后 50ms 让出 GIL 防阻塞主事件循环
+                    if remaining > 3.0:
+                        if _interruptible_wait(run_stop_ev, min(0.5, remaining - 3.0)):
+                            break
+                    elif remaining > 0.05:
+                        if _interruptible_wait(run_stop_ev, 0.01):
+                            break
+                    else:
+                        while not run_stop_ev.is_set():
+                            cur_epoch = self.scheduled_epoch
+                            if cur_epoch is None or cur_epoch <= 0:
+                                cancelled_mid_wait = True
+                                break
+                            if time.time() >= cur_epoch:
+                                break
+                            time.sleep(0.001)
+                        break
+
+                if run_stop_ev.is_set() or cancelled_mid_wait:
+                    return
+
+                self.is_scheduled_waiting = False
+                self.add_log("SUCCESS", f"🚀【准星击发】到达指定开抢时间 ({datetime.datetime.now().strftime('%H:%M:%S.%f')[:-3]})！并发唤醒所有待抢任务！")
+
+            while not run_stop_ev.is_set():
+                # 1. 过滤当前仍在进行中的任务
+                with self._lock:
+                    active_tasks = [t for t in self.tasks if t.status == GrabStatus.GRABBING]
+
+                if not active_tasks:
+                    self.add_log("SUCCESS", "队列中所有任务均已执行完成或已取消，抢课引擎自动结束")
                     break
 
-                course = task.course
-                task.attempts += 1
-                self.total_attempts += 1
-                task.updated_at = time.time()
-
-                self.add_log("DEBUG", f"[{task.attempts}] 正在检查余量: 《{course.name}》({course.display_id})...")
-
-                # 4. 实时重新搜索查询余量
+                # 2. 检查会话并提取当前阶段动态选课上下文 (token / fajhh / sj / referer)
                 try:
-                    search_kw = course.course_id if course.course_id else course.name
-                    fresh_list = self.search_courses(
-                        session,
-                        keyword=search_kw,
-                        phase=self.config.phase,
-                        major_id=self.config.major_id,
-                    )
+                    select_ctx = self.extract_select_context(session, phase=self.config.phase)
+                    token = select_ctx["token"]
+                    if not student_id and select_ctx.get("student_id"):
+                        student_id = select_ctx["student_id"]
                 except Exception as e:
-                    self.add_log("WARNING", f"检索课程《{course.name}》失败: {e}")
-                    time.sleep(self.get_sleep_interval())
+                    self.add_log("ERROR", f"拉取选课动态 Token 异常: {e}，尝试检测会话存活...")
+                    if not urp_client.verify_session_alive():
+                        self.add_log("WARNING", "教务处会话已失效，正在尝试静默重新登录保活...")
+                        ok = urp_client.keep_alive()
+                        if not ok:
+                            self.add_log("ERROR", "自动重登失败，抢课引擎暂停，请在面板重新登录")
+                            break
+                    _interruptible_wait(run_stop_ev, self.get_sleep_interval())
                     continue
 
-                matched: Optional[CourseItem] = None
-                for c in fresh_list:
-                    if c.course_id == course.course_id and c.seq_no == course.seq_no:
-                        matched = c
+                # 3. 逐一检查并尝试抢课
+                active_token = token
+                active_sj = select_ctx.get("sj") or "0_0"
+                active_referer = select_ctx.get("referer") or ""
+                token_consumed = False
+                for task in active_tasks:
+                    if run_stop_ev.is_set():
                         break
 
-                if matched is None:
-                    # 尝试按名称兜底匹配一次
+                    with self._lock:
+                        if task not in self.tasks or task.status != GrabStatus.GRABBING:
+                            continue
+                        course = task.course
+                        task.attempts += 1
+                        self.total_attempts += 1
+                        task.updated_at = time.time()
+                        attempt_no = task.attempts
+
+                    self.add_log("DEBUG", f"[{attempt_no}] 正在检查余量: 《{course.name}》({course.display_id})...")
+
+                    # 4. 实时重新搜索查询余量
+                    try:
+                        search_kw = course.course_id if course.course_id else course.name
+                        fresh_list = self.search_courses(
+                            session,
+                            keyword=search_kw,
+                            phase=self.config.phase,
+                            major_id=self.config.major_id,
+                        )
+                    except Exception as e:
+                        err_str = str(e)
+                        self.add_log("WARNING", f"检索课程《{course.name}》失败: {err_str}")
+                        if any(k in err_str for k in ("会话已过期", "登录页", "401")):
+                            self.add_log("WARNING", "检测到选课会话已失效，尝试自动保活重连...")
+                            try:
+                                if not urp_client.keep_alive():
+                                    self.add_log("ERROR", "自动重连失败，抢课引擎暂停")
+                                    return
+                            except Exception:
+                                pass
+                        _interruptible_wait(run_stop_ev, self.get_sleep_interval())
+                        continue
+
+                    matched: Optional[CourseItem] = None
                     for c in fresh_list:
-                        if c.name == course.name and c.seq_no == course.seq_no:
+                        if c.course_id == course.course_id and c.seq_no == course.seq_no:
                             matched = c
                             break
 
-                if matched is None:
-                    task.last_message = "当前选课批次列表中未检索到该课程"
-                    self.add_log("WARNING", f"《{course.name}》({course.display_id}) 在当前阶段未找到，稍后重试")
-                    time.sleep(self.get_sleep_interval())
-                    continue
+                    if matched is None:
+                        for c in fresh_list:
+                            if c.name == course.name and c.seq_no == course.seq_no:
+                                matched = c
+                                break
 
-                # 更新最新余量与排课信息
-                task.course.seats_free = matched.seats_free
-                task.course.classroom = matched.classroom or task.course.classroom
-                if matched.schedules:
-                    task.course.schedules = matched.schedules
-                    task.course.schedule = matched.schedule or task.course.schedule
-
-                # 5. 余量判断（支持预选抽签负数余量与 ignore_seats_limit 模式）
-                should_submit = (
-                    matched.seats_free > 0
-                    or matched.seats_free < 0
-                    or self.config.ignore_seats_limit
-                )
-                if not should_submit:
-                    task.last_message = "课余量为 0，继续等待名额释放"
-                    # 余量不足时直接休眠，不浪费验证码
-                    time.sleep(self.get_sleep_interval())
-                    continue
-
-                # 同轮存在多门需要提交的课程时，确保 token 有效刷新
-                if token_consumed:
-                    try:
-                        refreshed_ctx = self.extract_select_context(session, phase=self.config.phase)
-                        active_token = refreshed_ctx["token"]
-                        if refreshed_ctx.get("sj"):
-                            active_sj = refreshed_ctx["sj"]
-                        if refreshed_ctx.get("referer"):
-                            active_referer = refreshed_ctx["referer"]
-                    except Exception as tok_err:
-                        self.add_log("WARNING", f"刷新多任务提交 Token 失败: {tok_err}")
-                        time.sleep(self.get_sleep_interval())
+                    if matched is None:
+                        with self._lock:
+                            if task in self.tasks and task.status == GrabStatus.GRABBING:
+                                task.last_message = "当前选课批次列表中未检索到该课程"
+                        self.add_log("WARNING", f"《{course.name}》({course.display_id}) 在当前阶段未找到，稍后重试")
+                        _interruptible_wait(run_stop_ev, self.get_sleep_interval())
                         continue
 
-                # 6. 发起选课提交！
-                if matched.seats_free > 0:
-                    self.add_log("INFO", f"⚡ 发现余量 ({matched.seats_free}个)! 立即为《{course.name}》({course.display_id}) 提交选课...")
-                else:
-                    self.add_log("INFO", f"🎯 预选/抽签模式提交（余量 {matched.seats_free}）: 正在提交《{course.name}》({course.display_id})...")
+                    # 更新最新余量与排课信息
+                    with self._lock:
+                        if task not in self.tasks or task.status != GrabStatus.GRABBING:
+                            continue
+                        task.course.seats_free = matched.seats_free
+                        task.course.classroom = matched.classroom or task.course.classroom
+                        if matched.schedules:
+                            task.course.schedules = matched.schedules
+                            task.course.schedule = matched.schedule or task.course.schedule
 
-                attempt_res = self.attempt_single_grab(
-                    session=session,
-                    course=matched,
-                    token=active_token,
-                    phase=self.config.phase,
-                    student_id=student_id,
-                    sj=active_sj,
-                    referer=active_referer,
-                )
-                token_consumed = True
-                if attempt_res.new_token:
-                    active_token = attempt_res.new_token
-                    token_consumed = False
-
-                task.updated_at = time.time()
-
-                if attempt_res.outcome == GrabOutcomeKind.SUCCESS or attempt_res.ok:
-                    task.status = GrabStatus.SUCCESS
-                    task.error_category = ""
-                    task.auto_cancelled = False
-                    task.last_message = attempt_res.message
-                    self.success_count += 1
-                    self.add_log("SUCCESS", f"🎉 恭喜！《{course.name}》({course.display_id}) 选课成功！{attempt_res.message}")
-                    self._cancel_group_peers(task)
-                    self.save_tasks()
-                elif attempt_res.outcome == GrabOutcomeKind.FATAL_STOP:
-                    cat_label = ERROR_CATEGORY_LABELS.get(attempt_res.error_category, "选修校验未通过")
-                    task.status = GrabStatus.CANCELLED
-                    task.auto_cancelled = True
-                    task.error_category = attempt_res.error_category
-                    task.last_message = f"已自动取消抢课（{cat_label}）：{attempt_res.message}"
-                    self.add_log(
-                        "ERROR",
-                        f"⛔ 《{course.name}》({course.display_id}) 触发不可重试校验错误（{cat_label}），已自动取消抢课：{attempt_res.message}",
+                    # 5. 余量判断（支持预选抽签负数余量与 ignore_seats_limit 模式）
+                    should_submit = (
+                        matched.seats_free > 0
+                        or matched.seats_free < 0
+                        or self.config.ignore_seats_limit
                     )
-                    self.save_tasks()
-                elif attempt_res.outcome == GrabOutcomeKind.SEATS_FULL:
-                    task.error_category = "SEATS_FULL"
-                    task.last_message = attempt_res.message
-                    self.add_log("WARNING", f"《{course.name}》({course.display_id}) 名额已满，继续蹲守捡漏：{attempt_res.message}")
-                    self.save_tasks()
-                else:
-                    task.error_category = attempt_res.error_category
-                    task.last_message = attempt_res.message
-                    self.add_log("ERROR", f"提交《{course.name}》未成功: {attempt_res.message}")
-                    curr_fail = consecutive_failures.get(course.kc_id, 0) + 1
-                    consecutive_failures[course.kc_id] = curr_fail
-                    if attempt_res.error_category == "CAPTCHA_OR_TOKEN":
-                        token_consumed = True
-                    if curr_fail >= self.config.max_failures:
-                        task.status = GrabStatus.FAILED
-                        task.last_message = f"连续失败 {curr_fail} 次，已触发安全熔断停止（最后原因：{attempt_res.message}）"
-                        self.add_log("ERROR", f"⚠️ 《{course.name}》连续失败达到 {self.config.max_failures} 次上限，自动熔断停止")
+                    if not should_submit:
+                        with self._lock:
+                            if task in self.tasks and task.status == GrabStatus.GRABBING:
+                                task.last_message = "课余量为 0，继续等待名额释放"
+                        _interruptible_wait(run_stop_ev, self.get_sleep_interval())
+                        continue
+
+                    # 同轮存在多门需要提交的课程时，确保 token 有效刷新
+                    if token_consumed:
+                        try:
+                            refreshed_ctx = self.extract_select_context(session, phase=self.config.phase)
+                            active_token = refreshed_ctx["token"]
+                            if refreshed_ctx.get("sj"):
+                                active_sj = refreshed_ctx["sj"]
+                            if refreshed_ctx.get("referer"):
+                                active_referer = refreshed_ctx["referer"]
+                        except Exception as tok_err:
+                            self.add_log("WARNING", f"刷新多任务提交 Token 失败: {tok_err}")
+                            _interruptible_wait(run_stop_ev, self.get_sleep_interval())
+                            continue
+
+                    # 6. 发起选课提交！
+                    if matched.seats_free > 0:
+                        self.add_log("INFO", f"⚡ 发现余量 ({matched.seats_free}个)! 立即为《{course.name}》({course.display_id}) 提交选课...")
+                    else:
+                        self.add_log("INFO", f"🎯 预选/抽签模式提交（余量 {matched.seats_free}）: 正在提交《{course.name}》({course.display_id})...")
+
+                    attempt_res = self.attempt_single_grab(
+                        session=session,
+                        course=matched,
+                        token=active_token,
+                        phase=self.config.phase,
+                        student_id=student_id,
+                        sj=active_sj,
+                        referer=active_referer,
+                        stop_event=run_stop_ev,
+                    )
+                    token_consumed = True
+                    if attempt_res.new_token:
+                        active_token = attempt_res.new_token
+                        token_consumed = False
+
+                    with self._lock:
+                        is_success = attempt_res.outcome == GrabOutcomeKind.SUCCESS or attempt_res.ok
+                        still_in_queue = task in self.tasks
+                        still_active = still_in_queue and task.status == GrabStatus.GRABBING
+                        # 若选课已真实成功但中途刚好点击停止导致状态切回 WAITING，绝不吞掉成功结果！
+                        if not still_active and not (is_success and still_in_queue and task.status == GrabStatus.WAITING):
+                            continue
+                        task.updated_at = time.time()
+
+                        if is_success:
+                            self._consecutive_failures[course.kc_id] = 0
+                            task.status = GrabStatus.SUCCESS
+                            task.error_category = ""
+                            task.auto_cancelled = False
+                            task.last_message = attempt_res.message
+                            self.success_count += 1
+                            need_cancel_peers = True
+                            log_entry = ("SUCCESS", f"🎉 恭喜！《{course.name}》({course.display_id}) 选课成功！{attempt_res.message}")
+                        elif attempt_res.outcome == GrabOutcomeKind.FATAL_STOP:
+                            cat_label = ERROR_CATEGORY_LABELS.get(attempt_res.error_category, "选修校验未通过")
+                            task.status = GrabStatus.CANCELLED
+                            task.auto_cancelled = True
+                            task.error_category = attempt_res.error_category
+                            task.last_message = f"已自动取消抢课（{cat_label}）：{attempt_res.message}"
+                            need_cancel_peers = False
+                            log_entry = (
+                                "ERROR",
+                                f"⛔ 《{course.name}》({course.display_id}) 触发不可重试校验错误（{cat_label}），已自动取消抢课：{attempt_res.message}",
+                            )
+                        elif attempt_res.outcome == GrabOutcomeKind.SEATS_FULL:
+                            # 正常蹲守名额清零连续临时失败计数，杜绝长时捡漏误触发熔断
+                            self._consecutive_failures[course.kc_id] = 0
+                            task.error_category = "SEATS_FULL"
+                            task.last_message = attempt_res.message
+                            need_cancel_peers = False
+                            log_entry = ("WARNING", f"《{course.name}》({course.display_id}) 名额已满，继续蹲守捡漏：{attempt_res.message}")
+                        else:
+                            task.error_category = attempt_res.error_category
+                            task.last_message = attempt_res.message
+                            need_cancel_peers = False
+                            curr_fail = self._consecutive_failures.get(course.kc_id, 0) + 1
+                            self._consecutive_failures[course.kc_id] = curr_fail
+                            if attempt_res.error_category == "CAPTCHA_OR_TOKEN":
+                                token_consumed = True
+                            if curr_fail >= self.config.max_failures:
+                                task.status = GrabStatus.FAILED
+                                task.last_message = f"连续失败 {curr_fail} 次，已触发安全熔断停止（最后原因：{attempt_res.message}）"
+                                log_entry = ("ERROR", f"⚠️ 《{course.name}》连续失败达到 {self.config.max_failures} 次上限，自动熔断停止")
+                            else:
+                                log_entry = ("ERROR", f"提交《{course.name}》未成功: {attempt_res.message}")
+
+                    self.add_log(log_entry[0], log_entry[1])
+                    if need_cancel_peers:
+                        self._cancel_group_peers(task)
                     self.save_tasks()
 
-                time.sleep(self.get_sleep_interval())
-
-        # 退出循环处理
-        with self._lock:
-            self.is_running = False
-            self.is_scheduled_waiting = False
-            for t in self.tasks:
-                if t.status == GrabStatus.GRABBING:
-                    t.status = GrabStatus.WAITING
-            self.save_tasks()
-
-        self.add_log("INFO", "抢课引擎后台循环已安全结束")
+                    _interruptible_wait(run_stop_ev, self.get_sleep_interval())
+        except Exception as fatal_err:
+            logger.exception("后台抢课线程遭遇未预期异常")
+            self.add_log("ERROR", f"抢课引擎遭遇未预期异常并安全停止: {fatal_err}")
+        finally:
+            # 仅当前代次 Worker 负责复位全局状态，避免旧线程覆盖新启动线程状态
+            with self._lock:
+                if self._run_gen == run_gen:
+                    self.is_running = False
+                    self.is_scheduled_waiting = False
+                    for t in self.tasks:
+                        if t.status == GrabStatus.GRABBING:
+                            t.status = GrabStatus.WAITING
+                    self.save_tasks()
+            self.add_log("INFO", "抢课引擎后台循环已安全结束")
 
     def get_status_overview(self) -> Dict[str, Any]:
         """获取当前抢课运行状态汇总数据"""

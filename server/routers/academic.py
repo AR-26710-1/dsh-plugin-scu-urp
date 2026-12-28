@@ -5,6 +5,7 @@ import asyncio
 import csv
 import datetime
 import io
+import threading
 import uuid
 from typing import Any, Dict, List, Optional
 
@@ -12,6 +13,10 @@ from fastapi import APIRouter, Body, HTTPException, Query, Response
 from pydantic import BaseModel
 
 import state
+from storage_utils import update_json_atomic
+
+# 独立轻量并发门控：防止 ADB 下载/批量写入等长耗时阻塞操作耗尽 FastAPI 默认 40 线程池
+_adb_semaphore = threading.BoundedSemaphore(2)
 from calendar_exporter import (
     _normalize_alarm_minutes_list,
     append_vevents_to_ics,
@@ -203,17 +208,14 @@ def _merge_official_and_custom_exams(official_data: Optional[Dict[str, Any]]) ->
 
 
 def _get_cached_or_fetch_exams(refresh: bool = False) -> Dict[str, Any]:
-    """获取考试日程；若仍处于考风考纪测试拦截态则绝不写入缓存"""
-    if not refresh:
-        cached = state.api_cache.get("exams", ttl_seconds=300)
-        if isinstance(cached, dict) and not cached.get("quizRequired"):
-            return cached
-    data = state.client.get_exams()
-    if isinstance(data, dict) and not data.get("quizRequired"):
-        state.api_cache.set("exams", data)
-    else:
-        state.api_cache.invalidate("exams")
-    return data
+    """获取考试日程（接入 Single-Flight 与条件缓存：若处于考风考纪测试拦截态则绝不写入缓存）"""
+    return state.api_cache.get_or_fetch(
+        "exams",
+        ttl_seconds=300,
+        fetcher=state.client.get_exams,
+        force_refresh=refresh,
+        cache_if=lambda d: isinstance(d, dict) and not d.get("quizRequired"),
+    )
 
 
 def _build_schedule_ics_bundle(
@@ -364,6 +366,8 @@ async def get_schedule(refresh: bool = Query(default=False, description="是否�
     await asyncio.to_thread(state.ensure_authenticated)
     try:
         return await asyncio.to_thread(_get_cached_or_fetch_schedule, refresh)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"获取课表失败: {str(e)}")
 
@@ -378,6 +382,8 @@ async def get_grades(refresh: bool = Query(default=False, description="是否跳
     await asyncio.to_thread(state.ensure_authenticated)
     try:
         return await asyncio.to_thread(_get_cached_or_fetch_grades, refresh)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"获取成绩失败: {str(e)}")
 
@@ -388,51 +394,65 @@ async def get_exams(refresh: bool = Query(default=False, description="是否跳�
     if state.client.is_logged_in and not refresh:
         cached = state.api_cache.get("exams", ttl_seconds=300)
         if isinstance(cached, dict) and not cached.get("quizRequired"):
-            return _merge_official_and_custom_exams(cached)
+            return await asyncio.to_thread(_merge_official_and_custom_exams, cached)
     await asyncio.to_thread(state.ensure_authenticated)
     try:
         official_data = await asyncio.to_thread(_get_cached_or_fetch_exams, refresh)
-        return _merge_official_and_custom_exams(official_data)
+        return await asyncio.to_thread(_merge_official_and_custom_exams, official_data)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"获取考试日程失败: {str(e)}")
 
 
 @router.get("/api/exams/custom")
-async def list_custom_exams():
-    """读取所有手动添加的自主安排考试"""
+def list_custom_exams():
+    """读取所有手动添加的自主安排考试（同步路由避免事件循环锁争抢）"""
     items = [dict(item, isCustom=True) for item in state.load_custom_exams() if isinstance(item, dict)]
     return {"success": True, "customExams": items}
 
 
 @router.post("/api/exams/custom")
 def upsert_custom_exam(req: CustomExamUpsertRequest):
-    """新增或更新一条手动自主安排考试"""
-    existing = [dict(item) for item in state.load_custom_exams() if isinstance(item, dict)]
+    """新增或更新一条手动自主安排考试（单次文件锁原子读改写，防并发 Lost Update）"""
     req_id = (req.id or "").strip()
-    target_idx = next((idx for idx, item in enumerate(existing) if str(item.get("id") or "") == req_id), -1) if req_id else -1
+    saved_record: Dict[str, Any] = {}
 
-    record = _normalize_custom_exam_record(req, existing_id=req_id if target_idx >= 0 else None)
-    if target_idx >= 0:
-        existing[target_idx] = record
-    else:
-        existing.append(record)
+    def _updater(cur: Any) -> List[Dict[str, Any]]:
+        nonlocal saved_record
+        items = [dict(item) for item in (cur if isinstance(cur, list) else []) if isinstance(item, dict)]
+        target_idx = next((idx for idx, item in enumerate(items) if str(item.get("id") or "") == req_id), -1) if req_id else -1
+        record = _normalize_custom_exam_record(req, existing_id=req_id if target_idx >= 0 else None)
+        saved_record = record
+        if target_idx >= 0:
+            items[target_idx] = record
+        else:
+            items.append(record)
+        return items
 
-    ok = state.save_custom_exams(existing)
+    ok, latest = update_json_atomic(state.CUSTOM_EXAMS_FILE, list, _updater)
     if not ok:
         raise HTTPException(status_code=500, detail="保存自主考试记录失败")
-    return {"success": True, "exam": record, "customExams": existing}
+    return {"success": True, "exam": saved_record, "customExams": latest}
 
 
 @router.delete("/api/exams/custom/{exam_id}")
 def delete_custom_exam(exam_id: str):
-    """删除一条手动添加的自主安排考试"""
+    """删除一条手动添加的自主安排考试（单次文件锁原子读改写）"""
     clean_id = (exam_id or "").strip()
-    existing = [dict(item) for item in state.load_custom_exams() if isinstance(item, dict)]
-    next_items = [item for item in existing if str(item.get("id") or "") != clean_id]
-    deleted = len(next_items) != len(existing)
-    if deleted and not state.save_custom_exams(next_items):
+    deleted_flag = False
+
+    def _updater(cur: Any) -> List[Dict[str, Any]]:
+        nonlocal deleted_flag
+        items = [dict(item) for item in (cur if isinstance(cur, list) else []) if isinstance(item, dict)]
+        next_items = [item for item in items if str(item.get("id") or "") != clean_id]
+        deleted_flag = len(next_items) != len(items)
+        return next_items
+
+    ok, latest = update_json_atomic(state.CUSTOM_EXAMS_FILE, list, _updater)
+    if deleted_flag and not ok:
         raise HTTPException(status_code=500, detail="删除自主考试记录失败")
-    return {"success": True, "deleted": deleted, "customExams": next_items}
+    return {"success": True, "deleted": deleted_flag, "customExams": latest}
 
 
 @router.post("/api/exams/discipline-quiz/refresh")
@@ -445,7 +465,9 @@ async def refresh_exam_discipline_quiz():
             state.api_cache.set("exams", data)
         else:
             state.api_cache.invalidate("exams")
-        return _merge_official_and_custom_exams(data)
+        return await asyncio.to_thread(_merge_official_and_custom_exams, data)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"刷新考风考纪题目失败: {str(e)}")
 
@@ -472,9 +494,11 @@ async def submit_exam_discipline_quiz(req: ExamQuizSubmitRequest = Body(default=
                     "message": res.get("message", "获取成功"),
                 }
                 state.api_cache.set("exams", official_snapshot)
-                merged = _merge_official_and_custom_exams(official_snapshot)
+                merged = await asyncio.to_thread(_merge_official_and_custom_exams, official_snapshot)
                 return {**res, **merged}
         return res
+    except HTTPException:
+        raise
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
@@ -697,26 +721,38 @@ def get_adb_calendar_status():
 
 @router.post("/api/calendar/adb/install")
 def install_adb_platform_tools():
-    """从官方源按需下载并解压 Android Platform-Tools 到插件本地数据目录"""
+    """从官方源按需下载并解压 Android Platform-Tools 到插件本地数据目录（限流并发防打满线程池）"""
+    if not _adb_semaphore.acquire(timeout=2.0):
+        raise HTTPException(status_code=429, detail="另一项 ADB 操作正在进行中，请稍候重试")
     try:
         return download_platform_tools()
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"安装 ADB 工具失败: {str(e)}")
+    finally:
+        _adb_semaphore.release()
 
 
 @router.post("/api/calendar/adb/connect")
 def connect_adb_wireless_device(req: AdbConnectRequest):
     """通过无线调试 IP:端口（及可选首次 6 位配对码）连接 Android 手机"""
+    if not _adb_semaphore.acquire(timeout=2.0):
+        raise HTTPException(status_code=429, detail="另一项 ADB 操作正在进行中，请稍候重试")
     try:
         return adb_pair_and_connect(
             host_port=req.hostPort,
             pair_host_port=req.pairHostPort or "",
             pair_code=req.pairCode or "",
         )
+    except HTTPException:
+        raise
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        _adb_semaphore.release()
 
 
 @router.get("/api/calendar/adb/inspect")
@@ -749,6 +785,8 @@ def sync_calendar_via_adb(req: AdbCalendarSyncRequest):
     if kind not in ("schedule", "exams", "combined"):
         raise HTTPException(status_code=400, detail=f"不支持的同步类型: {req.kind}")
 
+    if not _adb_semaphore.acquire(timeout=2.0):
+        raise HTTPException(status_code=429, detail="另一项 ADB 日历同步任务正在进行中，请稍候重试")
     try:
         if kind == "exams":
             exams_list = _resolve_exams_list_for_sync()
@@ -832,17 +870,23 @@ def sync_calendar_via_adb(req: AdbCalendarSyncRequest):
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"同步到 Android 日历失败: {str(e)}")
+    finally:
+        _adb_semaphore.release()
 
 
 @router.post("/api/calendar/adb/cleanup")
 def cleanup_adb_synced_calendar(req: AdbCalendarCleanupRequest):
-    """清理手机日历中由本插件直写的历史课表/考试日程"""
+    """清理手机日历中由本插件直写的历史课表/考试日程（与同步共享 ADB 并发槽防互踩）"""
+    if not _adb_semaphore.acquire(blocking=False):
+        raise HTTPException(status_code=429, detail="当前已有 Android 日历同步/清理任务正在执行，请稍候完成后重试")
     try:
         return cleanup_synced_events(serial=req.serial, scope=req.scope)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        _adb_semaphore.release()
 
 
 @router.get("/api/grades/export-csv")
@@ -892,6 +936,8 @@ def export_grades_csv(
             "onlyRequired": onlyRequired,
             "downloadUrl": f"/api/grades/export-csv?onlyRequired={'true' if onlyRequired else 'false'}&download=true",
         }
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"导出成绩单失败: {str(e)}")
 
@@ -927,22 +973,28 @@ def get_free_classrooms_api(
             min_capacity=minCapacity,
             only_current_free=onlyFreeNow,
         )
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"获取空闲自习室信息失败: {str(e)}")
 
 
 @router.get("/api/todos")
-async def get_todos_api():
-    """获取所有课程随堂备忘录与作业待办（命中 stat 缓存时零磁盘 I/O 与零线程池调度）"""
+def get_todos_api():
+    """获取所有课程随堂备忘录与作业待办（同步路由避免事件循环锁争抢）"""
     return {"todos": state.load_todos()}
 
 
 @router.post("/api/todos")
 def save_todos_api(payload: dict = Body(...)):
-    """保存或更新课程随堂备忘录与作业待办（线程安全原子持久化）"""
+    """保存或更新课程随堂备忘录与作业待办（线程安全原子持久化 + 写盘失败返回 500）"""
     todos = payload.get("todos", [])
+    if not isinstance(todos, list):
+        raise HTTPException(status_code=400, detail="todos 参数必须为数组")
     ok = state.save_todos(todos)
-    return {"success": ok, "todos": todos}
+    if not ok:
+        raise HTTPException(status_code=500, detail="持久化保存待办事项失败，请检查磁盘空间或权限")
+    return {"success": True, "todos": todos}
 
 
 def _fetch_program_scheme_with_cache(refresh: bool = False) -> Dict[str, Any]:
@@ -972,5 +1024,7 @@ async def get_program_scheme_api(refresh: bool = Query(default=False, descriptio
             lambda: _fetch_program_scheme_with_cache(refresh=refresh),
             refresh,
         )
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"获取培养方案数据失败: {str(e)}")

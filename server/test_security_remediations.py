@@ -3,16 +3,21 @@ Issue #606 安全整改专项自动化回归测试脚本（已全面隔离凭据
 验证项目：
 1. /api/auth/saved-credentials 严禁泄露明文 password 字段 (只允许 hasSaved, username, studentName, authType)
 2. 本地 API 安全鉴权中间件拦截效果 (未携带/错误 Token 均返回 401)
-3. 免鉴权白名单验证 (/api/status, /api/health, /docs, /openapi.json 正常放行)
+3. 免鉴权白名单验证 (/api/status, /api/health 正常放行；/docs, /redoc, /openapi.json 默认鉴权拦截 401，仅 SCU_ENABLE_DOCS=1 免鉴权开放)
 4. X-Auth-Token 与 Authorization: Bearer <token> 合法鉴权放行
 5. /api/auth/token 本地防跨站来源隔离测试 (第三方恶意 Origin 及 Origin: null 均阻断 403)
 6. /api/login 与 /api/auth/login 的 use_saved 后台委托登录参数支持
 7. CORS 预检严格收紧（仅放行受信任本地/Webview 来源，且 allow_credentials=False）
+8. 全局异常敏感片段脱敏（token=/password=/secret=/ticket=/Bearer/cli_/tkt_ 及主密钥明文）
 """
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
+
+import requests
 
 # 添加 server 目录到 sys.path
 SERVER_DIR = Path(__file__).resolve().parent
@@ -21,6 +26,7 @@ if str(SERVER_DIR) not in sys.path:
 
 from fastapi.testclient import TestClient
 
+import app as app_module
 import state
 from app import app, cred_store as _exported_cred_store  # 验证向后兼容导出
 from auth_security import get_secret_token
@@ -75,8 +81,21 @@ class TestSecurityRemediations(unittest.TestCase):
         self.assertEqual(r_health.status_code, 200)
         self.assertEqual(r_health.json().get("status"), "ok")
 
-        r_docs = self.client.get("/openapi.json")
-        self.assertEqual(r_docs.status_code, 200)
+        # 默认关闭 OpenAPI/Swagger 免鉴权公开访问；携带有效 Token 正常返回 200；SCU_ENABLE_DOCS=1 时免鉴权放行
+        for doc_path in ("/openapi.json", "/docs", "/redoc"):
+            r_doc_anon = self.client.get(doc_path)
+            self.assertEqual(
+                r_doc_anon.status_code,
+                401,
+                f"默认模式下 {doc_path} 未携带 Token 应返回 401，实际: {r_doc_anon.status_code}",
+            )
+
+        r_docs_auth = self.client.get("/openapi.json", headers=self.headers_x_token)
+        self.assertEqual(r_docs_auth.status_code, 200)
+
+        with mock.patch.dict(os.environ, {"SCU_ENABLE_DOCS": "1"}, clear=False):
+            r_docs_public = self.client.get("/openapi.json")
+            self.assertEqual(r_docs_public.status_code, 200)
 
     def test_02_sensitive_endpoints_blocked_without_token(self):
         """测试 2: 敏感端点在无 Token 或错误 Token 时必须返回 401 Unauthorized"""
@@ -247,6 +266,75 @@ class TestSecurityRemediations(unittest.TestCase):
                 },
             )
             self.assertNotIn("access-control-allow-origin", r_bad.headers)
+
+    def test_08_global_exception_sensitive_redaction(self):
+        """测试 8: 全局 500/503/504 异常返回文本严禁泄露敏感令牌、密码或票据"""
+        sample = (
+            "https://example.edu/login?token=abc987&auth_token=xyz654&password=MySecretPass123"
+            "&secret=secVal&ticket=tkt_1234567890abcdef1234 "
+            'payload={"password":"JsonPass!1","token":"JsonTok!2"} '
+            "Authorization: Bearer bearer_raw_token_999 "
+            "ref=cli_1234567890abcdef1234 "
+            f"master={self.valid_token}"
+        )
+        redacted = app_module.sanitize_sensitive_text(sample)
+        for leaked in (
+            "abc987",
+            "xyz654",
+            "MySecretPass123",
+            "secVal",
+            "tkt_1234567890abcdef1234",
+            "JsonPass!1",
+            "JsonTok!2",
+            "bearer_raw_token_999",
+            "cli_1234567890abcdef1234",
+            self.valid_token,
+        ):
+            self.assertNotIn(leaked, redacted, f"脱敏结果仍泄露敏感片段: {leaked}")
+        self.assertIn("token=***", redacted)
+        self.assertIn("password=***", redacted)
+        self.assertIn("ticket=***", redacted)
+        self.assertIn("Bearer ***", redacted)
+        self.assertEqual(
+            app_module.sanitize_sensitive_text("普通中文业务错误: 学号格式不正确"),
+            "普通中文业务错误: 学号格式不正确",
+        )
+
+        # 通过 raise_server_exceptions=False 端到端校验 500 / 503 全局异常处理器脱敏
+        safe_client = TestClient(app, raise_server_exceptions=False)
+        err_msg = (
+            "boom password=MySecretPass123&token=abc987"
+            "&ticket=tkt_1234567890abcdef1234"
+        )
+        with mock.patch.object(
+            state.cred_store,
+            "load_credentials",
+            side_effect=RuntimeError(err_msg),
+        ):
+            r_500 = safe_client.get("/api/auth/saved-credentials", headers=self.headers_x_token)
+        self.assertEqual(r_500.status_code, 500)
+        detail_500 = r_500.json().get("detail", "")
+        self.assertIn("password=***", detail_500)
+        self.assertIn("token=***", detail_500)
+        self.assertIn("ticket=***", detail_500)
+        self.assertNotIn("MySecretPass123", detail_500)
+        self.assertNotIn("abc987", detail_500)
+        self.assertNotIn("tkt_1234567890abcdef1234", detail_500)
+
+        with mock.patch.object(
+            state.cred_store,
+            "load_credentials",
+            side_effect=requests.exceptions.ConnectionError(err_msg),
+        ):
+            r_503 = safe_client.get("/api/auth/saved-credentials", headers=self.headers_x_token)
+        self.assertEqual(r_503.status_code, 503)
+        detail_503 = r_503.json().get("detail", "")
+        self.assertIn("password=***", detail_503)
+        self.assertIn("token=***", detail_503)
+        self.assertIn("ticket=***", detail_503)
+        self.assertNotIn("MySecretPass123", detail_503)
+        self.assertNotIn("abc987", detail_503)
+        self.assertNotIn("tkt_1234567890abcdef1234", detail_503)
 
 
 if __name__ == "__main__":

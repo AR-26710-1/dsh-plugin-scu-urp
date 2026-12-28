@@ -18,12 +18,162 @@ import sys
 import time
 import hashlib
 import datetime
+import functools
+import hashlib
+import html
+import io
+import json
+import logging
+import re
+import sys
 import threading
-from typing import Dict, Any, List, Optional, Tuple
+import time
+from typing import Any, Callable, Dict, List, Optional, Tuple
 import requests
 from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 from ocr_service import get_ocr
+
+_logger = logging.getLogger("SCUUrpClient")
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    if val is None or val == "":
+        return default
+    try:
+        return float(val)
+    except (ValueError, TypeError):
+        return default
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    if val is None or val == "":
+        return default
+    try:
+        return int(float(str(val).strip()))
+    except (ValueError, TypeError):
+        return default
+
+
+def _as_dict(val: Any) -> Dict[str, Any]:
+    return val if isinstance(val, dict) else {}
+
+
+def _as_list(val: Any) -> List[Any]:
+    return val if isinstance(val, list) else []
+
+
+def _normalize_timeout(timeout: Any) -> Tuple[float, float]:
+    if isinstance(timeout, tuple) and len(timeout) == 2:
+        return (float(timeout[0]), float(timeout[1]))
+    try:
+        read_t = max(1.0, float(timeout))
+    except (TypeError, ValueError):
+        read_t = 15.0
+    return (3.05, read_t)
+
+
+def _is_valid_image_bytes(content: bytes) -> bool:
+    if not content or len(content) < 4:
+        return False
+    # JPEG / PNG / GIF / BMP / WebP 魔数校验，防止 502 HTML 维护页喂给 OCR 崩溃
+    return (
+        content.startswith(b"\xff\xd8\xff")
+        or content.startswith(b"\x89PNG")
+        or content.startswith(b"GIF8")
+        or content.startswith(b"BM")
+        or (len(content) >= 12 and content[:4] == b"RIFF" and content[8:12] == b"WEBP")
+    )
+
+
+def _build_urp_adapter() -> HTTPAdapter:
+    retry = Retry(
+        total=1,
+        connect=1,
+        read=0,
+        status=0,
+        allowed_methods=frozenset(["GET", "HEAD", "OPTIONS"]),
+    )
+    return HTTPAdapter(pool_connections=16, pool_maxsize=32, max_retries=retry)
+
+
+def _parse_json_safe(resp: Any, service_name: str = "教务系统") -> Any:
+    try:
+        return resp.json()
+    except Exception as exc:
+        status_code = getattr(resp, "status_code", "?")
+        snippet = re.sub(r"\s+", " ", (getattr(resp, "text", "") or "")[:120]).strip()
+        raise RuntimeError(
+            f"{service_name}返回非 JSON 响应 (HTTP {status_code})，可能正在维护或限流: {snippet}"
+        ) from exc
+
+
+def _sm3_pure_python(data: bytes) -> str:
+    """标准国密 GM/T 0004-2012 SM3 纯 Python 实现（仅在 OpenSSL 未编译 sm3 时作为精确后备）"""
+    def _rotl(x: int, n: int) -> int:
+        n &= 31
+        return ((x << n) | (x >> (32 - n))) & 0xFFFFFFFF
+
+    def _p0(x: int) -> int:
+        return x ^ _rotl(x, 9) ^ _rotl(x, 17)
+
+    def _p1(x: int) -> int:
+        return x ^ _rotl(x, 15) ^ _rotl(x, 23)
+
+    iv = [
+        0x7380166F, 0x4914B2B9, 0x172442D7, 0xDA8A0600,
+        0xA96F30BC, 0x163138AA, 0xE38DEE4D, 0xB0FB0E4E,
+    ]
+    msg = bytearray(data)
+    bit_len = len(msg) * 8
+    msg.append(0x80)
+    while (len(msg) % 64) != 56:
+        msg.append(0)
+    msg.extend(bit_len.to_bytes(8, "big"))
+
+    v = iv
+    for offset in range(0, len(msg), 64):
+        block = msg[offset:offset + 64]
+        w = [int.from_bytes(block[i:i + 4], "big") for i in range(0, 64, 4)]
+        for j in range(16, 68):
+            w.append(
+                (_p1(w[j - 16] ^ w[j - 9] ^ _rotl(w[j - 3], 15)) ^ _rotl(w[j - 13], 7) ^ w[j - 6])
+                & 0xFFFFFFFF
+            )
+        w1 = [w[j] ^ w[j + 4] for j in range(64)]
+        a, b, c, d, e, f, g, h = v
+        for j in range(64):
+            t_j = 0x79CC4519 if j < 16 else 0x7A879D8A
+            ss1 = _rotl((_rotl(a, 12) + e + _rotl(t_j, j)) & 0xFFFFFFFF, 7)
+            ss2 = ss1 ^ _rotl(a, 12)
+            if j < 16:
+                ff = a ^ b ^ c
+                gg = e ^ f ^ g
+            else:
+                ff = (a & b) | (a & c) | (b & c)
+                gg = (e & f) | ((~e & 0xFFFFFFFF) & g)
+            tt1 = (ff + d + ss2 + w1[j]) & 0xFFFFFFFF
+            tt2 = (gg + h + ss1 + w[j]) & 0xFFFFFFFF
+            d = c
+            c = _rotl(b, 9)
+            b = a
+            a = tt1
+            h = g
+            g = _rotl(f, 19)
+            f = e
+            e = _p0(tt2)
+        v = [v[0] ^ a, v[1] ^ b, v[2] ^ c, v[3] ^ d, v[4] ^ e, v[5] ^ f, v[6] ^ g, v[7] ^ h]
+    return "".join(f"{x:08x}" for x in v)
+
+
+class _InflightSlot:
+    __slots__ = ("event", "result", "exc")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.result: Any = None
+        self.exc: Optional[BaseException] = None
 
 # 模块级预编译高频正则与常量查找表，消除热路径反复编译与临时 dict 构造
 _RE_TOKEN_1 = re.compile(r'(?:id|name)=[\'"]tokenValue[\'"][^>]*value=[\'"]([^\'"]+)[\'"]', re.IGNORECASE)
@@ -36,6 +186,10 @@ _RE_INPUT_VAL = re.compile(r'value=[\'"]([^\'"]*)[\'"]')
 _RE_NON_ALNUM = re.compile(r'[^a-zA-Z0-9]')
 _RE_USER_NAME = re.compile(r'class="userName"[^>]*>([^<]+)<')
 _RE_STUDENT_ID = re.compile(r'(\d{13})')
+_RE_ALERT_BLOCK = re.compile(r'<div[^>]*class="[^"]*alert[^"]*"[^>]*>([\s\S]*?)</div>', re.IGNORECASE)
+_RE_REMAINING_TIME_1 = re.compile(r'(?:id|name)=[\'"]remainingTime[\'"][^>]*value=[\'"](\d+)[\'"]', re.IGNORECASE)
+_RE_REMAINING_TIME_2 = re.compile(r'value=[\'"](\d+)[\'"][^>]*(?:id|name)=[\'"]remainingTime[\'"]', re.IGNORECASE)
+_RE_REMAINING_SECONDS = re.compile(r'(\d+)\s*秒')
 _RE_ERROR_CODE = re.compile(r'[?&]errorCode=([^&#]+)')
 _RE_ALERT_TEXT = re.compile(r'class="[^"]*alert[^"]*"[^>]*>(?:[\s\S]*?<strong>[^<]*</strong>)?\s*([^<]+)')
 _RE_WEEK_DESC_RANGE = re.compile(r'(?:第)?(\d+)(?:[-~至到](\d+))?周(?:\(([单双])\))?')
@@ -177,7 +331,7 @@ class SCUUrpClient:
         self.session = requests.Session()
         # 避坑要点：禁用环境代理，防止校园网内网路由被系统科学上网工具劫持
         self.session.trust_env = False
-        _adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32)
+        _adapter = _build_urp_adapter()
         self.session.mount("http://", _adapter)
         self.session.mount("https://", _adapter)
         self.headers = {
@@ -191,11 +345,18 @@ class SCUUrpClient:
         self._ocr_instance = None
         self.is_logged_in = False
         self.student_name = ""
+        # 跨模块回调：统一认证/扫码模式下会话过期时，在锁外调用此回调透明续期（防 AB-BA 死锁）
+        self.sso_reauth_callback: Optional[Callable[[], Any]] = None
+        # Single-Flight 认证纪元与进程内锁号冷却熔断器
+        self._auth_epoch: int = 0
+        self._locked_until_mono: float = 0.0
+        self._locked_msg: str = ""
+        self._sso_lock = threading.RLock()
         self._sso_sessions: Dict[str, Dict[str, Any]] = {}
         # 性能缓存：整楼自习室原始占用矩阵 (120s TTL)、专业学院信息与培养方案树 (30min TTL)
         self._cache_lock = threading.RLock()
         self._classroom_raw_cache: Dict[Tuple[str, str, str], Tuple[float, Dict[str, Any]]] = {}
-        self._classroom_inflight: Dict[Tuple[str, str, str], threading.Event] = {}
+        self._classroom_inflight: Dict[Tuple[str, str, str], _InflightSlot] = {}
         self._program_cache: Dict[Tuple[str, str], Tuple[float, Tuple[float, str, List[Dict[str, Any]]]]] = {}
         self._cached_college: str = ""
         self._cached_major: str = ""
@@ -213,12 +374,12 @@ class SCUUrpClient:
 
     @staticmethod
     def _sm3_hex(s: str) -> str:
-        """国密 SM3 哈希计算（支持 Python 3.12 原生 hashlib.new('sm3')）"""
+        """国密 SM3 哈希计算（优先 OpenSSL 原生 sm3，不支持时使用纯 Python 国密标准实现，严禁回退 MD5）"""
+        raw = s.encode("utf-8")
         try:
-            return hashlib.new("sm3", s.encode("utf-8")).hexdigest().lower()
+            return hashlib.new("sm3", raw).hexdigest().lower()
         except Exception:
-            # 极少数环境下不支持时安全回退 md5
-            return hashlib.md5(s.encode("utf-8")).hexdigest()
+            return _sm3_pure_python(raw)
 
     @classmethod
     def _hex_md5(cls, string: str, ver: str = "") -> str:
@@ -254,16 +415,31 @@ class SCUUrpClient:
 
     def update_credentials(self, username: str, password: str):
         with self._session_lock:
+            changed = (username != self.username) or (password != self.password)
             self.username = username
             self.password = password
             self.is_logged_in = False
+            if changed:
+                self._locked_until_mono = 0.0
+                self._locked_msg = ""
 
-    def update_session(self, session: requests.Session, username: str = "", student_name: str = ""):
+    def update_session(
+        self,
+        session: requests.Session,
+        username: str = "",
+        student_name: str = "",
+        clear_password: bool = True,
+    ):
         """从统一认证中枢注入已登录的 requests.Session 与用户信息"""
         with self._session_lock:
             self.session.cookies.clear()
             self.session.cookies.update(session.cookies)
             self.is_logged_in = True
+            self._auth_epoch += 1
+            self._locked_until_mono = 0.0
+            self._locked_msg = ""
+            if clear_password:
+                self.password = ""
             if username:
                 self.username = username
             if student_name:
@@ -276,12 +452,89 @@ class SCUUrpClient:
             self.password = ""
             self.student_name = ""
             self.is_logged_in = False
+            self._auth_epoch += 1
+            self._locked_until_mono = 0.0
+            self._locked_msg = ""
             self.session.cookies.clear()
+        with self._sso_lock:
+            old_sso = list(self._sso_sessions.values())
+            self._sso_sessions.clear()
+        for rec in old_sso:
+            sess = rec.get("session")
+            if sess is not None:
+                try:
+                    sess.close()
+                except Exception:
+                    pass
         with self._cache_lock:
             self._classroom_raw_cache.clear()
             self._program_cache.clear()
             self._cached_college = ""
             self._cached_major = ""
+        with self._exam_quiz_lock:
+            self._exam_quiz_state = None
+
+    @staticmethod
+    def _extract_alert_text(resp_text: str) -> str:
+        """完整提取教务处 alert 提示框纯文本（避免内嵌 <button> 截断）"""
+        if not resp_text:
+            return ""
+        m_blk = _RE_ALERT_BLOCK.search(resp_text)
+        if m_blk:
+            inner = re.sub(r"<button[\s\S]*?</button>", " ", m_blk.group(1), flags=re.IGNORECASE)
+            inner = html.unescape(_RE_HTML_TAG.sub(" ", inner))
+            cleaned = _RE_WHITESPACE.sub(" ", inner).strip()
+            if cleaned:
+                return cleaned
+        m_alt = _RE_ALERT_TEXT.search(resp_text)
+        return m_alt.group(1).strip() if m_alt else ""
+
+    @staticmethod
+    def _detect_account_lock(resp_text: str, final_url: str = "") -> Optional[int]:
+        """检测页面或跳转 URL 是否处于账号锁定状态，返回预计剩余锁定秒数（未锁定返回 None）"""
+        text = resp_text or ""
+        url = final_url or ""
+        locked = (
+            "accountLocked" in url
+            or "账号已被锁定" in text
+            or "账户已被锁定" in text
+            or "账号被锁定" in text
+        )
+        if not locked:
+            return None
+        m_rem = _RE_REMAINING_TIME_1.search(text) or _RE_REMAINING_TIME_2.search(text)
+        if m_rem:
+            return max(10, int(m_rem.group(1)))
+        m_sec = _RE_REMAINING_SECONDS.search(text)
+        if m_sec:
+            return max(10, int(m_sec.group(1)))
+        return 180
+
+    @staticmethod
+    def _is_auth_expired_response(resp: Any) -> bool:
+        """精准判定响应是否属于教务会话过期（避免 JSON 业务正文含'登录'二字误触发重登）"""
+        if resp is None:
+            return False
+        url = str(getattr(resp, "url", "") or "")
+        status_code = getattr(resp, "status_code", 200)
+        if "/login" in url or status_code in (302, 401):
+            return True
+        headers = getattr(resp, "headers", None) or {}
+        ct = str(headers.get("Content-Type") or headers.get("content-type") or "").lower()
+        if "application/json" in ct:
+            return False
+        snippet = (getattr(resp, "text", "") or "")[:1500]
+        if not snippet:
+            return False
+        return (
+            "j_spring_security_check" in snippet
+            or 'name="j_username"' in snippet
+            or "name='j_username'" in snippet
+            or 'name="j_password"' in snippet
+            or "name='j_password'" in snippet
+            or "<title>登录" in snippet
+            or ("<title>四川大学综合教务系统" in snippet and "登录" in snippet)
+        )
 
     def _get_cookie_safe(self, name: str) -> str:
         """安全读取 Cookie，避免 requests 抛出 CookieConflictError"""
@@ -302,40 +555,69 @@ class SCUUrpClient:
         if not self.username or not self.password:
             return False, "学号或密码为空"
 
+        now_mono = time.monotonic()
+        if now_mono < self._locked_until_mono:
+            wait_sec = int(self._locked_until_mono - now_mono) + 1
+            return False, f"教务系统账号处于临时锁定保护期，请等待约 {wait_sec} 秒后再试（期间请勿重试以免刷新锁定时长）"
+
         for attempt in range(1, max_retries + 1):
             try:
                 # 每次登录尝试前清空旧会话，确保干净的环境
                 self.session.cookies.clear()
 
                 # 1. 访问登录页面
-                login_page_resp = self.session.get(f"{self.BASE_URL}/login", headers=self.headers, timeout=12)
-                html = login_page_resp.text
+                login_page_resp = self.session.get(
+                    f"{self.BASE_URL}/login",
+                    headers=self.headers,
+                    timeout=(3.05, 12.0),
+                )
+                page_html = login_page_resp.text or ""
+
+                if login_page_resp.status_code != 200:
+                    if attempt < max_retries:
+                        time.sleep(0.4 * attempt)
+                        continue
+                    return False, f"教务系统登录页响应异常 (HTTP {login_page_resp.status_code})，请稍后重试"
+
+                # 登录前优先检查锁号状态，严禁在锁定期间提交 POST 刷新锁定时长
+                lock_rem = self._detect_account_lock(page_html, login_page_resp.url)
+                if lock_rem is not None:
+                    cool_sec = lock_rem + 30
+                    self._locked_until_mono = time.monotonic() + cool_sec
+                    self._locked_msg = f"教务系统账号已被临时锁定，请等待约 {cool_sec} 秒后再试（期间请勿重试以免刷新锁定时长）"
+                    return False, self._locked_msg
 
                 # 提取动态 tokenValue 与加密类型 loginEncodeType
-                token_match = re.search(r'(?:id|name)=[\'"]tokenValue[\'"][^>]*value=[\'"]([^\'"]+)[\'"]', html, re.IGNORECASE) or \
-                              re.search(r'value=[\'"]([^\'"]+)[\'"][^>]*(?:id|name)=[\'"]tokenValue[\'"]', html, re.IGNORECASE)
+                token_match = _RE_TOKEN_1.search(page_html) or _RE_TOKEN_2.search(page_html)
                 token_value = token_match.group(1) if token_match else ""
+                if not token_value:
+                    if attempt < max_retries:
+                        time.sleep(0.4 * attempt)
+                        continue
+                    return False, "教务系统登录页未返回安全 tokenValue（可能正在维护或被网关拦截），已中止提交以保护账号"
 
-                encode_match = re.search(r'(?:id|name)=[\'"]loginEncodeType[\'"][^>]*value=[\'"]([^\'"]+)[\'"]', html, re.IGNORECASE) or \
-                               re.search(r'value=[\'"]([^\'"]+)[\'"][^>]*(?:id|name)=[\'"]loginEncodeType[\'"]', html, re.IGNORECASE)
+                encode_match = _RE_ENCODE_1.search(page_html) or _RE_ENCODE_2.search(page_html)
                 encode_type = encode_match.group(1).lower() if encode_match else "md5"
 
                 hidden_inputs = {}
-                for m in re.finditer(r'<input[^>]+type=[\'"]hidden[\'"][^>]*>', html, re.IGNORECASE):
+                for m in _RE_HIDDEN_INPUT.finditer(page_html):
                     tag = m.group(0)
-                    name_m = re.search(r'name=[\'"]([^\'"]+)[\'"]', tag)
-                    val_m = re.search(r'value=[\'"]([^\'"]*)[\'"]', tag)
+                    name_m = _RE_INPUT_NAME.search(tag)
+                    val_m = _RE_INPUT_VAL.search(tag)
                     if name_m and val_m:
                         hidden_inputs[name_m.group(1)] = val_m.group(1)
 
-                # 2. 获取验证码图片，并清洗噪点确保 4 位有效字母数字
+                # 2. 获取验证码图片，校验图像魔数并清洗噪点确保 4 位有效字母数字
                 captcha_code = ""
                 captcha_attempts = 0
                 while len(captcha_code) != 4 and captcha_attempts < 3:
                     captcha_attempts += 1
                     timestamp = int(time.time() * 1000)
                     captcha_url = f"{self.BASE_URL}/img/captcha.jpg?_={timestamp}"
-                    captcha_resp = self.session.get(captcha_url, timeout=12)
+                    captcha_resp = self.session.get(captcha_url, timeout=(3.05, 12.0))
+
+                    if captcha_resp.status_code != 200 or not _is_valid_image_bytes(captcha_resp.content):
+                        continue
 
                     if self.ocr is None:
                         return False, "未安装或无法加载 ddddocr 识别引擎"
@@ -354,7 +636,7 @@ class SCUUrpClient:
 
                     raw_code = self.ocr.classification(captcha_resp.content)
                     # 过滤可能识别出的噪点标点符号（如 '+', '-', '.'）和中文乱码，保留 4 位字母数字
-                    clean_code = re.sub(r"[^a-zA-Z0-9]", "", raw_code)
+                    clean_code = _RE_NON_ALNUM.sub("", raw_code)
                     if len(clean_code) == 4:
                         captcha_code = clean_code
                         break
@@ -364,6 +646,8 @@ class SCUUrpClient:
                         break
 
                 if not captcha_code:
+                    if attempt < max_retries:
+                        time.sleep(0.3)
                     continue
 
                 # 3. 构造请求载荷与头部（动态 tokenValue 双重 MD5 / SM3 拼接 * 加密）
@@ -387,36 +671,46 @@ class SCUUrpClient:
                     data=payload,
                     headers=post_headers,
                     allow_redirects=True,
-                    timeout=15,
+                    timeout=(3.05, 15.0),
                 )
 
-                resp_text = login_resp.text
-                final_url = login_resp.url
+                resp_text = login_resp.text or ""
+                final_url = login_resp.url or ""
 
                 # 1. 登录成功判断
                 if "退出系统" in resp_text or "/student/" in final_url or "top_img" in resp_text:
                     self.is_logged_in = True
-                    name_match = re.search(r'class="userName"[^>]*>([^<]+)<', resp_text)
+                    self._auth_epoch += 1
+                    self._locked_until_mono = 0.0
+                    self._locked_msg = ""
+                    name_match = _RE_USER_NAME.search(resp_text)
                     if name_match:
                         self.student_name = name_match.group(1).strip()
                     return True, "登录成功"
 
-                # 2. 从重定向 URL 中的 errorCode 参数精准提取错误类型
-                error_code_match = re.search(r'[?&]errorCode=([^&#]+)', final_url)
+                # 2. 优先检查锁号状态（搜全文，置于密码错误之前，防止锁号假象误判继续刷新锁期）
+                post_lock_rem = self._detect_account_lock(resp_text, final_url)
+                if post_lock_rem is not None:
+                    cool_sec = post_lock_rem + 30
+                    self._locked_until_mono = time.monotonic() + cool_sec
+                    self._locked_msg = f"教务系统账号已被临时锁定，请等待约 {cool_sec} 秒后再试（期间请勿重试以免刷新锁定时长）"
+                    return False, self._locked_msg
+
+                # 3. 从重定向 URL 中的 errorCode 参数精准提取错误类型
+                error_code_match = _RE_ERROR_CODE.search(final_url)
                 error_code = error_code_match.group(1) if error_code_match else ""
 
-                # 3. 从页面 alert 提示框中提取教务处真实提示文字
-                alert_text = ""
-                alert_match = re.search(r'class="[^"]*alert[^"]*"[^>]*>(?:[\s\S]*?<strong>[^<]*</strong>)?\s*([^<]+)', resp_text)
-                if alert_match:
-                    alert_text = alert_match.group(1).strip()
+                # 4. 从页面 alert 提示框中完整提取教务处真实提示文字（防 <button> 截断）
+                alert_text = self._extract_alert_text(resp_text)
+
+                if error_code == "accountLocked" or "锁定" in alert_text:
+                    cool_sec = 210
+                    self._locked_until_mono = time.monotonic() + cool_sec
+                    return False, f"教务系统提示: 账号已被锁定 ({alert_text or '请等待约 3 分钟后再试，期间切勿重复尝试'})"
 
                 # 精确密码错误诊断（避免被宽泛的“验证码”字样误判为验证码错误）
                 if error_code == "badCredentials" or "用户密码错误" in alert_text or "密码错误" in resp_text:
                     return False, "教务系统提示: 用户密码错误，请检查学号与密码（注意：综合教务系统密码可能与学校统一认证密码不同）"
-
-                if error_code == "accountLocked" or "锁定" in alert_text:
-                    return False, f"教务系统提示: 账号已被锁定 ({alert_text or '请稍后再试或联系教务管理员'})"
 
                 if error_code == "badCaptcha" or "验证码错误" in alert_text:
                     if attempt < max_retries:
@@ -425,8 +719,10 @@ class SCUUrpClient:
                     return False, "验证码识别错误，重试超限"
 
                 if "token校验失败" in resp_text or error_code == "invalidToken":
-                    time.sleep(0.3)
-                    continue
+                    if attempt < max_retries:
+                        time.sleep(0.3)
+                        continue
+                    return False, "教务系统安全 token 校验失败，请稍后重试"
 
                 # 兜底返回真实服务端 alert
                 if alert_text:
@@ -434,32 +730,64 @@ class SCUUrpClient:
 
                 if attempt >= max_retries:
                     return False, "登录未能成功，请检查学号与密码是否正确"
+                time.sleep(0.35 * attempt)
 
             except Exception as e:
                 if attempt >= max_retries:
                     return False, f"登录网络异常: {str(e)}"
-                if attempt >= max_retries:
-                    return False, f"登录网络异常: {str(e)}"
+                time.sleep(0.35 * attempt)
 
         return False, "教务系统登录未能成功，请检查网络或账号密码"
 
     def request(self, method: str, path: str, **kwargs) -> requests.Response:
         """
-        带自动重连与会话保活的统一请求封装：
-        常规已登录请求直接利用 urllib3 线程安全连接池并发执行（不持有重锁阻塞其他并行查询），
-        仅在检测到会话失效需要重登时进入 _session_lock Single-Flight 保护。
+        带真 Single-Flight 自动重连与会话保活的统一请求封装：
+        - 常规已登录请求直接利用 urllib3 线程安全连接池并发执行（不持重锁）
+        - 统一认证/扫码模式下，必须在未持有 _session_lock 的锁外调用 sso_reauth_callback（防 AB-BA 死锁）
+        - legacy_urp 密码模式下，在 _session_lock 内校验 _auth_epoch，避免并发连环重登踩空 Cookie
         """
         url = path if path.startswith("http") else f"{self.BASE_URL}{path}"
         extra_headers = kwargs.pop("headers", None)
         req_headers = {**self.headers, **extra_headers} if isinstance(extra_headers, dict) else self.headers
-        req_timeout = kwargs.pop("timeout", 15)
+        req_timeout = _normalize_timeout(kwargs.pop("timeout", 15))
+        epoch_before = self._auth_epoch
         resp = self.session.request(method, url, headers=req_headers, timeout=req_timeout, **kwargs)
 
-        # 检查是否重定向到登录页或返回未登录状态
-        if "/login" in resp.url or resp.status_code in (302, 401) or "登录" in resp.text[:400]:
-            with self._session_lock:
-                self.is_logged_in = False
-                ok, msg = self.login()
+        if self._is_auth_expired_response(resp):
+            reauth_cb = self.sso_reauth_callback
+            has_legacy_pwd = bool(self.password)
+            if not has_legacy_pwd and callable(reauth_cb):
+                # 严禁在持有 self._session_lock 时回调 state 层（防与 state.auth_lock 形成 AB-BA 死锁）
+                with self._session_lock:
+                    already_refreshed = (self._auth_epoch != epoch_before and self.is_logged_in)
+                    if not already_refreshed:
+                        self.is_logged_in = False
+                if already_refreshed:
+                    resp = self.session.request(method, url, headers=req_headers, timeout=req_timeout, **kwargs)
+                else:
+                    ok_sso = False
+                    sso_err: Optional[Exception] = None
+                    try:
+                        try:
+                            cb_res = reauth_cb(epoch_before)
+                        except TypeError:
+                            cb_res = reauth_cb()
+                        ok_sso = bool(cb_res) if not isinstance(cb_res, tuple) else bool(cb_res[0])
+                    except Exception as exc:
+                        sso_err = exc
+                    if ok_sso or self.is_logged_in:
+                        resp = self.session.request(method, url, headers=req_headers, timeout=req_timeout, **kwargs)
+                    else:
+                        detail = f": {sso_err}" if sso_err else ""
+                        raise RuntimeError(f"教务系统会话失效且统一认证自动续期失败{detail}")
+            else:
+                with self._session_lock:
+                    if self._auth_epoch != epoch_before and self.is_logged_in:
+                        # 前序并发线程已完成重登，直接复用新 Cookie 重发，严禁再次 cookies.clear()
+                        ok, msg = True, "reused"
+                    else:
+                        self.is_logged_in = False
+                        ok, msg = self._login_unlocked()
                 if ok:
                     resp = self.session.request(method, url, headers=req_headers, timeout=req_timeout, **kwargs)
                 else:
@@ -480,15 +808,15 @@ class SCUUrpClient:
         with self._session_lock:
             try:
                 test_url = f"{self.BASE_URL}/student/personalSenate/giveLessonInfo/thisSemesterSchedule/weekLySchedule"
-                resp = self.session.get(test_url, headers=self.headers, timeout=8, allow_redirects=True)
-                if "/login" in resp.url or resp.status_code in (302, 401) or "登录" in resp.text[:400]:
+                resp = self.session.get(test_url, headers=self.headers, timeout=(3.05, 8.0), allow_redirects=True)
+                if self._is_auth_expired_response(resp):
                     self.is_logged_in = False
                     return False
                 self.is_logged_in = True
                 if not self.student_name:
                     # 尝试从主页抓取姓名
-                    r_home = self.session.get(f"{self.BASE_URL}/student/index", headers=self.headers, timeout=8)
-                    m = re.search(r'class="userName"[^>]*>([^<]+)<', r_home.text)
+                    r_home = self.session.get(f"{self.BASE_URL}/student/index", headers=self.headers, timeout=(3.05, 8.0))
+                    m = _RE_USER_NAME.search(r_home.text or "")
                     if m:
                         self.student_name = m.group(1).strip()
                 return True
@@ -501,20 +829,34 @@ class SCUUrpClient:
         轻量级教务系统会话保活探针
         定时向教务系统发送心跳探针，无论密码凭据还是扫码会话均能实现长效保活
         """
-        with self._session_lock:
-            if not self.username and not self.session.cookies:
-                return False
-            try:
-                alive = self.verify_session_alive()
-                if alive:
-                    return True
-                # 若失效且存在账密，则尝试透明静默重连
-                if self.username and self.password:
-                    ok, _ = self.login()
-                    return ok
-                return False
-            except Exception:
-                return False
+        if not self.username and not self.session.cookies:
+            return False
+        try:
+            alive = self.verify_session_alive()
+            if alive:
+                return True
+            # 若失效且为统一认证模式，优先走锁外 SSO 续期回调
+            if not self.password and callable(self.sso_reauth_callback):
+                cb_res = self.sso_reauth_callback()
+                return bool(cb_res) if not isinstance(cb_res, tuple) else bool(cb_res[0])
+            # 若存在 legacy_urp 账密，则尝试透明静默重连
+            if self.username and self.password:
+                ok, _ = self.login()
+                return ok
+            return False
+        except Exception:
+            return False
+
+    def _prune_sso_sessions_locked(self) -> List[requests.Session]:
+        now = time.time()
+        expired_sessions: List[requests.Session] = []
+        for k in list(self._sso_sessions.keys()):
+            rec = self._sso_sessions.get(k)
+            if not rec or (now - rec.get("created_at", 0.0) > 180):
+                popped = self._sso_sessions.pop(k, None)
+                if popped and popped.get("session") is not None:
+                    expired_sessions.append(popped["session"])
+        return expired_sessions
 
     def start_sso_qrcode(self) -> Dict[str, Any]:
         """
@@ -525,6 +867,9 @@ class SCUUrpClient:
 
         s = requests.Session()
         s.trust_env = False
+        _adp = _build_urp_adapter()
+        s.mount("http://", _adp)
+        s.mount("https://", _adp)
         s.headers.update({
             "User-Agent": (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -533,34 +878,48 @@ class SCUUrpClient:
             "Referer": "https://id.scu.edu.cn/frontend/login",
         })
 
-        # 1. 请求教务处 SSO 入口解析 sp_code
-        sso_entry = "https://id.scu.edu.cn/enduser/sp/sso/scdxplugin_jwt23?enterpriseId=scdx&target_url=index"
-        r1 = s.get(sso_entry, allow_redirects=True, timeout=12)
-        sp_code = ""
-        m = re.search(r'var goUrl = "(.*?)";', r1.text)
-        if m:
-            go_url = m.group(1)
-            if "#/login?" in go_url:
-                frag_query = go_url.split("#/login?")[1]
-                qs = urllib.parse.parse_qs(frag_query)
-                sp_code = qs.get("sp_code", [""])[0]
+        try:
+            # 1. 请求教务处 SSO 入口解析 sp_code
+            sso_entry = "https://id.scu.edu.cn/enduser/sp/sso/scdxplugin_jwt23?enterpriseId=scdx&target_url=index"
+            r1 = s.get(sso_entry, allow_redirects=True, timeout=(3.05, 12.0))
+            sp_code = ""
+            m = re.search(r'var goUrl = "(.*?)";', r1.text or "")
+            if m:
+                go_url = m.group(1)
+                if "#/login?" in go_url:
+                    frag_query = go_url.split("#/login?")[1]
+                    qs = urllib.parse.parse_qs(frag_query)
+                    sp_code = qs.get("sp_code", [""])[0]
 
-        # 2. 调用 init_code 获取扫码临时会话票据
-        r2 = s.get("https://id.scu.edu.cn/api/public/bff/v1.2/one_time_login/init_code?enterpriseId=scdx", timeout=10)
-        d2 = r2.json()
-        code = d2.get("data", {}).get("code")
-        if not code:
-            raise Exception("获取统一认证扫码临时标识失败")
+            # 2. 调用 init_code 获取扫码临时会话票据
+            r2 = s.get("https://id.scu.edu.cn/api/public/bff/v1.2/one_time_login/init_code?enterpriseId=scdx", timeout=(3.05, 10.0))
+            d2 = _as_dict(_parse_json_safe(r2, "统一身份认证"))
+            code = _as_dict(d2.get("data")).get("code")
+            if not code:
+                raise RuntimeError("获取统一认证扫码临时标识失败")
 
-        # 3. 获取实时二维码图片并转换为 Base64
-        r3 = s.get(f"https://id.scu.edu.cn/api/public/bff/v1.2/one_time_login/show/{code}?enterpriseId=scdx", timeout=10)
-        qr_b64 = base64.b64encode(r3.content).decode("ascii")
+            # 3. 获取实时二维码图片并转换为 Base64
+            r3 = s.get(f"https://id.scu.edu.cn/api/public/bff/v1.2/one_time_login/show/{code}?enterpriseId=scdx", timeout=(3.05, 10.0))
+            qr_b64 = base64.b64encode(r3.content).decode("ascii")
+        except Exception:
+            try:
+                s.close()
+            except Exception:
+                pass
+            raise
 
-        self._sso_sessions[code] = {
-            "session": s,
-            "sp_code": sp_code,
-            "created_at": time.time(),
-        }
+        with self._sso_lock:
+            stale_sessions = self._prune_sso_sessions_locked()
+            self._sso_sessions[code] = {
+                "session": s,
+                "sp_code": sp_code,
+                "created_at": time.time(),
+            }
+        for stale_s in stale_sessions:
+            try:
+                stale_s.close()
+            except Exception:
+                pass
 
         return {
             "code": code,
@@ -575,22 +934,30 @@ class SCUUrpClient:
         """
         import urllib.parse
 
-        record = self._sso_sessions.get(code)
-        if not record:
-            return "EXPIRED", "二维码已失效，请重新生成", {}
-
-        if time.time() - record["created_at"] > 180:
-            self._sso_sessions.pop(code, None)
+        with self._sso_lock:
+            record = self._sso_sessions.get(code)
+            if not record:
+                return "EXPIRED", "二维码已失效，请重新生成", {}
+            if time.time() - record["created_at"] > 180:
+                popped = self._sso_sessions.pop(code, None)
+                stale_s = popped.get("session") if popped else None
+            else:
+                stale_s = None
+        if stale_s is not None:
+            try:
+                stale_s.close()
+            except Exception:
+                pass
             return "EXPIRED", "二维码已超时，请刷新重试", {}
 
         s = record["session"]
         try:
             r = s.get(
                 f"https://id.scu.edu.cn/api/public/bff/v1.2/one_time_login/obtain_confirm_status/{code}?enterpriseId=scdx",
-                timeout=10,
+                timeout=(3.05, 10.0),
             )
-            data = r.json()
-            is_confirmed = data.get("data", {}).get("result", False)
+            data = _as_dict(_parse_json_safe(r, "统一身份认证"))
+            is_confirmed = bool(_as_dict(data.get("data")).get("result", False))
 
             if not is_confirmed:
                 return "WAITING", "等待微信或微川大扫码确认...", {}
@@ -599,10 +966,10 @@ class SCUUrpClient:
             r_succ = s.post(
                 f"https://id.scu.edu.cn/api/public/bff/v1.2/one_time_login/success/{code}",
                 json={"code": code, "enterpriseId": "scdx"},
-                timeout=10,
+                timeout=(3.05, 10.0),
             )
-            token_data = r_succ.json()
-            access_token = token_data.get("data", {}).get("access_token", "")
+            token_data = _as_dict(_parse_json_safe(r_succ, "统一身份认证"))
+            access_token = str(_as_dict(token_data.get("data")).get("access_token") or "")
 
             # 调用 sp_logged 单点登录重定向跳回综合教务处
             sp_code = record["sp_code"]
@@ -613,34 +980,44 @@ class SCUUrpClient:
             if access_token:
                 sp_url += f"&access_token={access_token}"
 
-            s.get(sp_url, allow_redirects=True, timeout=15)
+            s.get(sp_url, allow_redirects=True, timeout=(3.05, 15.0))
 
-            # 同步所有 Cookie 到全局教务客户端
-            self.session.cookies.clear()
-            self.session.cookies.update(s.cookies)
+            # 访问教务处首页获取学生真实姓名与学号（持锁原子更新主会话）
+            with self._session_lock:
+                self.session.cookies.clear()
+                self.session.cookies.update(s.cookies)
+                r_home = self.session.get(f"{self.BASE_URL}/student/index", headers=self.headers, timeout=(3.05, 12.0))
+                page_html = r_home.text or ""
 
-            # 访问教务处首页获取学生真实姓名与学号
-            r_home = self.session.get(f"{self.BASE_URL}/student/index", headers=self.headers, timeout=12)
-            html = r_home.text
+                name_match = _RE_USER_NAME.search(page_html)
+                student_name = name_match.group(1).strip() if name_match else ""
 
-            name_match = re.search(r'class="userName"[^>]*>([^<]+)<', html)
-            student_name = name_match.group(1).strip() if name_match else ""
+                user_match = _RE_STUDENT_ID.search(page_html)
+                username = user_match.group(1) if user_match else ""
 
-            user_match = re.search(r'(\d{13})', html)
-            username = user_match.group(1) if user_match else ""
+                self.is_logged_in = True
+                self._auth_epoch += 1
+                self.password = ""
+                if student_name:
+                    self.student_name = student_name
+                if username:
+                    self.username = username
 
-            self.is_logged_in = True
-            if student_name:
-                self.student_name = student_name
-            if username:
-                self.username = username
+                cookies_dict = requests.utils.dict_from_cookiejar(self.session.cookies)
+                final_name = self.student_name
+                final_user = self.username
 
-            cookies_dict = requests.utils.dict_from_cookiejar(self.session.cookies)
-            self._sso_sessions.pop(code, None)
+            with self._sso_lock:
+                popped = self._sso_sessions.pop(code, None)
+            if popped and popped.get("session") is not None:
+                try:
+                    popped["session"].close()
+                except Exception:
+                    pass
 
             return "SUCCESS", "统一身份认证扫码登录成功！", {
-                "studentName": self.student_name,
-                "username": self.username,
+                "studentName": final_name,
+                "username": final_user,
                 "cookies": cookies_dict,
             }
         except Exception as e:
@@ -773,10 +1150,11 @@ class SCUUrpClient:
         semester_id = sem_match.group(1)
 
         # 2. 拉取课表详情
-        data = self.request(
+        sched_resp = self.request(
             "GET",
             f"/student/courseSelect/thisSemesterCurriculum/ajaxStudentSchedule/weekLySchedule/callback/{semester_id}",
-        ).json()
+        )
+        data = _as_dict(_parse_json_safe(sched_resp, "课表接口"))
 
         # 收集所有原始课程候选池（去重归一化）
         raw_courses_pool: List[Dict[str, Any]] = []
@@ -1082,11 +1460,12 @@ class SCUUrpClient:
             raise RuntimeError("未能从成绩页面获取动态安全 Token")
         token = token_match.group(1)
 
-        raw_data = self.request(
+        raw_resp = self.request(
             "POST",
             f"/student/integratedQuery/scoreQuery/{token}/allTermScores/data",
             data={"pageNum": 1, "pageSize": 1000},
-        ).json()
+        )
+        raw_data = _parse_json_safe(raw_resp, "成绩接口")
 
         raw_list = []
         if isinstance(raw_data, dict):
@@ -1538,6 +1917,7 @@ class SCUUrpClient:
 
         if requires_quiz:
             token_value = self._extract_exam_token(html_text)
+            questions: Optional[List[Dict[str, Any]]] = None
             with self._exam_quiz_lock:
                 cached_state = self._exam_quiz_state
                 if not force_new_quiz and cached_state and cached_state.get("questions"):
@@ -1545,46 +1925,49 @@ class SCUUrpClient:
                         cached_state["tokenValue"] = token_value
                     else:
                         token_value = str(cached_state.get("tokenValue") or "")
-                    questions = cached_state["questions"]
-                else:
-                    q_resp = self.request(
-                        "POST",
-                        "/student/examinationManagement/examPlan/getRandomQuestions",
-                    )
-                    q_data = q_resp.json()
-                    if not isinstance(q_data, dict):
-                        raise RuntimeError("教务系统返回考风考纪题目格式异常")
-                    if q_data.get("err"):
-                        raise RuntimeError(f"教务系统抽题失败: {q_data.get('err')}")
+                    questions = list(cached_state["questions"])
 
-                    st = q_data.get("st") or []
-                    xx = q_data.get("xx") or []
-                    questions = []
-                    for idx, s in enumerate(st):
-                        if not isinstance(s, (list, tuple)) or len(s) < 4:
-                            continue
-                        stem = str(s[0] or "").strip()
-                        raw_type = str(s[1] or "1").strip()
-                        q_type = "single" if raw_type == "1" else "multiple"
-                        tip_text = self._clean_quiz_html(str(s[2] or ""))
-                        qid = str(s[3] or f"q_{idx}")
-                        raw_opts = [
-                            x for x in xx
-                            if isinstance(x, (list, tuple)) and len(x) >= 3 and str(x[0]) == qid
-                        ]
-                        options = [{"value": str(x[1]), "label": str(x[2]).strip()} for x in raw_opts]
-                        recommended = self._infer_quiz_recommended_answers(stem, q_type, tip_text, raw_opts)
-                        questions.append({
-                            "index": idx,
-                            "id": qid,
-                            "type": q_type,
-                            "typeLabel": "单选题" if q_type == "single" else "多选题",
-                            "stem": stem,
-                            "tip": tip_text,
-                            "options": options,
-                            "recommendedAnswers": recommended,
-                        })
+            if questions is None:
+                # 严禁在持有 _exam_quiz_lock 时调用 self.request（防触发 sso_reauth_callback -> state.auth_lock 与登出形成 AB-BA 死锁）
+                q_resp = self.request(
+                    "POST",
+                    "/student/examinationManagement/examPlan/getRandomQuestions",
+                )
+                q_data = _parse_json_safe(q_resp, "考风考纪抽题接口")
+                if not isinstance(q_data, dict):
+                    raise RuntimeError("教务系统返回考风考纪题目格式异常")
+                if q_data.get("err"):
+                    raise RuntimeError(f"教务系统抽题失败: {q_data.get('err')}")
 
+                st = q_data.get("st") or []
+                xx = q_data.get("xx") or []
+                questions = []
+                for idx, s in enumerate(st):
+                    if not isinstance(s, (list, tuple)) or len(s) < 4:
+                        continue
+                    stem = str(s[0] or "").strip()
+                    raw_type = str(s[1] or "1").strip()
+                    q_type = "single" if raw_type == "1" else "multiple"
+                    tip_text = self._clean_quiz_html(str(s[2] or ""))
+                    qid = str(s[3] or f"q_{idx}")
+                    raw_opts = [
+                        x for x in xx
+                        if isinstance(x, (list, tuple)) and len(x) >= 3 and str(x[0]) == qid
+                    ]
+                    options = [{"value": str(x[1]), "label": str(x[2]).strip()} for x in raw_opts]
+                    recommended = self._infer_quiz_recommended_answers(stem, q_type, tip_text, raw_opts)
+                    questions.append({
+                        "index": idx,
+                        "id": qid,
+                        "type": q_type,
+                        "typeLabel": "单选题" if q_type == "single" else "多选题",
+                        "stem": stem,
+                        "tip": tip_text,
+                        "options": options,
+                        "recommendedAnswers": recommended,
+                    })
+
+                with self._exam_quiz_lock:
                     self._exam_quiz_state = {
                         "tokenValue": token_value,
                         "questions": questions,
@@ -1617,7 +2000,7 @@ class SCUUrpClient:
 
             url = f"/student/examinationManagement/examPlan/detail?start={start_date}&end={end_date}"
             resp = self.request("GET", url)
-            data = resp.json()
+            data = _parse_json_safe(resp, "考试安排接口")
 
             raw_list = []
             if isinstance(data, dict):
@@ -1897,21 +2280,26 @@ class SCUUrpClient:
         不同时段/节次/容量/仅看空闲筛选全部复用同一份楼栋占用数据，切筛选 0 网络 RTT。
         """
         cache_key = (campus_code, building_code, target_date)
-        while True:
-            wait_ev: Optional[threading.Event] = None
-            with self._cache_lock:
-                entry = self._classroom_raw_cache.get(cache_key)
-                if entry is not None and (time.monotonic() - entry[0]) <= ttl_seconds:
-                    return entry[1]
-                existing_ev = self._classroom_inflight.get(cache_key)
-                if existing_ev is not None:
-                    wait_ev = existing_ev
-                else:
-                    my_ev = threading.Event()
-                    self._classroom_inflight[cache_key] = my_ev
-                    break
-            if wait_ev is not None:
-                wait_ev.wait(timeout=15.0)
+        my_slot: Optional[_InflightSlot] = None
+        wait_slot: Optional[_InflightSlot] = None
+        with self._cache_lock:
+            entry = self._classroom_raw_cache.get(cache_key)
+            if entry is not None and (time.monotonic() - entry[0]) <= ttl_seconds:
+                return entry[1]
+            existing_slot = self._classroom_inflight.get(cache_key)
+            if existing_slot is not None:
+                wait_slot = existing_slot
+            else:
+                my_slot = _InflightSlot()
+                self._classroom_inflight[cache_key] = my_slot
+
+        if wait_slot is not None:
+            wait_slot.event.wait(timeout=18.0)
+            if wait_slot.result is not None:
+                return wait_slot.result
+            if wait_slot.exc is not None:
+                raise wait_slot.exc
+            raise RuntimeError("查询空闲教室并发等待超时，请稍后重试")
 
         try:
             payload = {
@@ -1924,40 +2312,62 @@ class SCUUrpClient:
                 "zwTo": "",
             }
             resp = self.request("POST", "/student/teachingResources/classroomUseStatus/jasInfo", data=payload)
-            data = resp.json()
+            data = _as_dict(_parse_json_safe(resp, "空闲教室接口"))
 
-            classrooms_raw = data.get("classrooms") or []
-            times_raw = data.get("classroomTime") or []
+            teaching_week = _safe_int(data.get("jxzc"), 1) or 1
+            day_of_week = _safe_int(data.get("week"), 0)
+            res_date = data.get("date") or target_date
+            if not day_of_week and res_date:
+                try:
+                    day_of_week = datetime.date.fromisoformat(str(res_date)[:10]).isoweekday()
+                except Exception:
+                    day_of_week = 1
+            if not day_of_week:
+                day_of_week = 1
+
+            classrooms_raw = _as_list(data.get("classrooms"))
+            times_raw = _as_list(data.get("classroomTime"))
             occupancy_map: Dict[str, Dict[str, Any]] = {}
             for c in classrooms_raw:
-                cid = c.get("id", {})
+                if not isinstance(c, dict):
+                    continue
+                cid = _as_dict(c.get("id"))
                 c_num = cid.get("classroomNumber") or c.get("classroomName") or ""
                 if not c_num:
                     continue
-                remark = c.get("remark") or ""
+                remark = str(c.get("remark") or "")
                 has_ac = ("空调" in remark) or ("研讨" in remark)
                 occupancy_map[c_num] = {
-                    "name": c.get("classroomName", c_num),
+                    "name": c.get("classroomName") or c_num,
                     "roomNumber": c_num,
-                    "capacity": int(c.get("placeNum") or 0),
+                    "capacity": _safe_int(c.get("placeNum"), 0),
                     "remark": remark,
                     "hasAirConditioner": has_ac,
                     "sessions": [True] * 12,
                 }
 
             for t in times_raw:
-                t_id = t.get("id", {})
+                if not isinstance(t, dict):
+                    continue
+                t_id = _as_dict(t.get("id"))
+                # 向后兼容过滤：若上游返回整学期排课含 xq/week 字段，则仅计入目标星期与目标周次占用
+                raw_xq = t_id.get("xq")
+                if raw_xq not in (None, ""):
+                    if _safe_int(raw_xq, 0) != day_of_week:
+                        continue
+                raw_week_bm = t_id.get("week")
+                if isinstance(raw_week_bm, str) and raw_week_bm and 1 <= teaching_week <= len(raw_week_bm):
+                    if raw_week_bm[teaching_week - 1] != "1":
+                        continue
+
                 c_num = t_id.get("classroomNumber") or ""
                 room_info = occupancy_map.get(c_num)
                 if room_info is not None:
-                    try:
-                        start_jc = int(t_id.get("sessionstart") or 1)
-                        continuing = int(t.get("continuingsession") or 1)
-                        sess_arr = room_info["sessions"]
-                        for s in range(max(1, start_jc), min(start_jc + continuing, 13)):
-                            sess_arr[s - 1] = False
-                    except (ValueError, TypeError):
-                        continue
+                    start_jc = _safe_int(t_id.get("sessionstart"), 1) or 1
+                    continuing = _safe_int(t.get("continuingsession"), 1) or 1
+                    sess_arr = room_info["sessions"]
+                    for s in range(max(1, start_jc), min(start_jc + continuing, 13)):
+                        sess_arr[s - 1] = False
 
             # 预计算每间教室的固定派生字段（occupiedSessions / isAllDayFree）
             prepared_rooms = []
@@ -1975,9 +2385,9 @@ class SCUUrpClient:
                 })
 
             snapshot = {
-                "teachingWeek": data.get("jxzc") or 1,
-                "dayOfWeek": data.get("week") or 1,
-                "resDate": data.get("date") or target_date,
+                "teachingWeek": teaching_week,
+                "dayOfWeek": day_of_week,
+                "resDate": res_date,
                 "rooms": prepared_rooms,
                 "totalClassrooms": len(prepared_rooms),
                 "freeAllDayCount": free_all_day_count,
@@ -1986,12 +2396,18 @@ class SCUUrpClient:
                 if len(self._classroom_raw_cache) > 64:
                     self._classroom_raw_cache.clear()
                 self._classroom_raw_cache[cache_key] = (time.monotonic(), snapshot)
+            if my_slot is not None:
+                my_slot.result = snapshot
             return snapshot
+        except BaseException as exc:
+            if my_slot is not None:
+                my_slot.exc = exc
+            raise
         finally:
             with self._cache_lock:
-                ev = self._classroom_inflight.pop(cache_key, None)
-            if ev is not None:
-                ev.set()
+                slot = self._classroom_inflight.pop(cache_key, None)
+            if slot is not None:
+                slot.event.set()
 
     def get_free_classrooms(
         self,
@@ -2191,9 +2607,9 @@ class SCUUrpClient:
         if not fajhh or not course_code:
             return None
         try:
-            resp = self.session.get(
-                f"{self.BASE_URL}/student/comprehensiveQuery/search/trainProgram/info2/{fajhh}@{course_code}",
-                headers=self.headers,
+            resp = self.request(
+                "GET",
+                f"/student/comprehensiveQuery/search/trainProgram/info2/{fajhh}@{course_code}",
                 timeout=4,
             )
             if resp.status_code != 200:
@@ -2313,9 +2729,8 @@ class SCUUrpClient:
         """按需从培养方案课组详情 info1 读取官方最低学分 (zsxf) 与最低门数 (zsms)"""
         if not info1_path or not self.is_logged_in:
             return None
-        url = info1_path if info1_path.startswith("http") else f"{self.BASE_URL}{info1_path}"
         try:
-            resp = self.session.get(url, headers=self.headers, timeout=4)
+            resp = self.request("GET", info1_path, timeout=4)
             if resp.status_code != 200 or "json" not in (resp.headers.get("Content-Type") or "").lower():
                 return None
             payload = resp.json()
@@ -2816,7 +3231,7 @@ class SCUUrpClient:
                 raw_code = str(g.get("code") or "").strip()
                 cno = raw_code.split("_", 1)[0].strip() if raw_code else ""
 
-            credit = float(g.get("credit", 0.0))
+            credit = _safe_float(g.get("credit"), 0.0)
             is_req = bool(g.get("isRequired"))
 
             try:
@@ -2900,8 +3315,8 @@ class SCUUrpClient:
                     or (c_base and c_base != "体育" and "(" not in c_norm and c_base in completed_base_names)
                 )
                 if not already_passed:
-                    credit = float(c.get("credit", 2.0))
-                    prop = c.get("property", "必修")
+                    credit = _safe_float(c.get("credit"), 2.0)
+                    prop = str(c.get("property") or "必修")
                     is_req = ("必修" in prop)
                     if c_num:
                         in_progress_codes.add(c_num)
@@ -2985,6 +3400,7 @@ class SCUUrpClient:
         satisfied_courses: List[Dict[str, Any]] = []
         course_groups: List[Dict[str, Any]] = []
         data_source = "none"
+        plan_fetch_warning = ""
 
         try:
             if not major:
@@ -3033,16 +3449,49 @@ class SCUUrpClient:
                         required_total_credit, program_name, tree_courses = prog_cached[:3]
                     data_source = "trainProgramCache"
                 else:
-                    resp_load = self.session.post(
-                        f"{self.BASE_URL}/student/comprehensiveQuery/search/trainProgram/load",
-                        data={"pageNum": 1, "pageSize": 500, "nj": grade_year},
-                        headers=self.headers,
-                        timeout=8,
-                    ).json()
+                    def _post_with_epoch_retry(path: str, payload: Dict[str, Any]):
+                        epoch_before = self._auth_epoch
+                        resp_raw = self.session.post(
+                            f"{self.BASE_URL}{path}",
+                            data=payload,
+                            headers=self.headers,
+                            timeout=(3.05, 8.0),
+                        )
+                        if self._is_auth_expired_response(resp_raw):
+                            reauth_cb = self.sso_reauth_callback
+                            if not self.password and callable(reauth_cb):
+                                with self._session_lock:
+                                    already_refreshed = (self._auth_epoch != epoch_before and self.is_logged_in)
+                                if not already_refreshed:
+                                    try:
+                                        reauth_cb(epoch_before)
+                                    except TypeError:
+                                        reauth_cb()
+                            elif self.password:
+                                with self._session_lock:
+                                    if not (self._auth_epoch != epoch_before and self.is_logged_in):
+                                        self._login_unlocked()
+                            resp_raw = self.session.post(
+                                f"{self.BASE_URL}{path}",
+                                data=payload,
+                                headers=self.headers,
+                                timeout=(3.05, 8.0),
+                            )
+                        if hasattr(resp_raw, "raise_for_status"):
+                            resp_raw.raise_for_status()
+                        return resp_raw
 
-                    records = resp_load.get("data", {}).get("records", [])
+                    resp_load_raw = _post_with_epoch_retry(
+                        "/student/comprehensiveQuery/search/trainProgram/load",
+                        {"pageNum": 1, "pageSize": 500, "nj": grade_year},
+                    )
+                    resp_load = _as_dict(_parse_json_safe(resp_load_raw, "培养方案列表接口"))
+
+                    records = _as_list(_as_dict(resp_load.get("data")).get("records"))
                     best_score = -1
                     for rec in records:
+                        if not isinstance(rec, dict):
+                            continue
                         sc = self._score_program_record(rec, major, college)
                         if sc > best_score:
                             best_score = sc
@@ -3050,16 +3499,15 @@ class SCUUrpClient:
                             program_name = rec.get("FAMC") or program_name
 
                     if matched_fajhh:
-                        resp_detail = self.session.post(
-                            f"{self.BASE_URL}/student/comprehensiveQuery/search/trainProgram/detail",
-                            data={"fajhh": matched_fajhh, "lx": "1"},
-                            headers=self.headers,
-                            timeout=8,
-                        ).json()
+                        resp_detail_raw = _post_with_epoch_retry(
+                            "/student/comprehensiveQuery/search/trainProgram/detail",
+                            {"fajhh": matched_fajhh, "lx": "1"},
+                        )
+                        resp_detail = _as_dict(_parse_json_safe(resp_detail_raw, "培养方案详情接口"))
 
-                        jh = resp_detail.get("jhFajhb", {})
-                        required_total_credit = float(jh.get("yqzxf", 165.0))
-                        tree = resp_detail.get("treeList", [])
+                        jh = _as_dict(resp_detail.get("jhFajhb"))
+                        required_total_credit = _safe_float(jh.get("yqzxf"), 165.0)
+                        tree = _as_list(resp_detail.get("treeList"))
                         tree_courses, group_meta = self._parse_program_tree(tree)
 
                         # 若在线且存在缺失学分/门数约束的 info1 课组，按需补全官方最低修读学分/门数
@@ -3456,13 +3904,14 @@ class SCUUrpClient:
                         "omittedCount": gs.get("omittedCount", 0) if gs else 0,
                         "takenCourseNames": list(gev.get("triggerCourses") or []),
                     })
-        except Exception:
-            pass
+        except Exception as plan_err:
+            plan_fetch_warning = f"培养方案明细拉取失败: {plan_err}"
+            _logger.warning("[get_study_plan] %s", plan_fetch_warning)
 
         in_progress_credits = round(sum(c["credit"] for c in in_progress_courses), 1)
         completed_credits_rounded = round(passed_credit, 1)
 
-        return {
+        plan_payload: Dict[str, Any] = {
             "programName": program_name,
             "college": college,
             "major": major,
@@ -3487,3 +3936,6 @@ class SCUUrpClient:
             "satisfiedCourses": satisfied_courses,
             "courseGroups": course_groups,
         }
+        if plan_fetch_warning:
+            plan_payload["planFetchWarning"] = plan_fetch_warning
+        return plan_payload

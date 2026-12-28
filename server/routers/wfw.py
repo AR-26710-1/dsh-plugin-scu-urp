@@ -29,20 +29,26 @@ class CardNoteRequest(BaseModel):
     tag: Optional[str] = ""
 
 
+def _raise_wfw_failure(res: dict, default_msg: str) -> None:
+    """将微服客户端返回失败按语义映射为准确 HTTP 状态码（未认证->401，上游故障->503）"""
+    msg = str(res.get("message") or default_msg)
+    if any(k in msg for k in ("登录", "认证", "凭据", "会话", "过期", "授权")):
+        raise HTTPException(status_code=401, detail=msg)
+    raise HTTPException(status_code=503, detail=msg)
+
+
 @router.get("/api/wfw/card/status")
 def get_wfw_card_status_api(refresh: bool = Query(default=False, description="是否强制刷新")):
     """获取校园一卡通实时卡内物理余额、今日支出、近30天明细流水与卡片状态"""
     try:
         res = state.wfw_client.get_card_status(force_refresh=refresh)
         if not res.get("success"):
-            res = state.wfw_client.get_card_status(force_refresh=True)
-        if not res.get("success"):
-            raise HTTPException(status_code=500, detail=res.get("message", "获取一卡通信息失败"))
+            _raise_wfw_failure(res, "获取一卡通信息失败")
         return res
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"拉取一卡通微服务异常: {str(e)}")
+        raise HTTPException(status_code=503, detail=f"拉取一卡通微服务异常: {str(e)}")
 
 
 @router.get("/api/wfw/card/bookkeeping")
@@ -51,9 +57,7 @@ def get_card_bookkeeping_api(refresh: bool = Query(default=False, description="�
     try:
         card_res = state.wfw_client.get_card_status(force_refresh=refresh)
         if not card_res.get("success"):
-            card_res = state.wfw_client.get_card_status(force_refresh=True)
-        if not card_res.get("success"):
-            raise HTTPException(status_code=500, detail=card_res.get("message", "获取校园卡流水失败"))
+            _raise_wfw_failure(card_res, "获取校园卡流水失败")
 
         records = card_res.get("records", [])
         analysis = analyze_card_records(records)
@@ -63,7 +67,7 @@ def get_card_bookkeeping_api(refresh: bool = Query(default=False, description="�
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"一卡通记账分析异常: {str(e)}")
+        raise HTTPException(status_code=503, detail=f"一卡通记账分析异常: {str(e)}")
 
 
 @router.post("/api/wfw/card/note")
@@ -84,14 +88,12 @@ def get_wfw_network_status_api(refresh: bool = Query(default=False, description=
     try:
         res = state.wfw_client.get_network_status(force_refresh=refresh)
         if not res.get("success"):
-            res = state.wfw_client.get_network_status(force_refresh=True)
-        if not res.get("success"):
-            raise HTTPException(status_code=500, detail=res.get("message", "获取校园网设备列表失败"))
+            _raise_wfw_failure(res, "获取校园网设备列表失败")
         return res
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"拉取校园网微服务异常: {str(e)}")
+        raise HTTPException(status_code=503, detail=f"拉取校园网微服务异常: {str(e)}")
 
 
 @router.post("/api/wfw/network/offline")

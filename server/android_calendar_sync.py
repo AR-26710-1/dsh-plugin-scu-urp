@@ -56,15 +56,30 @@ def find_adb_executable() -> Tuple[Optional[str], str]:
     """
     按优先级探测可用 adb 可执行文件，返回 (path, source)：
     env -> bundled_data -> path -> android_sdk
+    Windows 下额外校验同目录 AdbWinApi.dll 存在，避免半残目录启动触发 0xC0000135
     """
     exe_name = _adb_binary_name()
+
+    def _is_valid_adb_bin(bin_path: Path) -> bool:
+        if not bin_path.is_file():
+            return False
+        if os.name == "nt":
+            try:
+                with open(bin_path, "rb") as f:
+                    magic = f.read(2)
+            except OSError:
+                return False
+            # 仅对真实 Windows PE 可执行文件校验同目录 AdbWinApi.dll，兼容离线单测假二进制
+            if magic == b"MZ":
+                return (bin_path.parent / "AdbWinApi.dll").is_file()
+        return True
 
     env_bin = (os.environ.get("SCU_ADB_BIN") or "").strip()
     if env_bin and Path(env_bin).is_file():
         return env_bin, "env"
 
     bundled = get_bundled_adb_dir() / exe_name
-    if bundled.is_file():
+    if _is_valid_adb_bin(bundled):
         return str(bundled), "bundled_data"
 
     which_adb = shutil.which("adb")
@@ -85,25 +100,61 @@ def find_adb_executable() -> Tuple[Optional[str], str]:
         sdk_candidates.append(Path.home() / "Android" / "Sdk" / "platform-tools" / exe_name)
 
     for cand in sdk_candidates:
-        if cand.is_file():
+        if _is_valid_adb_bin(cand):
             return str(cand), "android_sdk"
 
     return None, "missing"
 
 
 def _run_adb(adb_path: str, args: List[str], timeout: int = 20) -> subprocess.CompletedProcess:
-    """安全调用 adb 子进程（shell=False，Windows 下隐藏控制台窗口）"""
-    kwargs: Dict[str, Any] = {
-        "capture_output": True,
-        "text": True,
-        "encoding": "utf-8",
-        "errors": "replace",
-        "timeout": timeout,
+    """
+    安全调用 adb 子进程（shell=False，Windows 隐藏控制台窗口）：
+    使用 TemporaryFile 完全替代 subprocess.PIPE，彻底根除 Windows 下
+    adb fork-server 孙进程继承管道写端句柄导致 ReadFile/close()/communicate() 永久死锁的内核级缺陷！
+    """
+    stdout_tmp = tempfile.TemporaryFile(mode="w+b")
+    stderr_tmp = tempfile.TemporaryFile(mode="w+b")
+    popen_kwargs: Dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
+        "stdout": stdout_tmp,
+        "stderr": stderr_tmp,
+        "close_fds": True,
     }
     if os.name == "nt":
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-    return subprocess.run([adb_path, *args], **kwargs)
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+    proc: Optional[subprocess.Popen] = None
+    try:
+        proc = subprocess.Popen([adb_path, *args], **popen_kwargs)
+        try:
+            rc = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
+            raise subprocess.TimeoutExpired(cmd=[adb_path, *args], timeout=timeout) from exc
+
+        stdout_tmp.seek(0)
+        stderr_tmp.seek(0)
+        stdout_text = stdout_tmp.read().decode("utf-8", errors="replace")
+        stderr_text = stderr_tmp.read().decode("utf-8", errors="replace")
+        return subprocess.CompletedProcess(
+            args=[adb_path, *args],
+            returncode=rc if rc is not None else -1,
+            stdout=stdout_text,
+            stderr=stderr_text,
+        )
+    finally:
+        for tmp_f in (stdout_tmp, stderr_tmp):
+            try:
+                tmp_f.close()
+            except OSError:
+                pass
 
 
 def validate_serial(serial: str) -> str:
@@ -232,7 +283,9 @@ def _safe_extract_platform_tools_zip(zip_path: Path, tools_root: Path) -> None:
 
 
 def download_platform_tools(timeout: int = 45) -> Dict[str, Any]:
-    """从官方源按需下载并解压 Android Platform-Tools 到插件本地数据目录"""
+    """从官方源按需下载并原子解压 Android Platform-Tools 到插件本地数据目录"""
+    import time as _time
+
     plat_key = "win32" if os.name == "nt" else ("darwin" if sys.platform == "darwin" else "linux")
     url = PLATFORM_TOOLS_URLS[plat_key]
 
@@ -242,49 +295,91 @@ def download_platform_tools(timeout: int = 45) -> Dict[str, Any]:
     resp = None
     last_err: Optional[Exception] = None
     for trust_env in (False, True):
+        sess = None
         try:
             sess = requests.Session()
             sess.trust_env = trust_env
-            r = sess.get(url, timeout=timeout, stream=True)
+            r = sess.get(url, timeout=(5.0, float(timeout)), stream=True)
             r.raise_for_status()
             resp = r
             break
         except Exception as exc:
             last_err = exc
+            if sess is not None:
+                try:
+                    sess.close()
+                except Exception:
+                    pass
 
     if resp is None:
         raise RuntimeError(f"下载官方 ADB 工具失败: {last_err}")
 
+    max_bytes = 64 * 1024 * 1024
+    max_wall_sec = max(60.0, float(timeout) * 2.0)
+    started_mono = _time.monotonic()
     fd, tmp_zip = tempfile.mkstemp(prefix="scu_platform_tools_", suffix=".zip", dir=str(tools_root))
     os.close(fd)
     tmp_zip_path = Path(tmp_zip)
+    tmp_extract_dir = tools_root / f"_extract_tmp_{secrets.token_hex(4)}"
     try:
+        downloaded = 0
         with open(tmp_zip_path, "wb") as f:
             for chunk in resp.iter_content(chunk_size=65536):
-                if chunk:
-                    f.write(chunk)
+                if not chunk:
+                    continue
+                downloaded += len(chunk)
+                if downloaded > max_bytes:
+                    raise RuntimeError("官方 ADB 压缩包体积超出预期上限，已中止下载")
+                if (_time.monotonic() - started_mono) > max_wall_sec:
+                    raise RuntimeError("下载官方 ADB 工具总耗时超时，请检查网络或代理")
+                f.write(chunk)
 
+        if tmp_extract_dir.exists():
+            shutil.rmtree(tmp_extract_dir, ignore_errors=True)
+        tmp_extract_dir.mkdir(parents=True, exist_ok=True)
+        _safe_extract_platform_tools_zip(tmp_zip_path, tmp_extract_dir)
+
+        staged_dir = tmp_extract_dir / "platform-tools"
+        staged_adb = staged_dir / _adb_binary_name()
+        if not staged_adb.is_file():
+            raise RuntimeError("解压后未找到 adb 可执行文件")
+
+        if os.name != "nt":
+            try:
+                os.chmod(staged_adb, 0o755)
+            except OSError:
+                pass
+
+        # 原子目录替换：先将旧目录改名备份，再移入新目录，避免中途失败留下半残目录
         target_dir = get_bundled_adb_dir()
-        if target_dir.exists():
-            shutil.rmtree(target_dir, ignore_errors=True)
-
-        _safe_extract_platform_tools_zip(tmp_zip_path, tools_root)
+        backup_dir = tools_root / f"platform-tools.bak.{secrets.token_hex(4)}"
+        moved_old = False
+        try:
+            if target_dir.exists():
+                os.replace(target_dir, backup_dir)
+                moved_old = True
+            os.replace(staged_dir, target_dir)
+            if moved_old and backup_dir.exists():
+                shutil.rmtree(backup_dir, ignore_errors=True)
+        except Exception:
+            if moved_old and backup_dir.exists() and not target_dir.exists():
+                try:
+                    os.replace(backup_dir, target_dir)
+                except OSError:
+                    pass
+            raise
     finally:
+        try:
+            resp.close()
+        except Exception:
+            pass
         try:
             if tmp_zip_path.exists():
                 tmp_zip_path.unlink()
         except OSError:
             pass
-
-    adb_bin = get_bundled_adb_dir() / _adb_binary_name()
-    if not adb_bin.is_file():
-        raise RuntimeError("解压后未找到 adb 可执行文件")
-
-    if os.name != "nt":
-        try:
-            os.chmod(adb_bin, 0o755)
-        except OSError:
-            pass
+        if tmp_extract_dir.exists():
+            shutil.rmtree(tmp_extract_dir, ignore_errors=True)
 
     status = get_adb_status()
     return {
@@ -449,11 +544,15 @@ def inspect_device_calendar(serial: str) -> Dict[str, Any]:
     }
 
 
+_SCU_EOL_SENTINEL = "<<__SCU_EOL__>>"
+
+
 def sanitize_content_binding_text(text: str) -> str:
     """
     清洗传入 Android `content --bind <col>:s:<val>` 的文本：
     1. 将英文冒号 ':' 替换为中文全角 '：'（防止 content 命令误拆分导致 [ERROR] Binding not well formed）
     2. 换行替换为 ' | '，消除控制字符与回车
+    3. 剥离内部行尾哨兵标记，防止恶意标题伪造行尾截断查重锚定
     """
     if text is None:
         return ""
@@ -461,6 +560,8 @@ def sanitize_content_binding_text(text: str) -> str:
     s = s.replace("\n", " | ")
     s = s.replace(":", "：")
     s = _RE_CONTROL_CHARS.sub("", s)
+    while _SCU_EOL_SENTINEL in s:
+        s = s.replace(_SCU_EOL_SENTINEL, "")
     return s.strip()
 
 
@@ -485,6 +586,12 @@ def build_direct_sync_shell_script(
         "SKIPPED=0",
         "REMINDERS=0",
         "ERRORS=0",
+        # 顶部单次批量预查重，省去整学期 250~300 次 Android app_process JVM 冷启动！
+        'EXISTING_EVENTS=$(content query --uri content://com.android.calendar/events --projection _id:dtstart:title --where "calendar_id=$CAL_ID AND deleted=0" 2>&1)',
+        'case "$EXISTING_EVENTS" in',
+        '  *SecurityException*|*"Permission Denial"*) echo "SCU_SYNC_SECURITY_BLOCK"; exit 42;;',
+        "esac",
+        f"EXISTING_EVENTS_TAGGED=$(printf '%s\\n' \"$EXISTING_EVENTS\" | tr -d '\\r' | sed 's/$/{_SCU_EOL_SENTINEL}/')",
     ]
 
     for idx, ev in enumerate(events, 1):
@@ -503,14 +610,11 @@ def build_direct_sync_shell_script(
         q_title = _sh_single_quote(title_clean)
         q_loc = _sh_single_quote(loc_clean)
         q_desc = _sh_single_quote(desc_clean)
+        q_tail_sentinel = _sh_single_quote(f"dtstart={start_ms}, title={title_clean}{_SCU_EOL_SENTINEL}")
 
         lines.extend((
             f"# Event {idx}",
-            f'Q_OUT=$(content query --uri content://com.android.calendar/events --projection _id:title --where "calendar_id=$CAL_ID AND dtstart={start_ms} AND deleted=0" 2>&1)',
-            'case "$Q_OUT" in',
-            '  *SecurityException*|*"Permission Denial"*) echo "SCU_SYNC_SECURITY_BLOCK"; exit 42;;',
-            "esac",
-            f'if printf "%s\\n" "$Q_OUT" | grep -F -q -- {q_title}; then',
+            f"if printf '%s\\n' \"$EXISTING_EVENTS_TAGGED\" | grep -F -q -- {q_tail_sentinel} 2>/dev/null; then",
             "  SKIPPED=$((SKIPPED+1))",
             "else",
         ))
@@ -694,7 +798,8 @@ def sync_events_to_android(
         if push_proc.returncode != 0:
             raise RuntimeError(f"上传同步脚本失败: {push_proc.stderr or push_proc.stdout}")
 
-        exec_proc = _run_adb(adb_path, ["-s", clean_serial, "shell", f"sh {remote_sh}"], timeout=90)
+        exec_timeout = max(90, min(300, 30 + len(events)))
+        exec_proc = _run_adb(adb_path, ["-s", clean_serial, "shell", f"sh {remote_sh}"], timeout=exec_timeout)
         combined = f"{exec_proc.stdout}\n{exec_proc.stderr}".strip()
     finally:
         try:
@@ -799,13 +904,16 @@ def cleanup_synced_events(serial: str, scope: str = "all") -> Dict[str, Any]:
             "message": "手机中未找到由本插件同步的对应旧日程",
         }
 
-    del_lines = ["#!/system/bin/sh", "DELETED=0"]
+    del_lines = ["#!/system/bin/sh", "DELETED=0", "ERRORS=0"]
     for eid in matched_ids:
         del_lines.extend((
-            f'content delete --uri content://com.android.calendar/events --where "_id={eid}" >/dev/null 2>&1',
-            "DELETED=$((DELETED+1))",
+            f'DEL_OUT=$(content delete --uri content://com.android.calendar/events --where "_id={eid}" 2>&1)',
+            'case "$DEL_OUT" in',
+            '  *Error*|*Exception*|*Denial*) ERRORS=$((ERRORS+1));;',
+            '  *) DELETED=$((DELETED+1));;',
+            'esac',
         ))
-    del_lines.append('echo "SCU_DEL_SUMMARY|$DELETED"')
+    del_lines.append('echo "SCU_DEL_SUMMARY|$DELETED|$ERRORS"')
 
     remote_sh = f"/data/local/tmp/scu_cal_del_{secrets.token_hex(6)}.sh"
     fd, local_sh = tempfile.mkstemp(prefix="scu_cal_del_", suffix=".sh")
@@ -814,7 +922,9 @@ def cleanup_synced_events(serial: str, scope: str = "all") -> Dict[str, Any]:
     try:
         with open(local_sh_path, "w", encoding="utf-8", newline="\n") as f:
             f.write("\n".join(del_lines) + "\n")
-        _run_adb(adb_path, ["-s", clean_serial, "push", str(local_sh_path), remote_sh], timeout=15)
+        push_proc = _run_adb(adb_path, ["-s", clean_serial, "push", str(local_sh_path), remote_sh], timeout=15)
+        if push_proc.returncode != 0:
+            raise RuntimeError(f"推送清理脚本到手机失败: {(push_proc.stderr or push_proc.stdout or '').strip()}")
         del_proc = _run_adb(adb_path, ["-s", clean_serial, "shell", f"sh {remote_sh}"], timeout=45)
         del_out = del_proc.stdout or ""
     finally:
@@ -828,11 +938,18 @@ def cleanup_synced_events(serial: str, scope: str = "all") -> Dict[str, Any]:
         except Exception:
             pass
 
-    m_del = re.search(r"SCU_DEL_SUMMARY\|(\d+)", del_out)
-    deleted_cnt = int(m_del.group(1)) if m_del else len(matched_ids)
+    m_del = re.search(r"SCU_DEL_SUMMARY\|(\d+)(?:\|(\d+))?", del_out)
+    if not m_del:
+        raise RuntimeError(f"手机端清理脚本未返回结果摘要: {(del_proc.stderr or del_out).strip()[:200]}")
+    deleted_cnt = int(m_del.group(1))
+    error_cnt = int(m_del.group(2) or 0)
     return {
-        "success": True,
+        "success": error_cnt == 0 or deleted_cnt > 0,
         "scope": clean_scope,
         "deletedCount": deleted_cnt,
-        "message": f"已从手机日历清理 {deleted_cnt} 条本插件同步的旧日程",
+        "errorCount": error_cnt,
+        "message": (
+            f"已从手机日历清理 {deleted_cnt} 条本插件同步的旧日程"
+            + (f"（{error_cnt} 条删除受限）" if error_cnt > 0 else "")
+        ),
     }

@@ -28,19 +28,21 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from path_utils import get_auth_secret_path
 
-# 最小化免鉴权白名单（已彻底移除 /api/auth/token，防止本机其他进程免鉴权获取通用凭据）
+# 最小化免鉴权白名单（已彻底移除 /api/auth/token 与默认免鉴权的 /docs /redoc /openapi.json）
 EXEMPT_PATHS = frozenset({
     "/",
     "/api/status",
     "/api/health",
     "/api/auth/token",           # 路由内部强制返回 403，明确告知通用令牌接口已停用
     "/api/auth/token/exchange",  # 路由内部强制校验一次性 gnt_ 引导码 + clientId + Origin
-    "/docs",
-    "/redoc",
-    "/openapi.json",
     "/favicon.ico",
     "/robots.txt",
 })
+
+
+def are_api_docs_public() -> bool:
+    """默认关闭 OpenAPI/Swagger 免鉴权公开访问；仅当显式设置 SCU_ENABLE_DOCS=1 时免鉴权开放"""
+    return os.environ.get("SCU_ENABLE_DOCS", "").strip().lower() in ("1", "true", "yes", "on")
 
 # 仅允许宿主主密钥 (Master Token) 访问的高危管理端点，禁止 cli_ 客户端令牌越权调用
 HOST_ONLY_PATHS = frozenset({
@@ -88,6 +90,10 @@ CLIENT_GRANT_MAX_TTL = 180
 
 _CACHED_TOKEN: Optional[str] = None
 _CACHED_TOKEN_MTIME_NS: Optional[int] = None
+_LAST_SECRET_RELOAD_MONO: float = 0.0
+_SECRET_RELOAD_THROTTLE_SEC: float = 1.0
+MAX_ACTIVE_TICKETS = 256
+MAX_ACTIVE_CLIENT_GRANTS = 256
 
 _TICKET_LOCK = threading.RLock()
 _TICKETS: Dict[str, Dict[str, Any]] = {}
@@ -165,8 +171,16 @@ def get_or_create_secret_token() -> str:
         st = os.stat(secret_file)
         if _CACHED_TOKEN and _CACHED_TOKEN_MTIME_NS == st.st_mtime_ns:
             return _CACHED_TOKEN
+        was_cold_load = _CACHED_TOKEN is None
         token = secret_file.read_text(encoding="utf-8").strip()
         if token:
+            if was_cold_load:
+                try:
+                    from storage_utils import restrict_sensitive_file_permissions
+
+                    restrict_sensitive_file_permissions(secret_file)
+                except Exception:
+                    pass
             _CACHED_TOKEN = token
             _CACHED_TOKEN_MTIME_NS = st.st_mtime_ns
             return token
@@ -206,7 +220,9 @@ def get_secret_token() -> str:
 def verify_token(token: Optional[str]) -> bool:
     """
     恒定时间验证宿主主 Token (Master Token)，抵御时序侧信道反推攻击。
+    重读磁盘增加 1.0s 最小节流窗口，避免恶意或过期客户端高并发 401 时阻塞事件循环做 os.stat。
     """
+    global _LAST_SECRET_RELOAD_MONO
     if not token or not isinstance(token, str):
         return False
 
@@ -217,6 +233,15 @@ def verify_token(token: Optional[str]) -> bool:
     expected = get_secret_token()
     if hmac.compare_digest(token_clean, expected):
         return True
+
+    # 若环境变量已注入主密钥，绝不回退读磁盘
+    if os.environ.get("SCU_AUTH_TOKEN", "").strip():
+        return False
+
+    now_mono = time.monotonic()
+    if (now_mono - _LAST_SECRET_RELOAD_MONO) < _SECRET_RELOAD_THROTTLE_SEC:
+        return False
+    _LAST_SECRET_RELOAD_MONO = now_mono
 
     reloaded = get_or_create_secret_token()
     if reloaded != expected:
@@ -380,6 +405,9 @@ def issue_client_grant(
 
     with _CLIENT_AUTH_LOCK:
         _prune_expired_client_grants_locked(now)
+        if len(_CLIENT_GRANTS) >= MAX_ACTIVE_CLIENT_GRANTS:
+            oldest_key = min(_CLIENT_GRANTS.items(), key=lambda kv: kv[1].get("createdAt", 0))[0]
+            _CLIENT_GRANTS.pop(oldest_key, None)
         _CLIENT_GRANTS[grant] = {
             "clientId": clean_cid,
             "origin": norm_origin,
@@ -507,6 +535,9 @@ def issue_ticket(
 
     with _TICKET_LOCK:
         _prune_expired_tickets_locked(now)
+        if len(_TICKETS) >= MAX_ACTIVE_TICKETS:
+            oldest_key = min(_TICKETS.items(), key=lambda kv: kv[1].get("createdAt", 0))[0]
+            _TICKETS.pop(oldest_key, None)
         _TICKETS[ticket] = {
             "scope": norm_scope,
             "createdAt": now,
@@ -556,7 +587,9 @@ def verify_and_consume_ticket(ticket: Optional[str], path: str = "") -> bool:
         if norm_path and allowed_paths and norm_path not in allowed_paths:
             return False
 
-        if record.get("singleUse", True):
+        # 仅对 SSE 长连接票据允许在 TTL 内同路径幂等重连（防止浏览器 EventSource 断线重连撞 401 死机）
+        # 严格保留 download / pay 的 singleUse 首次即焚安全契约
+        if scope != "sse" and record.get("singleUse", True):
             _TICKETS.pop(cleaned, None)
 
         return True
@@ -632,7 +665,10 @@ def is_exempt_path(path: str) -> bool:
     normalized = path.rstrip("/") or "/"
     if normalized in EXEMPT_PATHS:
         return True
-    if normalized.startswith(("/docs", "/redoc", "/openapi.json")):
+    if are_api_docs_public() and (
+        normalized in ("/docs", "/redoc", "/openapi.json")
+        or normalized.startswith(("/docs/", "/redoc/"))
+    ):
         return True
     return False
 
@@ -730,7 +766,7 @@ class SecurityAuthMiddleware:
             if header_token.startswith("cli_"):
                 if verify_client_token(header_token, client_id=client_id, origin=origin):
                     if norm_path in HOST_ONLY_PATHS:
-                        print(f"[AuthSecurity] 403 越权拦截(Host-Only): {method} {path} (clientId={client_id!r})", flush=True)
+                        print(f"[AuthSecurity] 403 越权拦截(Host-Only): {method} {path} (clientId={client_id!r})")
                         await send({
                             "type": "http.response.start",
                             "status": 403,
@@ -754,7 +790,7 @@ class SecurityAuthMiddleware:
                     await self.app(scope, receive, send)
                     return
 
-        print(f"[AuthSecurity] 401 拦截: {method} {path} (origin={origin!r})", flush=True)
+        print(f"[AuthSecurity] 401 拦截: {method} {path} (origin={origin!r})")
         await send({
             "type": "http.response.start",
             "status": 401,

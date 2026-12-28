@@ -1,7 +1,7 @@
 fastapi>=0.100.0
 uvicorn>=0.22.0
 requests>=2.31.0
-ddddocr>=1.4.11
+ddddocr>=1.5.6
 cryptography>=41.0.0
 pydantic>=2.0.0
 gmssl>=3.2.2

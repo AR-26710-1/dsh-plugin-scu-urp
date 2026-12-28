@@ -23,11 +23,24 @@ MAX_ACTIVE_SHARES = 8
 _RE_SAFE_FILENAME = re.compile(r"[^A-Za-z0-9._-]")
 
 
+_CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")       # Tailscale / 校园异地组网
+_BENCHMARK_NET = ipaddress.IPv4Network("198.18.0.0/15")  # Clash / Mihomo / Sing-box TUN
+_DOCKER_WSL_NET = ipaddress.IPv4Network("172.16.0.0/12") # WSL2 / Hyper-V / Docker 默认网段
+_RE_VIRTUAL_IFACE = re.compile(
+    r"(vethernet|wsl|hyper-?v|vmware|virtualbox|vbox|clash|mihomo|sing-?box|tun|tap|tailscale|zerotier|wireguard|loopback|npcap)",
+    re.IGNORECASE,
+)
+
+
 def _is_virtual_ip_hint(ip_str: str) -> bool:
-    """启发式标注常见代理/虚拟机网卡段，方便用户在多网卡时优先选择真实局域网 IP"""
-    if ip_str.startswith(("198.18.", "198.19.")):  # Clash/TUN 常见虚拟网段
+    """启发式标注常见代理/虚拟机/异地组网网卡段，避免多网卡误选不可达 IP"""
+    try:
+        addr = ipaddress.IPv4Address(ip_str)
+    except ValueError:
         return True
-    if ip_str.startswith(("192.168.56.", "192.168.99.", "172.17.", "172.18.", "172.19.")):
+    if addr in _BENCHMARK_NET or addr in _CGNAT_NET or addr in _DOCKER_WSL_NET:
+        return True
+    if ip_str.startswith(("192.168.56.", "192.168.99.", "192.168.137.", "26.")):
         return True
     return False
 
@@ -46,12 +59,20 @@ def _probe_outbound_ipv4(target_host: str = "8.8.8.8") -> Optional[str]:
 
 
 def detect_lan_ipv4_candidates() -> List[Dict[str, Any]]:
-    """探测本机可用的局域网 IPv4 地址候选列表，按推荐优先级降序排列"""
-    default_ip = _probe_outbound_ipv4("114.114.114.114") or _probe_outbound_ipv4("8.8.8.8")
+    """探测本机可用的局域网 IPv4 地址候选列表，绕过 Clash TUN / WSL2 / Tailscale 优先真实 LAN IP"""
+    lan_probe_ip = (
+        _probe_outbound_ipv4("192.168.1.1")
+        or _probe_outbound_ipv4("192.168.0.1")
+        or _probe_outbound_ipv4("10.0.0.1")
+    )
+    pub_probe_ip = _probe_outbound_ipv4("114.114.114.114") or _probe_outbound_ipv4("8.8.8.8")
+    # 若公网探测命中的是虚拟 TUN 网卡，则优先采用私网网关探测结果
+    default_ip = lan_probe_ip if (pub_probe_ip and _is_virtual_ip_hint(pub_probe_ip) and lan_probe_ip) else (pub_probe_ip or lan_probe_ip)
 
     discovered: List[str] = []
-    if default_ip:
-        discovered.append(default_ip)
+    for probe_ip in (lan_probe_ip, pub_probe_ip):
+        if probe_ip and probe_ip not in discovered:
+            discovered.append(probe_ip)
 
     try:
         hostname = socket.gethostname()
@@ -288,13 +309,23 @@ def _build_mobile_landing_html(
 class LanCalendarShareManager:
     """局域网日历临时分享管理器（按需懒启动 HTTP 服务，绑定随机端口，严控 Token 访问范围）"""
 
-    def __init__(self, ttl_seconds: int = DEFAULT_SHARE_TTL_SECONDS):
+    def __init__(self, ttl_seconds: int = DEFAULT_SHARE_TTL_SECONDS, idle_shutdown_seconds: float = 20.0):
         self._lock = threading.RLock()
         self._ttl_seconds = max(30, int(ttl_seconds))
+        self._idle_shutdown_seconds = max(1.0, float(idle_shutdown_seconds))
+        self._idle_timer: Optional[threading.Timer] = None
         self._shares: Dict[str, Dict[str, Any]] = {}
         self._server: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
         self._port: int = 0
+
+    def _cancel_idle_timer_locked(self) -> None:
+        if self._idle_timer is not None:
+            try:
+                self._idle_timer.cancel()
+            except Exception:
+                pass
+            self._idle_timer = None
 
     def _prune_locked(self) -> None:
         now = time.time()
@@ -310,22 +341,27 @@ class LanCalendarShareManager:
 
         class _ShareHandler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            timeout = 10
 
             def log_message(self, format, *args):
                 return
 
             def _send_bytes(self, status: int, content_type: str, body: bytes, extra_headers: Optional[Dict[str, str]] = None) -> None:
-                self.send_response(status)
-                self.send_header("Content-Type", content_type)
-                self.send_header("Content-Length", str(len(body)))
-                self.send_header("Cache-Control", "no-store, max-age=0")
-                self.send_header("X-Content-Type-Options", "nosniff")
-                if extra_headers:
-                    for k, v in extra_headers.items():
-                        self.send_header(k, v)
-                self.end_headers()
-                if self.command != "HEAD":
-                    self.wfile.write(body)
+                try:
+                    self.send_response(status)
+                    self.send_header("Content-Type", content_type)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Cache-Control", "no-store, max-age=0")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Connection", "close")
+                    if extra_headers:
+                        for k, v in extra_headers.items():
+                            self.send_header(k, v)
+                    self.end_headers()
+                    if self.command != "HEAD":
+                        self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, socket.timeout, OSError):
+                    return
 
             def do_HEAD(self):
                 self.do_GET()
@@ -455,6 +491,7 @@ class LanCalendarShareManager:
         now = time.time()
 
         with self._lock:
+            self._cancel_idle_timer_locked()
             self._prune_locked()
             while len(self._shares) >= MAX_ACTIVE_SHARES:
                 oldest_tok = min(self._shares.items(), key=lambda kv: kv[1]["createdAt"])[0]
@@ -474,6 +511,7 @@ class LanCalendarShareManager:
                 "expiresAt": now + ttl,
             }
             self._shares[token] = share_record
+            self._schedule_expiry_shutdown_locked()
             return self._build_share_response(token, share_record, port)
 
     def switch_ip(self, token: str, ip: str) -> Optional[Dict[str, Any]]:
@@ -490,13 +528,57 @@ class LanCalendarShareManager:
             port = self._ensure_server_locked()
             return self._build_share_response(token, share, port)
 
+    def _schedule_expiry_shutdown_locked(self) -> None:
+        """按当前所有分享中最晚过期时间安排自动空闲回收，避免关闭弹窗未撤销时 0.0.0.0 端口常驻"""
+        if self._server is None or not self._shares:
+            return
+        max_expires = max(float(s.get("expiresAt", 0)) for s in self._shares.values())
+        delay = max(1.0, (max_expires - time.time()) + self._idle_shutdown_seconds)
+        self._cancel_idle_timer_locked()
+        timer = threading.Timer(delay, self._close_server_if_still_idle)
+        timer.daemon = True
+        self._idle_timer = timer
+        timer.start()
+
+    def _schedule_idle_shutdown(self) -> None:
+        """延迟空闲回收：撤销后保留短窗口确保紧邻请求稳定收到 HTTP 404，随后自动释放 0.0.0.0 端口"""
+        with self._lock:
+            self._prune_locked()
+            if self._shares or self._server is None:
+                return
+            self._cancel_idle_timer_locked()
+            timer = threading.Timer(self._idle_shutdown_seconds, self._close_server_if_still_idle)
+            timer.daemon = True
+            self._idle_timer = timer
+            timer.start()
+
+    def _close_server_if_still_idle(self) -> None:
+        server_to_close = None
+        with self._lock:
+            self._idle_timer = None
+            self._prune_locked()
+            if not self._shares and self._server is not None:
+                server_to_close = self._server
+                self._server = None
+                self._thread = None
+                self._port = 0
+        if server_to_close is not None:
+            try:
+                server_to_close.shutdown()
+                server_to_close.server_close()
+            except Exception:
+                pass
+
     def revoke_share(self, token: str) -> bool:
         with self._lock:
             removed = self._shares.pop(token, None) is not None
-            return removed
+        if removed:
+            self._schedule_idle_shutdown()
+        return removed
 
     def shutdown(self) -> None:
         with self._lock:
+            self._cancel_idle_timer_locked()
             self._shares.clear()
             server = self._server
             self._server = None

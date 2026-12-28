@@ -20,6 +20,7 @@ from path_utils import get_base_dir
 
 _DEFAULT_REPO = "AR-26710-1/dsh-plugin-scu-urp"
 _CACHE_TTL_SECONDS = 21600.0  # 6 小时成功缓存
+_FAIL_CACHE_TTL_SECONDS = 300.0  # 5 分钟失败负缓存，防止校园内网反复卡顿
 _RE_GITHUB_REPO = re.compile(r"github\.com[:/]([^/\s]+/[^/\s.#?]+)")
 _RE_SEMVER = re.compile(r"^[vV]?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+.*)?$")
 
@@ -27,6 +28,19 @@ _UPDATE_LOCK = threading.RLock()
 _CACHED_RESULT: Optional[Dict[str, Any]] = None
 _CACHED_AT: float = 0.0
 _CACHED_LOCAL_VER: str = ""
+_CACHED_FAIL_AT: float = 0.0
+_CACHED_FAIL_RESULT: Optional[Dict[str, Any]] = None
+_INFLIGHT_EVENT: Optional[threading.Event] = None
+
+
+def _github_get(url: str, headers: Dict[str, str]):
+    """带死代理自动直连回退与规范 (connect, read) 超时的 GitHub GET 请求"""
+    try:
+        return requests.get(url, headers=headers, timeout=(2.0, 3.0))
+    except requests.exceptions.ProxyError:
+        with requests.Session() as direct_sess:
+            direct_sess.trust_env = False
+            return direct_sess.get(url, headers=headers, timeout=(2.0, 3.0))
 
 
 def _get_repo_root() -> Path:
@@ -141,17 +155,17 @@ def _probe_github_update(repo: str, current_version: str) -> Dict[str, Any]:
         "Accept": "application/vnd.github+json",
         "User-Agent": "dsh-plugin-scu-urp-updater",
     }
+    api_unreachable = False
 
     # 1. 优先查询 GitHub Latest Release
     try:
-        resp = requests.get(
+        resp = _github_get(
             f"https://api.github.com/repos/{repo}/releases/latest",
             headers=headers,
-            timeout=4,
         )
         if resp.status_code == 200:
             data = resp.json()
-            tag_name = str(data.get("tag_name") or "").strip()
+            tag_name = str((data or {}).get("tag_name") or "").strip() if isinstance(data, dict) else ""
             if tag_name and parse_semver(tag_name) is not None:
                 latest_ver = tag_name.lstrip("vV")
                 body = str(data.get("body") or "").strip()
@@ -168,50 +182,51 @@ def _probe_github_update(repo: str, current_version: str) -> Dict[str, Any]:
                     "source": "release",
                     "error": "",
                 }
+    except (requests.exceptions.ConnectTimeout, requests.exceptions.ConnectionError):
+        api_unreachable = True
     except Exception:
         pass
 
-    # 2. 降级查询 GitHub Tags 列表
-    try:
-        resp = requests.get(
-            f"https://api.github.com/repos/{repo}/tags?per_page=10",
-            headers=headers,
-            timeout=4,
-        )
-        if resp.status_code == 200:
-            tags = resp.json()
-            if isinstance(tags, list):
-                valid_tags = [
-                    str(t.get("name") or "").strip()
-                    for t in tags
-                    if isinstance(t, dict) and parse_semver(str(t.get("name") or "")) is not None
-                ]
-                if valid_tags:
-                    best_tag = valid_tags[0]
-                    for t in valid_tags[1:]:
-                        if compare_semver(t, best_tag) > 0:
-                            best_tag = t
-                    latest_ver = best_tag.lstrip("vV")
-                    return {
-                        "checked": True,
-                        "hasUpdate": is_newer_version(latest_ver, current_version),
-                        "latestVersion": latest_ver,
-                        "releaseName": best_tag,
-                        "releaseNotes": "",
-                        "releaseUrl": f"https://github.com/{repo}/releases/tag/{best_tag}",
-                        "publishedAt": "",
-                        "source": "tag",
-                        "error": "",
-                    }
-    except Exception:
-        pass
+    # 2. 若 api.github.com 可达再降级查询 Tags 列表（不可达时直接跳过节省 3~4s）
+    if not api_unreachable:
+        try:
+            resp = _github_get(
+                f"https://api.github.com/repos/{repo}/tags?per_page=10",
+                headers=headers,
+            )
+            if resp.status_code == 200:
+                tags = resp.json()
+                if isinstance(tags, list):
+                    valid_tags = [
+                        str(t.get("name") or "").strip()
+                        for t in tags
+                        if isinstance(t, dict) and parse_semver(str(t.get("name") or "")) is not None
+                    ]
+                    if valid_tags:
+                        best_tag = valid_tags[0]
+                        for t in valid_tags[1:]:
+                            if compare_semver(t, best_tag) > 0:
+                                best_tag = t
+                        latest_ver = best_tag.lstrip("vV")
+                        return {
+                            "checked": True,
+                            "hasUpdate": is_newer_version(latest_ver, current_version),
+                            "latestVersion": latest_ver,
+                            "releaseName": best_tag,
+                            "releaseNotes": "",
+                            "releaseUrl": f"https://github.com/{repo}/releases/tag/{best_tag}",
+                            "publishedAt": "",
+                            "source": "tag",
+                            "error": "",
+                        }
+        except Exception:
+            pass
 
     # 3. 最终降级读取 main 分支 package.json
     try:
-        resp = requests.get(
+        resp = _github_get(
             f"https://raw.githubusercontent.com/{repo}/main/package.json",
             headers={"User-Agent": "dsh-plugin-scu-urp-updater"},
-            timeout=4,
         )
         if resp.status_code == 200:
             pkg = resp.json()
@@ -246,48 +261,86 @@ def _probe_github_update(repo: str, current_version: str) -> Dict[str, Any]:
 
 
 def clear_update_cache() -> None:
-    """清空更新检查缓存（供测试或版本变更后使用）"""
-    global _CACHED_RESULT, _CACHED_AT, _CACHED_LOCAL_VER
+    """清空更新检查缓存（含失败负缓存，供测试或版本变更后使用）"""
+    global _CACHED_RESULT, _CACHED_AT, _CACHED_LOCAL_VER, _CACHED_FAIL_AT, _CACHED_FAIL_RESULT
     with _UPDATE_LOCK:
         _CACHED_RESULT = None
         _CACHED_AT = 0.0
         _CACHED_LOCAL_VER = ""
+        _CACHED_FAIL_AT = 0.0
+        _CACHED_FAIL_RESULT = None
 
 
 def check_plugin_update(force_refresh: bool = False) -> Dict[str, Any]:
-    """检查插件是否有可用的 GitHub 新版本（带 6 小时成功缓存）"""
-    global _CACHED_RESULT, _CACHED_AT, _CACHED_LOCAL_VER
+    """检查插件是否有可用的 GitHub 新版本（6 小时成功缓存 + 5 分钟失败负缓存 + Single-Flight）"""
+    global _CACHED_RESULT, _CACHED_AT, _CACHED_LOCAL_VER, _CACHED_FAIL_AT, _CACHED_FAIL_RESULT, _INFLIGHT_EVENT
     meta = get_local_plugin_meta()
     current_version = meta["version"]
     repo = meta["repo"]
     repo_url = meta["repoUrl"]
 
     now_mono = time.monotonic()
-    if not force_refresh:
-        with _UPDATE_LOCK:
+    wait_ev: Optional[threading.Event] = None
+    my_ev: Optional[threading.Event] = None
+    with _UPDATE_LOCK:
+        if not force_refresh:
             if (
                 _CACHED_RESULT is not None
                 and _CACHED_LOCAL_VER == current_version
                 and (now_mono - _CACHED_AT) <= _CACHE_TTL_SECONDS
             ):
                 return {**_CACHED_RESULT, "cached": True}
+            if (
+                _CACHED_FAIL_RESULT is not None
+                and _CACHED_LOCAL_VER == current_version
+                and (now_mono - _CACHED_FAIL_AT) <= _FAIL_CACHE_TTL_SECONDS
+            ):
+                return {**_CACHED_FAIL_RESULT, "cached": True}
+        if _INFLIGHT_EVENT is not None:
+            wait_ev = _INFLIGHT_EVENT
+        else:
+            my_ev = threading.Event()
+            _INFLIGHT_EVENT = my_ev
 
-    probe = _probe_github_update(repo, current_version)
-    checked_at = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    result = {
-        "success": True,
-        "currentVersion": current_version,
-        "repo": repo,
-        "repoUrl": repo_url,
-        "checkedAt": checked_at,
-        "cached": False,
-        **probe,
-    }
-
-    if result["checked"]:
+    if wait_ev is not None:
+        wait_ev.wait(timeout=10.0)
         with _UPDATE_LOCK:
-            _CACHED_RESULT = dict(result)
-            _CACHED_AT = time.monotonic()
-            _CACHED_LOCAL_VER = current_version
+            if _CACHED_RESULT is not None and _CACHED_LOCAL_VER == current_version:
+                return {**_CACHED_RESULT, "cached": True}
+            if _CACHED_FAIL_RESULT is not None and _CACHED_LOCAL_VER == current_version:
+                return {**_CACHED_FAIL_RESULT, "cached": True}
 
-    return result
+    try:
+        probe = _probe_github_update(repo, current_version)
+        checked_at = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        result = {
+            "success": True,
+            "currentVersion": current_version,
+            "repo": repo,
+            "repoUrl": repo_url,
+            "checkedAt": checked_at,
+            "cached": False,
+            **probe,
+        }
+
+        with _UPDATE_LOCK:
+            if result["checked"]:
+                _CACHED_RESULT = dict(result)
+                _CACHED_AT = time.monotonic()
+                _CACHED_LOCAL_VER = current_version
+                _CACHED_FAIL_RESULT = None
+                _CACHED_FAIL_AT = 0.0
+            else:
+                _CACHED_FAIL_RESULT = dict(result)
+                _CACHED_FAIL_AT = time.monotonic()
+                _CACHED_LOCAL_VER = current_version
+        return result
+    finally:
+        if wait_ev is None:
+            ev_to_set = None
+            with _UPDATE_LOCK:
+                if _INFLIGHT_EVENT is my_ev:
+                    ev_to_set = _INFLIGHT_EVENT
+                    _INFLIGHT_EVENT = None
+            if ev_to_set is not None:
+                ev_to_set.set()

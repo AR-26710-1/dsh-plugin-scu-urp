@@ -3,6 +3,7 @@ SCU 智能选课与抢课引擎领域路由
 """
 import asyncio
 import json
+import math
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request
@@ -144,6 +145,8 @@ def search_courses_api(
             "count": len(data),
             "courses": data,
         }
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"检索课程失败: {str(e)}")
 
@@ -164,13 +167,15 @@ def get_selected_courses_api(
             fallback_schedule_fn=state.client.get_schedule,
         )
         return snapshot
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"获取已选课程列表失败: {str(e)}")
 
 
 @router.get("/api/grab/tasks")
-async def get_grab_tasks_api():
-    """获取当前抢课任务队列（含各任务状态、尝试次数、备选组 ID）"""
+def get_grab_tasks_api():
+    """获取当前抢课任务队列（同步路由避免在主事件循环争抢 grabber_manager._lock）"""
     tasks_data = []
     with grabber_manager._lock:
         for t in grabber_manager.tasks:
@@ -314,13 +319,13 @@ def stop_grab_api():
 
 
 @router.get("/api/grab/status")
-async def get_grab_status_api():
-    """获取当前抢课运行状态（时长、尝试次数、成功率、各状态任务统计等）"""
+def get_grab_status_api():
+    """获取当前抢课运行状态（同步路由避免事件循环锁争抢）"""
     return grabber_manager.get_status_overview()
 
 
 @router.get("/api/grab/logs")
-async def get_grab_logs_api(since_id: int = Query(default=0, description="增量日志序列号游标")):
+def get_grab_logs_api(since_id: int = Query(default=0, description="增量日志序列号游标")):
     """增量拉取最新的抢课控制台日志"""
     logs = grabber_manager.get_logs(since_id=since_id)
     latest_id = logs[-1]["id"] if logs else since_id
@@ -334,54 +339,58 @@ async def get_grab_logs_api(since_id: int = Query(default=0, description="增量
 
 
 @router.get("/api/grab/config")
-async def get_grab_config_api():
+def get_grab_config_api():
     """获取抢课配置参数"""
-    cfg = grabber_manager.config
-    return {
-        "sleepTime": cfg.sleep_time,
-        "sleepJitter": cfg.sleep_jitter,
-        "maxFailures": cfg.max_failures,
-        "phase": cfg.phase,
-        "majorId": cfg.major_id,
-        "scheduledTime": cfg.scheduled_time,
-        "ignoreSeatsLimit": cfg.ignore_seats_limit,
-        "sleep_time": cfg.sleep_time,
-        "sleep_jitter": cfg.sleep_jitter,
-        "max_failures": cfg.max_failures,
-        "major_id": cfg.major_id,
-        "scheduled_time": cfg.scheduled_time,
-        "ignore_seats_limit": cfg.ignore_seats_limit,
-    }
+    with grabber_manager._lock:
+        cfg = grabber_manager.config
+        return {
+            "sleepTime": cfg.sleep_time,
+            "sleepJitter": cfg.sleep_jitter,
+            "maxFailures": cfg.max_failures,
+            "phase": cfg.phase,
+            "majorId": cfg.major_id,
+            "scheduledTime": cfg.scheduled_time,
+            "ignoreSeatsLimit": cfg.ignore_seats_limit,
+            "sleep_time": cfg.sleep_time,
+            "sleep_jitter": cfg.sleep_jitter,
+            "max_failures": cfg.max_failures,
+            "major_id": cfg.major_id,
+            "scheduled_time": cfg.scheduled_time,
+            "ignore_seats_limit": cfg.ignore_seats_limit,
+        }
 
 
 @router.post("/api/grab/config")
 def update_grab_config_api(req: GrabConfigUpdateRequest):
-    """更新抢课配置参数（休眠秒数、抖动、选课阶段、专业号、预选模式等）"""
-    cfg = grabber_manager.config
+    """更新抢课配置参数（加锁 + 数值有限性与上下界校验）"""
     sleep_time = req.sleepTime if req.sleepTime is not None else req.sleep_time
     sleep_jitter = req.sleepJitter if req.sleepJitter is not None else req.sleep_jitter
     max_failures = req.maxFailures if req.maxFailures is not None else req.max_failures
     major_id = req.majorId if req.majorId is not None else req.major_id
     ignore_seats = req.ignoreSeatsLimit if req.ignoreSeatsLimit is not None else req.ignore_seats_limit
 
-    if sleep_time is not None:
-        cfg.sleep_time = max(0.2, float(sleep_time))
-    if sleep_jitter is not None:
-        cfg.sleep_jitter = max(0.0, float(sleep_jitter))
-    if max_failures is not None:
-        cfg.max_failures = max(1, int(max_failures))
-    if req.phase is not None and req.phase in PHASE_META:
-        cfg.phase = req.phase
-    if major_id is not None:
-        cfg.major_id = major_id.strip()
-    if ignore_seats is not None:
-        cfg.ignore_seats_limit = bool(ignore_seats)
+    with grabber_manager._lock:
+        cfg = grabber_manager.config
+        if sleep_time is not None:
+            val = float(sleep_time)
+            if not math.isfinite(val):
+                raise HTTPException(status_code=400, detail="休眠间隔必须为有效数字")
+            cfg.sleep_time = max(0.2, min(60.0, val))
+        if sleep_jitter is not None:
+            val = float(sleep_jitter)
+            if not math.isfinite(val):
+                raise HTTPException(status_code=400, detail="随机抖动必须为有效数字")
+            cfg.sleep_jitter = max(0.0, min(30.0, val))
+        if max_failures is not None:
+            cfg.max_failures = max(1, min(1000, int(max_failures)))
+        if req.phase is not None and req.phase in PHASE_META:
+            cfg.phase = req.phase
+        if major_id is not None:
+            cfg.major_id = major_id.strip()
+        if ignore_seats is not None:
+            cfg.ignore_seats_limit = bool(ignore_seats)
 
-    grabber_manager.save_config()
-    return {
-        "success": True,
-        "message": "抢课配置参数已保存",
-        "config": {
+        snapshot = {
             "sleepTime": cfg.sleep_time,
             "sleepJitter": cfg.sleep_jitter,
             "maxFailures": cfg.max_failures,
@@ -390,7 +399,13 @@ def update_grab_config_api(req: GrabConfigUpdateRequest):
             "scheduledTime": cfg.scheduled_time,
             "ignoreSeatsLimit": cfg.ignore_seats_limit,
             "ignore_seats_limit": cfg.ignore_seats_limit,
-        },
+        }
+
+    grabber_manager.save_config()
+    return {
+        "success": True,
+        "message": "抢课配置参数已保存",
+        "config": snapshot,
     }
 
 
@@ -398,7 +413,7 @@ def update_grab_config_api(req: GrabConfigUpdateRequest):
 async def stream_grab_logs_api(request: Request):
     """
     通过 SSE (Server-Sent Events) 实时推送抢课终端日志流
-    支持心跳保持、连接自动回收与历史最近日志无缝回放
+    支持心跳保持、优雅关停秒断、连接自动回收与历史最近日志无缝回放
     """
     async def event_generator():
         loop = asyncio.get_running_loop()
@@ -406,16 +421,27 @@ async def stream_grab_logs_api(request: Request):
         grabber_manager.subscribe_logs(q, loop)
         try:
             recent = grabber_manager.get_logs(since_id=max(0, grabber_manager._log_counter - 25))
+            last_sent_id = 0
             for item in recent:
+                item_id = int(item.get("id") or 0) if isinstance(item, dict) else 0
+                if item_id > last_sent_id:
+                    last_sent_id = item_id
                 yield f"data: {json.dumps({'type': 'log', 'log': item}, ensure_ascii=False)}\n\n"
 
-            while True:
+            while not state.shutdown_event.is_set():
                 if await request.is_disconnected():
                     break
                 try:
-                    item = await asyncio.wait_for(q.get(), timeout=15.0)
+                    item = await asyncio.wait_for(q.get(), timeout=1.0)
+                    item_id = int(item.get("id") or 0) if isinstance(item, dict) else 0
+                    if item_id and item_id <= last_sent_id:
+                        continue
+                    if item_id > last_sent_id:
+                        last_sent_id = item_id
                     yield f"data: {json.dumps({'type': 'log', 'log': item}, ensure_ascii=False)}\n\n"
                 except asyncio.TimeoutError:
+                    if state.shutdown_event.is_set():
+                        break
                     yield ": ping\n\n"
         finally:
             grabber_manager.unsubscribe_logs(q)
@@ -432,7 +458,7 @@ async def stream_grab_logs_api(request: Request):
 
 
 @router.get("/api/grab/scheduled")
-async def get_grab_scheduled_api():
+def get_grab_scheduled_api():
     """获取当前毫秒级定时开抢任务状态、目标时间与剩余倒计时"""
     return grabber_manager.get_scheduled_status()
 

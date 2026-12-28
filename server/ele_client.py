@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 BASE_PAYAPP = "https://payapp.scu.edu.cn"
 
@@ -28,8 +29,42 @@ _RE_WX_URL = re.compile(r'(weixin://wxpay/bizpayurl\?[^"\'\s<>]+)')
 _RE_CODE_URL = re.compile(r'var codeUrl\s*=\s*["\']([^"\']+)["\']')
 
 
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    if val is None or val == "":
+        return default
+    try:
+        return float(val)
+    except (ValueError, TypeError):
+        return default
+
+
+def _as_dict(val: Any) -> Dict[str, Any]:
+    return val if isinstance(val, dict) else {}
+
+
+def _as_list(val: Any) -> List[Any]:
+    return val if isinstance(val, list) else []
+
+
+def _normalize_timeout(timeout: Any) -> Tuple[float, float]:
+    if isinstance(timeout, tuple) and len(timeout) == 2:
+        return (float(timeout[0]), float(timeout[1]))
+    try:
+        read_t = max(1.0, float(timeout))
+    except (TypeError, ValueError):
+        read_t = 10.0
+    return (3.05, read_t)
+
+
 def _configure_pool(session: requests.Session) -> None:
-    adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32)
+    retry = Retry(
+        total=1,
+        connect=1,
+        read=0,
+        status=0,
+        allowed_methods=frozenset(["GET", "HEAD", "OPTIONS"]),
+    )
+    adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32, max_retries=retry)
     session.mount("https://", adapter)
     session.mount("http://", adapter)
 
@@ -53,6 +88,7 @@ class SCUElectricityClient:
         self.cus_no: str = ""
         self.cus_name: str = ""
         self.is_logged_in: bool = False
+        self._init_lock = threading.Lock()
         self._dict_cache: Dict[str, Tuple[float, Any]] = {}
 
     def update_session(self, session: requests.Session, cus_no: str = "", cus_name: str = ""):
@@ -86,14 +122,47 @@ class SCUElectricityClient:
             if self.session is not None:
                 self.session.cookies.clear()
 
+    def _check_ele_session_expired(self, resp: Any) -> bool:
+        """检测电费系统响应是否掉线（跳转竹云登录页 / 302 / 401 / 403 / 非 JSON HTML）"""
+        if resp is None:
+            return False
+        status = getattr(resp, "status_code", 200)
+        url = str(getattr(resp, "url", "") or "")
+        if status in (302, 401, 403) or "id.scu.edu.cn" in url or "/oauth/" in url and "login" in url.lower():
+            with self._session_lock:
+                self.is_logged_in = False
+            return True
+        ct = str((getattr(resp, "headers", None) or {}).get("Content-Type") or "").lower()
+        if "text/html" in ct:
+            snippet = (getattr(resp, "text", "") or "")[:600].lower()
+            if "login" in snippet or "登录" in snippet or "id.scu.edu.cn" in snippet:
+                with self._session_lock:
+                    self.is_logged_in = False
+                return True
+        return False
+
     def _ensure_user_info(self):
-        """确保 cus_no 与 cus_name 已提取"""
+        """锁外 Single-Flight 提取 cus_no 与 cus_name，杜绝持 _session_lock 阻塞 12s"""
         with self._session_lock:
-            if not self.cus_no:
-                r_w = self.session.get(f"{BASE_PAYAPP}/eleFees/oauth/airWarrant", allow_redirects=True, timeout=12)
-                html = r_w.text
-                m_no = _RE_CUS_NO_JS.search(html) or _RE_CUS_NO_HTML.search(html)
-                m_name = _RE_CUS_NAME_JS.search(html) or _RE_CUS_NAME_HTML.search(html)
+            if self.cus_no:
+                return
+            session = self.session
+        with self._init_lock:
+            with self._session_lock:
+                if self.cus_no:
+                    return
+                session = self.session
+            r_w = session.get(
+                f"{BASE_PAYAPP}/eleFees/oauth/airWarrant",
+                allow_redirects=True,
+                timeout=_normalize_timeout(12),
+            )
+            if self._check_ele_session_expired(r_w):
+                return
+            html = r_w.text or ""
+            m_no = _RE_CUS_NO_JS.search(html) or _RE_CUS_NO_HTML.search(html)
+            m_name = _RE_CUS_NAME_JS.search(html) or _RE_CUS_NAME_HTML.search(html)
+            with self._session_lock:
                 if m_no:
                     self.cus_no = m_no.group(1)
                 if m_name:
@@ -107,10 +176,13 @@ class SCUElectricityClient:
             "cusName": cus_name,
         }
         try:
-            r = session.post(url, json=payload, timeout=10)
+            r = session.post(url, json=payload, timeout=_normalize_timeout(10))
+            if self._check_ele_session_expired(r):
+                return None
             res = r.json()
-            if res.get("respCode") == "00":
-                return res.get("data")
+            if isinstance(res, dict) and res.get("respCode") == "00":
+                data = res.get("data")
+                return data if isinstance(data, dict) else None
             return None
         except Exception as e:
             print(f"[EleClient] 查询电费失败 (type={fee_type}): {e}")
@@ -121,8 +193,8 @@ class SCUElectricityClient:
         查询指定类型的电费详情
         fee_type: 1 为宿舍照明电(日常用电), 2 为空调动力电
         """
+        self._ensure_user_info()
         with self._session_lock:
-            self._ensure_user_info()
             if not self.cus_no:
                 return None
             session = self.session
@@ -135,8 +207,8 @@ class SCUElectricityClient:
         并行聚合查询当前宿舍的【宿舍照明电】与【空调动力电】（双回路并发，RTT 减半）
         修正：川大官方接口中 type=1 为照明电，type=2 为空调动力电
         """
+        self._ensure_user_info()
         with self._session_lock:
-            self._ensure_user_info()
             if not self.cus_no:
                 return {
                     "success": False,
@@ -171,6 +243,8 @@ class SCUElectricityClient:
         sample = air_data or light_data or {}
         room_display = f"{sample.get('schoolName', '')} {sample.get('regName', '')} {sample.get('unitName') or ''} {sample.get('roomNo', '')}".strip()
 
+        air_balance = _safe_float(air_data.get("balance"), None) if air_data else None
+        light_balance = _safe_float(light_data.get("balance"), None) if light_data else None
         return {
             "success": True,
             "cusNo": cus_no,
@@ -181,40 +255,44 @@ class SCUElectricityClient:
             "unitName": sample.get("unitName", ""),
             "roomNo": sample.get("roomNo", ""),
             "air": {
-                "balance": float(air_data.get("balance", 0)) if air_data else None,
-                "price": float(air_data.get("price", 0.5464)) if air_data else None,
+                "balance": air_balance if air_balance is not None else 0.0,
+                "price": _safe_float(air_data.get("price"), 0.5464),
                 "raw": air_data
             } if air_data else None,
             "light": {
-                "balance": float(light_data.get("balance", 0)) if light_data else None,
-                "price": float(light_data.get("price", 0.5464)) if light_data else None,
+                "balance": light_balance if light_balance is not None else 0.0,
+                "price": _safe_float(light_data.get("price"), 0.5464),
                 "raw": light_data
             } if light_data else None
         }
 
     def get_campuses(self) -> List[Dict[str, Any]]:
-        """获取校区列表 (望江、华西、江安)，带 30 分钟内存缓存"""
+        """获取校区列表 (望江、华西、江安)，带 30 分钟内存缓存（网络 I/O 锁外执行）"""
         cache_key = "campuses"
         now = time.monotonic()
         with self._session_lock:
             cached = self._dict_cache.get(cache_key)
             if cached and (now - cached[0]) <= self.DICT_CACHE_TTL:
                 return cached[1]
-            url = f"{BASE_PAYAPP}/eleFees/electric/getCampus"
-            try:
-                r = self.session.post(url, json={}, timeout=10)
-                res = r.json()
-                if res.get("respCode") == "00":
-                    data = (res.get("data") or {}).get("datas", [])
-                    if data:
-                        self._dict_cache[cache_key] = (now, data)
-                    return data
+            session = self.session
+        url = f"{BASE_PAYAPP}/eleFees/electric/getCampus"
+        try:
+            r = session.post(url, json={}, timeout=_normalize_timeout(10))
+            if self._check_ele_session_expired(r):
                 return []
-            except Exception:
-                return []
+            res = r.json()
+            if isinstance(res, dict) and res.get("respCode") == "00":
+                data = _as_list(_as_dict(res.get("data")).get("datas"))
+                if data:
+                    with self._session_lock:
+                        self._dict_cache[cache_key] = (time.monotonic(), data)
+                return data
+            return []
+        except Exception:
+            return []
 
     def get_buildings(self, school_code: str) -> List[Dict[str, Any]]:
-        """根据校区代码获取楼栋列表，带 30 分钟内存缓存"""
+        """根据校区代码获取楼栋列表，带 30 分钟内存缓存（网络 I/O 锁外执行）"""
         sc = str(school_code)
         cache_key = f"buildings:{sc}"
         now = time.monotonic()
@@ -222,21 +300,25 @@ class SCUElectricityClient:
             cached = self._dict_cache.get(cache_key)
             if cached and (now - cached[0]) <= self.DICT_CACHE_TTL:
                 return cached[1]
-            url = f"{BASE_PAYAPP}/eleFees/electric/getArchitecture"
-            try:
-                r = self.session.post(url, json={"schoolCode": sc}, timeout=10)
-                res = r.json()
-                if res.get("respCode") == "00":
-                    data = (res.get("data") or {}).get("datas", [])
-                    if data:
-                        self._dict_cache[cache_key] = (now, data)
-                    return data
+            session = self.session
+        url = f"{BASE_PAYAPP}/eleFees/electric/getArchitecture"
+        try:
+            r = session.post(url, json={"schoolCode": sc}, timeout=_normalize_timeout(10))
+            if self._check_ele_session_expired(r):
                 return []
-            except Exception:
-                return []
+            res = r.json()
+            if isinstance(res, dict) and res.get("respCode") == "00":
+                data = _as_list(_as_dict(res.get("data")).get("datas"))
+                if data:
+                    with self._session_lock:
+                        self._dict_cache[cache_key] = (time.monotonic(), data)
+                return data
+            return []
+        except Exception:
+            return []
 
     def get_units(self, school_code: str, reg_code: str) -> List[Dict[str, Any]]:
-        """根据校区与楼栋代码获取单元列表，带 30 分钟内存缓存"""
+        """根据校区与楼栋代码获取单元列表，带 30 分钟内存缓存（网络 I/O 锁外执行）"""
         sc, rc = str(school_code), str(reg_code)
         cache_key = f"units:{sc}:{rc}"
         now = time.monotonic()
@@ -244,114 +326,134 @@ class SCUElectricityClient:
             cached = self._dict_cache.get(cache_key)
             if cached and (now - cached[0]) <= self.DICT_CACHE_TTL:
                 return cached[1]
-            url = f"{BASE_PAYAPP}/eleFees/electric/getUnit"
-            try:
-                r = self.session.post(url, json={"schoolCode": sc, "regCode": rc}, timeout=10)
-                res = r.json()
-                if res.get("respCode") == "00":
-                    data = (res.get("data") or {}).get("datas", [])
-                    self._dict_cache[cache_key] = (now, data)
-                    return data
+            session = self.session
+        url = f"{BASE_PAYAPP}/eleFees/electric/getUnit"
+        try:
+            r = session.post(url, json={"schoolCode": sc, "regCode": rc}, timeout=_normalize_timeout(10))
+            if self._check_ele_session_expired(r):
                 return []
-            except Exception:
-                return []
+            res = r.json()
+            if isinstance(res, dict) and res.get("respCode") == "00":
+                data = _as_list(_as_dict(res.get("data")).get("datas"))
+                with self._session_lock:
+                    self._dict_cache[cache_key] = (time.monotonic(), data)
+                return data
+            return []
+        except Exception:
+            return []
 
     def verify_room(self, school_code: str, reg_code: str, unit_code: str, room_no: str) -> Tuple[bool, str]:
-        """校验并切换绑定到新房间"""
+        """校验并切换绑定到新房间（网络 I/O 锁外执行）"""
+        self._ensure_user_info()
         with self._session_lock:
-            self._ensure_user_info()
             if not self.cus_no:
                 return False, "用户未登录电费系统"
+            session = self.session
+            cus_no = self.cus_no
+            cus_name = self.cus_name
 
-            url = f"{BASE_PAYAPP}/eleFees/electric/verificationRoom"
-            payload = {
-                "cusNo": self.cus_no,
-                "type": 1,
-                "cusName": self.cus_name,
-                "schoolCode": str(school_code),
-                "regCode": str(reg_code),
-                "unitCode": str(unit_code) if unit_code else "",
-                "roomNo": str(room_no).strip()
-            }
-            try:
-                r = self.session.post(url, json=payload, timeout=10)
-                res = r.json()
-                if res.get("respCode") == "00" and (res.get("data") or {}).get("status", False):
-                    return True, "切换宿舍房间成功"
-                return False, res.get("respDesc") or "校验宿舍房间失败，请核对房间号"
-            except Exception as e:
-                return False, f"房间校验请求异常: {str(e)}"
+        url = f"{BASE_PAYAPP}/eleFees/electric/verificationRoom"
+        payload = {
+            "cusNo": cus_no,
+            "type": 1,
+            "cusName": cus_name,
+            "schoolCode": str(school_code),
+            "regCode": str(reg_code),
+            "unitCode": str(unit_code) if unit_code else "",
+            "roomNo": str(room_no).strip()
+        }
+        try:
+            r = session.post(url, json=payload, timeout=_normalize_timeout(10))
+            if self._check_ele_session_expired(r):
+                return False, "电费会话已过期，请刷新重试"
+            res = r.json()
+            if isinstance(res, dict) and res.get("respCode") == "00" and _as_dict(res.get("data")).get("status", False):
+                return True, "切换宿舍房间成功"
+            return False, (res.get("respDesc") if isinstance(res, dict) else None) or "校验宿舍房间失败，请核对房间号"
+        except Exception as e:
+            return False, f"房间校验请求异常: {str(e)}"
 
     def create_recharge_order(self, fee_type: int = 1, amount: float = 10.0) -> Dict[str, Any]:
         """
-        创建宿舍电费充值订单并请求四川大学统一支付网关
+        创建宿舍电费充值订单并请求四川大学统一支付网关（全部网络 I/O 移出 _session_lock）
         fee_type: 1 为宿舍照明用电, 2 为空调动力用电
         amount: 充值金额 (1 ~ 500 元)
         """
+        self._ensure_user_info()
         with self._session_lock:
-            self._ensure_user_info()
             if not self.cus_no:
                 return {"success": False, "message": "电费身份未绑定或会话已过期，请重新登录统一认证"}
+            session = self.session
+            cus_no = self.cus_no
+            cus_name = self.cus_name
 
-            amt = round(float(amount), 2)
-            if amt < 1 or amt > 500:
-                return {"success": False, "message": "充值金额须在 1 ~ 500 元之间"}
+        amt = round(_safe_float(amount, 0.0), 2)
+        if amt < 1 or amt > 500:
+            return {"success": False, "message": "充值金额须在 1 ~ 500 元之间"}
 
-            url = f"{BASE_PAYAPP}/eleFees/electric/toPay"
-            payload = {
-                "cusNo": self.cus_no,
-                "rechargeAmt": amt,
-                "type": fee_type
-            }
+        url = f"{BASE_PAYAPP}/eleFees/electric/toPay"
+        payload = {
+            "cusNo": cus_no,
+            "rechargeAmt": amt,
+            "type": fee_type
+        }
+        try:
+            r = session.post(url, json=payload, timeout=_normalize_timeout(12))
+            if self._check_ele_session_expired(r):
+                return {"success": False, "message": "电费会话已过期，请重新登录统一认证"}
+            res = r.json()
+            if not isinstance(res, dict) or res.get("respCode") != "00":
+                return {"success": False, "message": (res.get("respDesc") if isinstance(res, dict) else None) or "创建充值订单失败"}
+
+            data = _as_dict(res.get("data"))
+            pay_url = data.get("payUrl") or "https://pay.scu.edu.cn/paycenter/gateway_web"
+            order_json_str = str(data.get("json") or "")
+            signature = str(data.get("signature") or "")
+
+            order_info: Dict[str, Any] = {}
             try:
-                r = self.session.post(url, json=payload, timeout=12)
-                res = r.json()
-                if res.get("respCode") != "00":
-                    return {"success": False, "message": res.get("respDesc", "创建充值订单失败")}
+                parsed_order = json.loads(order_json_str)
+                if isinstance(parsed_order, dict):
+                    order_info = parsed_order
+            except Exception:
+                pass
 
-                data = res.get("data", {})
-                pay_url = data.get("payUrl", "https://pay.scu.edu.cn/paycenter/gateway_web")
-                order_json_str = data.get("json", "")
-                signature = data.get("signature", "")
+            # 进一步向川大统一支付网关发起表单提交，解析收银台页面与支付渠道
+            gw_resp = session.post(
+                pay_url,
+                data={"json": order_json_str, "signature": signature},
+                timeout=_normalize_timeout(15),
+            )
+            gw_html = gw_resp.text or ""
 
-                order_info = {}
-                try:
-                    order_info = json.loads(order_json_str)
-                except Exception:
-                    pass
+            # 提取网关收银台关键特征
+            qr_match = _RE_QR_SRC.search(gw_html) or _RE_QR_ID.search(gw_html)
+            qr_code_url = qr_match.group(1) if qr_match else ""
 
-                # 进一步向川大统一支付网关发起表单提交，解析收银台页面与支付渠道
-                gw_resp = self.session.post(pay_url, data={"json": order_json_str, "signature": signature}, timeout=15)
-                gw_html = gw_resp.text
+            # 提取直接扫码支付的 code_url 或者微信/银联支付链接
+            code_url_match = _RE_WX_URL.search(gw_html) or _RE_CODE_URL.search(gw_html)
+            pay_code_url = code_url_match.group(1) if code_url_match else ""
 
-                # 提取网关收银台关键特征
-                qr_match = _RE_QR_SRC.search(gw_html) or _RE_QR_ID.search(gw_html)
-                qr_code_url = qr_match.group(1) if qr_match else ""
-
-                # 提取直接扫码支付的 code_url 或者微信/银联支付链接
-                code_url_match = _RE_WX_URL.search(gw_html) or _RE_CODE_URL.search(gw_html)
-                pay_code_url = code_url_match.group(1) if code_url_match else ""
-
-                return {
-                    "success": True,
-                    "orderNo": order_info.get("orderno", ""),
-                    "amount": amt,
-                    "feeType": "宿舍照明电" if fee_type == 1 else "空调动力电",
-                    "type": fee_type,
-                    "roomName": order_info.get("feename", ""),
-                    "userName": order_info.get("name", self.cus_name),
-                    "payUrl": pay_url,
-                    "postData": {
-                        "json": order_json_str,
-                        "signature": signature
-                    },
-                    "qrCode": qr_code_url,
-                    "codeUrl": pay_code_url,
-                    "gatewayHtmlSnippet": gw_html[:5000],
-                    "message": "充值订单创建成功"
-                }
-            except Exception as e:
-                return {"success": False, "message": f"创建电费充值订单异常: {str(e)}"}
+            return {
+                "success": True,
+                "orderNo": order_info.get("orderno", ""),
+                "amount": amt,
+                "feeType": "宿舍照明电" if fee_type == 1 else "空调动力电",
+                "type": fee_type,
+                "roomName": order_info.get("feename", ""),
+                "userName": order_info.get("name", cus_name),
+                "payUrl": pay_url,
+                "postData": {
+                    "json": order_json_str,
+                    "signature": signature
+                },
+                "qrCode": qr_code_url,
+                "codeUrl": pay_code_url,
+                "gatewayHtmlSnippet": gw_html[:5000],
+                "message": "充值订单创建成功"
+            }
+        except Exception as e:
+            return {"success": False, "message": f"创建电费充值订单异常: {str(e)}"}
 
 
 # 全局单例

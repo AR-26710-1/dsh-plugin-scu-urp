@@ -4,6 +4,7 @@
 多块交错、8 种掩码惩罚分选优以及无亚像素缝隙的 SVG 游程路径输出。
 """
 import base64
+import functools
 from typing import Dict, List, Tuple
 
 # GF(256) 对数表与反对数表 (本原多项式 x^8 + x^4 + x^3 + x^2 + 1 = 0x11d)
@@ -394,12 +395,19 @@ def _penalty_score(modules: List[List[bool]]) -> int:
 
 
 def encode_qr_matrix(data: str, ec_level: str = "M") -> List[List[bool]]:
-    """将文本/URL 编码为标准 QR Code 布尔矩阵 (True 为深色模块)"""
+    """将文本/URL 编码为标准 QR Code 布尔矩阵 (True 为深色模块；长内容在 M 档超限时自动平滑降级 L 档)"""
     level = (ec_level or "M").upper()
     if level not in _EC_FORMAT_BITS:
         level = "M"
     raw_bytes = (data or "").encode("utf-8")
-    ver = _select_version(len(raw_bytes), level)
+    try:
+        ver = _select_version(len(raw_bytes), level)
+    except ValueError:
+        if level == "M":
+            level = "L"
+            ver = _select_version(len(raw_bytes), level)
+        else:
+            raise
     codewords = _encode_codewords(raw_bytes, ver, level)
 
     base_modules, is_function = _build_base_matrix(ver)
@@ -424,6 +432,7 @@ def encode_qr_matrix(data: str, ec_level: str = "M") -> List[List[bool]]:
     return best_matrix
 
 
+@functools.lru_cache(maxsize=32)
 def render_qr_svg(
     data: str,
     ec_level: str = "M",

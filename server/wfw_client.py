@@ -19,6 +19,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 from auth_hub import auth_hub
 from crypto_store import CredentialStore
@@ -120,8 +121,51 @@ _BUS_ROUTES_WEEKEND = (
 )
 
 
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    if val is None or val == "":
+        return default
+    try:
+        return float(val)
+    except (ValueError, TypeError):
+        return default
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    if val is None or val == "":
+        return default
+    try:
+        return int(float(str(val).strip()))
+    except (ValueError, TypeError):
+        return default
+
+
+def _as_dict(val: Any) -> Dict[str, Any]:
+    return val if isinstance(val, dict) else {}
+
+
+def _as_list(val: Any) -> List[Any]:
+    return val if isinstance(val, list) else []
+
+
+def _normalize_timeout(timeout: Any) -> Tuple[float, float]:
+    if isinstance(timeout, tuple) and len(timeout) == 2:
+        return (float(timeout[0]), float(timeout[1]))
+    try:
+        read_t = max(1.0, float(timeout))
+    except (TypeError, ValueError):
+        read_t = 10.0
+    return (3.05, read_t)
+
+
 def _mount_wfw_pool(session: requests.Session) -> None:
-    adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32)
+    retry = Retry(
+        total=1,
+        connect=1,
+        read=0,
+        status=0,
+        allowed_methods=frozenset(["GET", "HEAD", "OPTIONS"]),
+    )
+    adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32, max_retries=retry)
     session.mount("https://", adapter)
     session.mount("http://", adapter)
 
@@ -160,17 +204,21 @@ class SCUMicroServiceClient:
         # 校车时刻表按分钟级别缓存（同一分钟内直接 O(1) 返回）
         self._bus_cache_key: Optional[Tuple[int, int, int, Optional[str]]] = None
         self._bus_cache_val: Optional[Dict[str, Any]] = None
+        self._reauth_callback: Optional[Any] = None
 
     def bind_shared_dependencies(
         self,
         cred_store: Optional[CredentialStore] = None,
         auth_lock: Optional[threading.RLock] = None,
+        reauth_callback: Optional[Any] = None,
     ) -> None:
-        """绑定全局共享凭据库与 Single-Flight 认证锁"""
+        """绑定全局共享凭据库、Single-Flight 认证锁与带熔断器的统一认证续期回调"""
         if cred_store is not None:
             self.cred_store = cred_store
         if auth_lock is not None:
             self._auth_lock = auth_lock
+        if reauth_callback is not None:
+            self._reauth_callback = reauth_callback
 
     def update_session(self, session: requests.Session) -> None:
         """外部注入已认证的 requests.Session，并刷新活性探测时间戳"""
@@ -259,32 +307,50 @@ class SCUMicroServiceClient:
 
             if current_session is not None:
                 try:
-                    with self._session_lock:
-                        r = current_session.get(f"{self.BASE_URL}/uc/wap/user/get-info", timeout=5)
-                    if r.status_code == 200 and r.json().get("e") == 0:
-                        with self._session_lock:
-                            self._last_verified_at = time.time()
-                        return current_session
+                    # 锁外执行网络探测，避免阻塞其他并发微服务查询
+                    r = current_session.get(
+                        f"{self.BASE_URL}/uc/wap/user/get-info",
+                        timeout=_normalize_timeout(5),
+                    )
+                    if r.status_code == 200:
+                        probe_json = r.json()
+                        if isinstance(probe_json, dict) and probe_json.get("e") == 0:
+                            with self._session_lock:
+                                self._last_verified_at = time.time()
+                            return current_session
                 except Exception:
                     pass
 
-            # 尝试使用本地凭据静默重新认证
+            # 尝试使用本地凭据静默重新认证（仅允许 unified_sso 模式，且优先走带防锁号熔断器的统一续期回调）
             creds = self.cred_store.load_credentials() if self.cred_store else None
-            if creds and creds.get("username") and creds.get("password"):
-                try:
-                    token = auth_hub.login_by_password(creds["username"], creds["password"])
-                    ok_ele, _, e_data = auth_hub.activate_electricity_session(token)
-                    if ok_ele and "session" in e_data:
-                        self.update_session(e_data["session"])
-                        return self.session  # type: ignore
-                except Exception as e:
-                    print(f"[WfwClient] 静默重连微服务失败: {e}")
+            auth_type = (creds.get("authType") or "unified_sso") if isinstance(creds, dict) else ""
+            if creds and auth_type == "unified_sso" and creds.get("username") and creds.get("password"):
+                reauth_cb = self._reauth_callback
+                if callable(reauth_cb):
+                    try:
+                        ok_cb = bool(reauth_cb())
+                        if ok_cb:
+                            with self._session_lock:
+                                if self.session is not None:
+                                    return self.session
+                    except Exception as e:
+                        print(f"[WfwClient] 经熔断器静默重连微服务失败: {e}")
+                else:
+                    try:
+                        token = auth_hub.login_by_password(creds["username"], creds["password"])
+                        ok_ele, _, e_data = auth_hub.activate_electricity_session(token)
+                        if ok_ele and "session" in e_data:
+                            self.update_session(e_data["session"])
+                            return self.session  # type: ignore
+                    except Exception as e:
+                        print(f"[WfwClient] 静默重连微服务失败: {e}")
 
             with self._session_lock:
                 if self.session is not None:
                     return self.session
                 s = requests.Session()
                 s.trust_env = False
+                _mount_wfw_pool(s)
                 s.headers.update({"User-Agent": self.UA, "X-Requested-With": "XMLHttpRequest"})
                 self.session = s
                 return self.session
@@ -297,23 +363,43 @@ class SCUMicroServiceClient:
         headers: Optional[Dict[str, str]] = None,
         **kwargs: Any,
     ) -> Dict[str, Any]:
-        """带会话失效自动重连重试一次的 JSON 请求辅助方法"""
+        """带会话失效自动重连重试一次的 JSON 请求辅助方法（网络 I/O 全部在锁外并发执行，不污染全局 headers）"""
         last_exc: Optional[Exception] = None
+        req_timeout = _normalize_timeout(timeout)
         for attempt in range(2):
             s = self._ensure_session(force_recheck=(attempt > 0))
             try:
-                with self._session_lock:
-                    if headers:
-                        s.headers.update(headers)
-                    r = s.request(method, url, timeout=timeout, **kwargs)
-                payload = r.json()
+                # 仅传单次请求头，严禁原地 s.headers.update 污染并发共享 Session
+                req_kwargs = dict(kwargs)
+                if headers:
+                    req_kwargs["headers"] = {**dict(getattr(s, "headers", {}) or {}), **headers}
+                r = s.request(method, url, timeout=req_timeout, **req_kwargs)
+                try:
+                    payload = r.json()
+                except Exception as parse_err:
+                    status_code = getattr(r, "status_code", 200)
+                    # 网关 502/503/504 维护 HTML 页面不应误判为登录失效并清空有效会话
+                    if status_code >= 500:
+                        raise RuntimeError(f"微服务网关暂时异常 (HTTP {status_code})") from parse_err
+                    if attempt == 0 and self._is_session_error_response(r, None):
+                        self.invalidate_session()
+                        continue
+                    raise RuntimeError(f"微服务返回非 JSON 响应 (HTTP {status_code})") from parse_err
+                if not isinstance(payload, dict):
+                    raise RuntimeError("微服务响应 JSON 结构异常")
                 if attempt == 0 and self._is_session_error_response(r, payload):
                     self.invalidate_session()
                     continue
                 return payload
             except Exception as e:
                 last_exc = e
-                if attempt == 0:
+                # 网络超时/连接异常或网关 5xx 不应误判为登录失效并清会话反复重连（防击穿熔断/放大抖动）
+                if isinstance(e, requests.exceptions.RequestException):
+                    raise
+                msg = str(e)
+                is_gateway_5xx = "微服务网关暂时异常" in msg
+                is_auth_hint = any(k in msg for k in ("登录", "会话", "失效", "未认证", "过期", "401", "403"))
+                if attempt == 0 and not is_gateway_5xx and is_auth_hint:
                     self.invalidate_session()
                     continue
                 raise
@@ -326,7 +412,10 @@ class SCUMicroServiceClient:
         try:
             res = self._request_json_with_retry("GET", f"{self.BASE_URL}/uc/wap/user/get-info", timeout=8)
             if res.get("e") == 0:
-                base = res.get("d", {}).get("base", {})
+                base = _as_dict(_as_dict(res.get("d")).get("base"))
+                role = _as_dict(base.get("role"))
+                departs_raw = base.get("departs")
+                departments = list(departs_raw.values()) if isinstance(departs_raw, dict) else (departs_raw if isinstance(departs_raw, list) else [])
                 return {
                     "success": True,
                     "uid": base.get("uid"),
@@ -334,9 +423,9 @@ class SCUMicroServiceClient:
                     "sex": base.get("sex", ""),
                     "mobile": base.get("mobile", ""),
                     "email": base.get("email", ""),
-                    "roleNumber": base.get("role", {}).get("number", ""),
-                    "identity": base.get("role", {}).get("identity", ""),
-                    "departments": list(base.get("departs", {}).values()),
+                    "roleNumber": role.get("number", ""),
+                    "identity": role.get("identity", ""),
+                    "departments": departments,
                 }
         except Exception as e:
             print(f"[WfwClient] 获取用户画像异常: {e}")
@@ -376,10 +465,10 @@ class SCUMicroServiceClient:
                 error_msg = res.get("m", "拉取校园卡信息失败")
                 return {"success": False, "message": error_msg}
 
-            data = res.get("d", {})
+            data = _as_dict(res.get("d"))
             sdate = data.get("sdate", "")
             edate = data.get("edate", "")
-            raw_list = data.get("list", {})
+            raw_list = _as_dict(data.get("list"))
 
             today_str = datetime.date.today().strftime("%Y-%m-%d")
             records: List[Dict[str, Any]] = []
@@ -389,18 +478,20 @@ class SCUMicroServiceClient:
             current_balance = "0.00"
             has_found_balance = False
 
-            if isinstance(raw_list, dict):
+            if raw_list:
                 sorted_dates = sorted(raw_list.keys(), reverse=True)
                 for date_key in sorted_dates:
-                    day_items = raw_list.get(date_key, [])
+                    day_items = raw_list.get(date_key)
                     if not isinstance(day_items, list):
                         continue
                     for item in day_items:
-                        xfje = float(item.get("xfje", 0))
-                        syje = str(item.get("syje", "0.00"))
-                        ttype = item.get("type", "消费")
-                        time_str = item.get("time", "")
-                        merchant = self._clean_merchant_name(item.get("toname", ""))
+                        if not isinstance(item, dict):
+                            continue
+                        xfje = _safe_float(item.get("xfje"), 0.0)
+                        syje = str(item.get("syje") if item.get("syje") is not None else "0.00")
+                        ttype = str(item.get("type") or "消费")
+                        time_str = str(item.get("time") or "")
+                        merchant = self._clean_merchant_name(str(item.get("toname") or ""))
 
                         if not has_found_balance and syje:
                             current_balance = syje
@@ -523,12 +614,14 @@ class SCUMicroServiceClient:
                 error_msg = res.get("m", "拉取校园网设备失败")
                 return {"success": False, "message": error_msg}
 
-            data = res.get("d", {})
-            raw_list = data.get("list", [])
+            data = _as_dict(res.get("d"))
+            raw_list = _as_list(data.get("list"))
             can_offline = bool(data.get("offline", True))
 
             devices: List[Dict[str, Any]] = []
             for item in raw_list:
+                if not isinstance(item, dict):
+                    continue
                 dev_id = normalize_mac_key(str(item.get("device_id", "")))
                 ip = item.get("ip", "")
                 formatted_mac = format_mac_address(dev_id)
@@ -615,17 +708,21 @@ class SCUMicroServiceClient:
                 headers={"Referer": f"{self.BASE_URL}/site/applicationSquare/index?sid=0"},
             )
             if res.get("e") == 0:
-                d = res.get("d", {})
-                raw_cats = d.get("category", [])
+                d = _as_dict(res.get("d"))
+                raw_cats = _as_list(d.get("category"))
                 categories = []
                 total_apps = 0
                 flat_apps = []
                 search_index = []
 
                 for cat in raw_cats:
-                    c_name = cat.get("name", "未分类")
+                    if not isinstance(cat, dict):
+                        continue
+                    c_name = str(cat.get("name") or "未分类")
                     apps_in_cat = []
-                    for app in cat.get("apps", []):
+                    for app in _as_list(cat.get("apps")):
+                        if not isinstance(app, dict):
+                            continue
                         app_name = app.get("name", "")
                         app_link = app.get("link", "") or ""
                         app_pic = app.get("pic", "") or ""
@@ -746,21 +843,25 @@ class SCUMicroServiceClient:
                         "records": [],
                     }
 
-                raw_list = res.get("d", {}).get("list", {})
+                raw_list = _as_dict(res.get("d")).get("list")
                 flat_items = []
                 by_cardno = {}
 
                 if isinstance(raw_list, dict):
                     for date_key, items in raw_list.items():
+                        if not isinstance(items, list):
+                            continue
                         for it in items:
-                            cno = str(it.get("cardno", "")).strip()
+                            if not isinstance(it, dict):
+                                continue
+                            cno = str(it.get("cardno") or "").strip()
                             masked = f"{cno[:4]}****{cno[-3:]}" if len(cno) >= 8 else cno
                             entry = {
-                                "id": str(it.get("id", "")),
+                                "id": str(it.get("id") or ""),
                                 "cardno": cno,
                                 "maskedCardno": masked,
-                                "addr": it.get("addr", "未标明地点"),
-                                "time": it.get("time", ""),
+                                "addr": it.get("addr") or "未标明地点",
+                                "time": it.get("time") or "",
                                 "date": date_key,
                                 "status": it.get("status", "0"),
                             }
@@ -769,15 +870,17 @@ class SCUMicroServiceClient:
                                 by_cardno[cno] = entry
                 elif isinstance(raw_list, list):
                     for it in raw_list:
-                        cno = str(it.get("cardno", "")).strip()
+                        if not isinstance(it, dict):
+                            continue
+                        cno = str(it.get("cardno") or "").strip()
                         masked = f"{cno[:4]}****{cno[-3:]}" if len(cno) >= 8 else cno
                         entry = {
-                            "id": str(it.get("id", "")),
+                            "id": str(it.get("id") or ""),
                             "cardno": cno,
                             "maskedCardno": masked,
-                            "addr": it.get("addr", "未标明地点"),
-                            "time": it.get("time", ""),
-                            "date": it.get("created", "")[:10] if it.get("created") else "近期",
+                            "addr": it.get("addr") or "未标明地点",
+                            "time": it.get("time") or "",
+                            "date": str(it.get("created") or "")[:10] if it.get("created") else "近期",
                             "status": it.get("status", "0"),
                         }
                         flat_items.append(entry)
@@ -958,15 +1061,15 @@ class SCUMicroServiceClient:
                     "message": res.get("m") or "获取图书馆读者信息失败，请检查统一身份认证状态",
                 }
 
-            data = res.get("d", {}).get("data", {}) or {}
+            data = _as_dict(_as_dict(res.get("d")).get("data"))
             zjh = str(data.get("zjh") or "").strip()
             status = data.get("zjzt") or "未知"
-            qfje = float(data.get("qfje") or 0)
-            borrowed = int(data.get("yjcs") or 0)
-            max_borrow = int(data.get("zdkjcs") or 30)
+            qfje = _safe_float(data.get("qfje"), 0.0)
+            borrowed = _safe_int(data.get("yjcs"), 0)
+            max_borrow = _safe_int(data.get("zdkjcs"), 30)
             if max_borrow <= 0:
                 max_borrow = 30
-            total_borrowed = int(data.get("ljjycs") or 0)
+            total_borrowed = _safe_int(data.get("ljjycs"), 0)
             reg_date = str(data.get("zcrq") or "")
             reader_type = data.get("dzlx") or "读者"
 

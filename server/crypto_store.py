@@ -20,7 +20,11 @@ from typing import Any, Dict, Optional
 
 from cryptography.fernet import Fernet, InvalidToken
 
-from storage_utils import write_bytes_atomic
+from storage_utils import (
+    read_bytes_with_retry,
+    restrict_sensitive_file_permissions,
+    write_bytes_atomic,
+)
 
 try:
     from path_utils import get_credentials_path
@@ -189,57 +193,84 @@ class CredentialStore:
         加载或创建随机主密钥：
         - Windows 优先通过 DPAPI 加密封装写入 .cred_master.secret
         - 非 Windows 直接写入随机密钥并施加 0600 文件权限
+        - 若主密钥文件已存在但遇瞬时 PermissionError / 句柄占用，退避重试后仍失败则抛异常，
+          严禁生成新密钥覆写销毁原密钥导致 .credentials.json 永久无法解密！
+        - 仅当文件确实格式损坏或 0 字节时先备份为 .bak 再重建，并校验 write_bytes_atomic 返回值
         """
         with self._lock:
             if self.master_key_path.exists():
                 try:
-                    raw = self.master_key_path.read_bytes()
+                    raw = read_bytes_with_retry(self.master_key_path)
+                except (PermissionError, OSError) as io_err:
+                    print(f"[CryptoStore] 主密钥文件被临时占用或无权限读取，拒绝覆写原密钥: {io_err}")
+                    raise RuntimeError(f"主密钥文件暂时不可读，已保护原密钥不被覆写: {io_err}") from io_err
+
+                try:
+                    if not raw or not raw.strip():
+                        raise ValueError("主密钥文件为空 (0 字节)")
                     if raw.startswith(_DPAPI_MAGIC) and _is_windows_dpapi_available():
                         key = _dpapi_unprotect(raw[len(_DPAPI_MAGIC):]).strip()
                         Fernet(key)
                         self.protection_mode = "dpapi"
+                        restrict_sensitive_file_permissions(self.master_key_path)
+                        if self.file_path.is_file():
+                            restrict_sensitive_file_permissions(self.file_path)
                         return key
                     if raw.startswith(_RAW_MAGIC):
                         key = raw[len(_RAW_MAGIC):].strip()
                         Fernet(key)
                         self.protection_mode = "file_0600" if os.name != "nt" else "raw"
+                        restrict_sensitive_file_permissions(self.master_key_path)
+                        if self.file_path.is_file():
+                            restrict_sensitive_file_permissions(self.file_path)
                         return key
                     # 兼容裸 Fernet key 内容
                     key = raw.strip()
                     Fernet(key)
                     self.protection_mode = "file_0600" if os.name != "nt" else "raw"
+                    restrict_sensitive_file_permissions(self.master_key_path)
+                    if self.file_path.is_file():
+                        restrict_sensitive_file_permissions(self.file_path)
                     return key
                 except Exception as e:
-                    print(f"[CryptoStore] 读取主密钥文件失败，将重新生成: {e}")
+                    print(f"[CryptoStore] 读取/解密主密钥文件失败，将备份原文件后重新生成: {e}")
+                    try:
+                        bak_path = self.master_key_path.with_name(f"{self.master_key_path.name}.bak")
+                        write_bytes_atomic(bak_path, raw, chmod_mode=0o600)
+                    except Exception:
+                        pass
 
             new_key = Fernet.generate_key()
             payload: bytes
+            mode = "file_0600"
             if _is_windows_dpapi_available():
                 try:
                     protected = _dpapi_protect(new_key)
                     payload = _DPAPI_MAGIC + protected
-                    self.protection_mode = "dpapi"
+                    mode = "dpapi"
                 except Exception as e:
                     print(f"[CryptoStore] Windows DPAPI 保护主密钥失败，回退至本地密钥文件: {e}")
                     payload = _RAW_MAGIC + new_key
-                    self.protection_mode = "raw"
+                    mode = "raw"
             else:
                 payload = _RAW_MAGIC + new_key
-                self.protection_mode = "file_0600"
+                mode = "file_0600"
 
-            write_bytes_atomic(self.master_key_path, payload, chmod_mode=0o600)
+            if not write_bytes_atomic(self.master_key_path, payload, chmod_mode=0o600):
+                raise RuntimeError(f"无法将新建主密钥持久化至磁盘: {self.master_key_path}")
+            self.protection_mode = mode
             return new_key
 
     @staticmethod
     def _clone_creds(data: Dict[str, Any]) -> Dict[str, Any]:
-        """快速浅克隆凭据字典及其内层 cookie 字典，比 copy.deepcopy 快一个数量级"""
+        """快速浅克隆凭据字典及其内层 cookie 容器（兼容 dict 与 list[dict]），防止外部修改污染缓存"""
         cloned = dict(data)
-        cookies = cloned.get("cookies")
-        if isinstance(cookies, dict):
-            cloned["cookies"] = dict(cookies)
-        ele_cookies = cloned.get("eleCookies")
-        if isinstance(ele_cookies, dict):
-            cloned["eleCookies"] = dict(ele_cookies)
+        for field in ("cookies", "eleCookies"):
+            val = cloned.get(field)
+            if isinstance(val, dict):
+                cloned[field] = dict(val)
+            elif isinstance(val, list):
+                cloned[field] = [dict(item) if isinstance(item, dict) else item for item in val]
         return cloned
 
     def _write_encrypted_dict(self, data: Dict[str, Any]) -> bool:
@@ -356,7 +387,7 @@ class CredentialStore:
                 return self._clone_creds(self._cred_cache) if self._cred_cache is not None else None
 
             try:
-                encrypted = self.file_path.read_bytes()
+                encrypted = read_bytes_with_retry(self.file_path)
             except Exception as e:
                 print(f"[CryptoStore] 读取凭据文件失败: {e}")
                 return None
@@ -371,18 +402,30 @@ class CredentialStore:
                     decrypted = self._legacy_fernet.decrypt(encrypted)
                     migrated_from_legacy = True
                 except Exception as e:
-                    print(f"[CryptoStore] 读取凭据失败或已被破坏: {e}")
+                    print(f"[CryptoStore] 读取凭据失败或已被破坏（已负缓存该文件指纹避免轮询刷屏）: {e}")
+                    self._cred_cache = None
+                    self._cred_stat = sig
+                    self._cred_checked_at = now
                     return None
             except Exception as e:
                 print(f"[CryptoStore] 解密凭据异常: {e}")
+                self._cred_cache = None
+                self._cred_stat = sig
+                self._cred_checked_at = now
                 return None
 
             try:
                 data = json.loads(decrypted.decode("utf-8"))
                 if not isinstance(data, dict):
+                    self._cred_cache = None
+                    self._cred_stat = sig
+                    self._cred_checked_at = now
                     return None
             except Exception as e:
                 print(f"[CryptoStore] 解析凭据 JSON 失败: {e}")
+                self._cred_cache = None
+                self._cred_stat = sig
+                self._cred_checked_at = now
                 return None
 
             if migrated_from_legacy:

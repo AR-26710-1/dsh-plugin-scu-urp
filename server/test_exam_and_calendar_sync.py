@@ -307,7 +307,7 @@ class TestExamQuizProtocol(unittest.TestCase):
             self.assertEqual(r_custom.status_code, 200)
             self.assertEqual(captured_headers[-1][2].get("X-Custom-Probe"), "1")
             self.assertEqual(captured_headers[-1][2].get("X-Requested-With"), "XMLHttpRequest")
-            self.assertEqual(captured_headers[-1][3], 9)
+            self.assertEqual(captured_headers[-1][3], (3.05, 9.0))
 
             # 2. 完整跑通 get_exams -> submit_exam_discipline_quiz 真实 request() 链路
             quiz_res = client.get_exams()

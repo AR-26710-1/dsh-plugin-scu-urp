@@ -2,7 +2,9 @@
 认证、健康探针、令牌引导与短时效 Ticket 领域路由
 """
 import asyncio
+import hashlib
 import os
+import signal
 import threading
 import time
 from typing import Optional
@@ -11,10 +13,17 @@ from fastapi import APIRouter, Body, HTTPException, Query, Request
 from pydantic import BaseModel
 
 import state
+from auth_hub import (
+    AuthAccountLockedError,
+    AuthInvalidCredentialsError,
+    AuthUpstreamError,
+    serialize_cookiejar,
+)
 from auth_security import (
     exchange_client_grant,
     extract_header_token,
     extract_query_token,
+    get_or_create_secret_token,
     issue_client_grant,
     issue_client_token,
     issue_ticket,
@@ -53,14 +62,22 @@ class ClientGrantExchangeRequest(BaseModel):
     ttlSeconds: Optional[int] = None
 
 
+def _token_fingerprint() -> str:
+    """生成用于多宿主安全比对的不可逆主密钥短指纹（不泄露任何密钥明文）"""
+    tok = get_or_create_secret_token()
+    return hashlib.sha256(f"scu-fp:{tok}".encode("utf-8")).hexdigest()[:12]
+
+
 @router.get("/api/health")
 async def get_health():
-    """轻量健康检查端点 (免鉴权，纯事件循环直出)"""
+    """轻量健康检查端点 (免鉴权，纯事件循环直出，附带宿主模式与主密钥短指纹)"""
     return {
         "status": "ok",
         "service": "scu-urp-bridge",
         "version": state.APP_VERSION,
         "pid": os.getpid(),
+        "hostMode": os.environ.get("SCU_HOST_MODE", "standalone"),
+        "tokenFingerprint": _token_fingerprint(),
         "startedAt": int(state.SERVER_START_TIME),
         "uptimeSeconds": round(time.time() - state.SERVER_START_TIME, 1),
     }
@@ -68,13 +85,20 @@ async def get_health():
 
 @router.post("/api/system/shutdown")
 def shutdown_service():
-    """受鉴权保护的服务优雅关闭端点"""
-    def _delayed_exit():
-        time.sleep(0.2)
+    """受鉴权保护的服务优雅关闭端点（协作置位 shutdown_event + SIGINT 走 lifespan 清理 + 3s 看门狗兜底）"""
+    state.shutdown_event.set()
+
+    def _graceful_exit():
+        time.sleep(0.15)
+        try:
+            signal.raise_signal(signal.SIGINT)
+        except Exception:
+            pass
+        time.sleep(3.0)
         os._exit(0)
 
-    threading.Thread(target=_delayed_exit, daemon=True).start()
-    return {"success": True, "message": "本地桥接服务正在关闭..."}
+    threading.Thread(target=_graceful_exit, daemon=True, name="scu-graceful-shutdown").start()
+    return {"success": True, "message": "本地桥接服务正在优雅关闭..."}
 
 
 @router.get("/api/auth/token")
@@ -213,9 +237,9 @@ async def issue_auth_ticket_endpoint(
 
 
 @router.get("/api/status")
-async def get_status(request: Request):
+def get_status(request: Request):
     """
-    获取当前服务与各子系统登录状态：
+    获取当前服务与各子系统登录状态（同步路由避免在主事件循环内争抢 cred_store._lock 与 DPAPI I/O）：
     - 未鉴权调用仅返回最小公共健康态 (status / version)，严禁向陌生本机进程泄露学号与姓名
     - 携带有效主 Token 或已绑定客户端令牌时返回完整登录态与用户身份
     """
@@ -253,7 +277,7 @@ async def get_status(request: Request):
 
 
 @router.get("/api/auth/saved-credentials")
-async def get_saved_credentials():
+def get_saved_credentials():
     """读取本地加密安全保存的账号凭据状态（安全脱敏规范：严禁回传明文 password 字段）"""
     creds = state.cred_store.load_credentials()
     if not creds:
@@ -294,46 +318,71 @@ def create_sso_qrcode():
 def check_sso_qrcode_status(code: str = Query(..., description="微信开放平台二维码唯一标识")):
     """
     非阻塞查询统一认证微信扫码状态 (WAITING / SCANNED / SUCCESS / CANCELLED / EXPIRED / ERROR)
-    扫码确认后自动并行换取教务处与电费/微服务系统会话，实现零二次登录
+    使用 WAITING -> SCANNED -> ACTIVATING -> COMPLETED 幂等状态机，防轮询并发把成功态覆盖为 EXPIRED。
     """
-    status_code, msg, access_token = state.auth_hub.check_qrcode_status(code)
-    if status_code == "SUCCESS" and access_token:
-        with state.auth_lock:
-            state.api_cache.invalidate()
-            (ok_urp, msg_urp, u_data), (ok_ele, msg_ele, e_data) = state.activate_dual_sessions_parallel(access_token)
-            if not ok_urp and not ok_ele:
-                return {
-                    "status": "ERROR",
-                    "message": f"微信扫码认证已通过，但激活教务/电费会话失败（教务: {msg_urp}；电费: {msg_ele}）",
-                }
-            if ok_urp:
-                state.client.update_session(u_data["session"], u_data["username"], u_data["studentName"])
-
-            if ok_ele:
-                state.ele_client.update_session(e_data["session"], e_data["cusNo"], e_data["cusName"])
-                state.wfw_client.update_session(e_data["session"])
-                state._last_ele_auth_at = time.time()
-
-            state.cred_store.save_session_credentials(
-                cookies=u_data.get("cookies", {}),
-                username=u_data.get("username", "") or e_data.get("cusNo", ""),
-                student_name=u_data.get("studentName", "") or e_data.get("cusName", ""),
-                auth_type="unified_sso_qrcode",
-                cus_no=e_data.get("cusNo", ""),
-                cus_name=e_data.get("cusName", ""),
-                ele_cookies=e_data.get("cookies", {}),
-            )
-
+    status_code, msg, access_token = state.auth_hub.poll_qrcode_status_for_router(code)
+    if status_code == "SUCCESS":
+        phase, cached_res = state.auth_hub.begin_qrcode_activation(code)
+        if phase == "COMPLETED" and cached_res is not None:
+            return cached_res
+        if phase == "ACTIVATING":
             return {
-                "status": "SUCCESS",
-                "message": "微信扫码认证成功，已自动关联教务处与宿舍电费！",
-                "studentName": state.client.student_name or state.ele_client.cus_name,
-                "username": state.client.username or state.ele_client.cus_no,
-                "electricity": {
-                    "cusNo": state.ele_client.cus_no,
-                    "cusName": state.ele_client.cus_name,
-                },
+                "status": "SCANNED",
+                "message": "微信已确认，正在激活教务与电费会话...",
             }
+        if phase == "MISSING" or not access_token:
+            return {
+                "status": "EXPIRED",
+                "message": "二维码已失效，请重新生成",
+            }
+
+        try:
+            with state.auth_lock:
+                state.api_cache.invalidate()
+                state.reset_credential_breaker()
+                (ok_urp, msg_urp, u_data), (ok_ele, msg_ele, e_data) = state.activate_dual_sessions_parallel(access_token)
+                if not ok_urp and not ok_ele:
+                    err_payload = {
+                        "status": "ERROR",
+                        "message": f"微信扫码认证已通过，但激活教务/电费会话失败（教务: {msg_urp}；电费: {msg_ele}）",
+                    }
+                    state.auth_hub.finish_qrcode_activation(code, err_payload)
+                    return err_payload
+
+                if ok_urp:
+                    state.apply_urp_session(u_data["session"], u_data.get("username", ""), u_data.get("studentName", ""))
+                if ok_ele:
+                    state.apply_ele_and_wfw_sessions(e_data["session"], e_data.get("cusNo", ""), e_data.get("cusName", ""))
+
+                state.cred_store.save_session_credentials(
+                    cookies=u_data.get("cookies", {}) if ok_urp else {},
+                    username=(u_data.get("username", "") if ok_urp else "") or (e_data.get("cusNo", "") if ok_ele else ""),
+                    student_name=(u_data.get("studentName", "") if ok_urp else "") or (e_data.get("cusName", "") if ok_ele else ""),
+                    auth_type="unified_sso_qrcode",
+                    cus_no=e_data.get("cusNo", "") if ok_ele else "",
+                    cus_name=e_data.get("cusName", "") if ok_ele else "",
+                    ele_cookies=e_data.get("cookies", {}) if ok_ele else {},
+                )
+
+                ok_payload = {
+                    "status": "SUCCESS",
+                    "message": "微信扫码认证成功，已自动关联教务处与宿舍电费！",
+                    "studentName": state.client.student_name or state.ele_client.cus_name,
+                    "username": state.client.username or state.ele_client.cus_no,
+                    "electricity": {
+                        "cusNo": state.ele_client.cus_no,
+                        "cusName": state.ele_client.cus_name,
+                    },
+                }
+                state.auth_hub.finish_qrcode_activation(code, ok_payload)
+                return ok_payload
+        except Exception as exc:
+            err_payload = {
+                "status": "ERROR",
+                "message": f"微信扫码认证后激活会话异常: {exc}",
+            }
+            state.auth_hub.finish_qrcode_activation(code, err_payload)
+            return err_payload
 
     return {
         "status": status_code,
@@ -384,35 +433,41 @@ def login_api(req: LoginRequest):
     with state.auth_lock:
         if auth_type == "unified_sso":
             try:
-                access_token = state.auth_hub.login_by_password(username, password)
+                access_token = state.login_idscu_with_breaker(username, password, is_manual=True)
 
-                (ok_urp, _, u_data), (ok_ele, _, e_data) = state.activate_dual_sessions_parallel(access_token)
+                (ok_urp, msg_urp, u_data), (ok_ele, _, e_data) = state.activate_dual_sessions_parallel(access_token)
                 if ok_urp:
-                    state.client.update_session(
+                    state.apply_urp_session(
                         u_data["session"],
                         u_data.get("username") or username,
                         u_data.get("studentName", ""),
                     )
 
                 if ok_ele:
-                    state.ele_client.update_session(
+                    state.apply_ele_and_wfw_sessions(
                         e_data["session"],
                         e_data.get("cusNo") or username,
                         e_data.get("cusName", ""),
                     )
-                    state.wfw_client.update_session(e_data["session"])
-                    state._last_ele_auth_at = time.time()
 
                 student_name = state.client.student_name or state.ele_client.cus_name or username
 
                 state.api_cache.invalidate()
                 if remember:
+                    extra_fields = {}
+                    if ok_urp:
+                        extra_fields["cookies"] = u_data.get("cookies") or serialize_cookiejar(u_data["session"].cookies)
+                    if ok_ele:
+                        extra_fields["eleCookies"] = e_data.get("cookies") or serialize_cookiejar(e_data["session"].cookies)
+                        extra_fields["cusNo"] = e_data.get("cusNo") or username
+                        extra_fields["cusName"] = e_data.get("cusName", "")
                     state.cred_store.save_credentials(
                         username=username,
                         password=password,
                         remember=True,
                         auth_type="unified_sso",
                         student_name=student_name,
+                        **extra_fields,
                     )
                 else:
                     state.cred_store.clear_credentials()
@@ -420,7 +475,11 @@ def login_api(req: LoginRequest):
                 return {
                     "success": True,
                     "authType": "unified_sso",
-                    "message": "统一身份认证成功！教务处与电费系统已无缝打通",
+                    "message": (
+                        "统一身份认证成功！教务处与电费系统已无缝打通"
+                        if (ok_urp and ok_ele)
+                        else f"统一身份认证成功（教务: {'就绪' if ok_urp else msg_urp}，电费: {'就绪' if ok_ele else '暂未激活'}）"
+                    ),
                     "studentName": student_name,
                     "username": username,
                     "urpReady": state.client.is_logged_in,
@@ -428,6 +487,10 @@ def login_api(req: LoginRequest):
                     "cusNo": state.ele_client.cus_no,
                     "cusName": state.ele_client.cus_name,
                 }
+            except (AuthInvalidCredentialsError, AuthAccountLockedError) as cred_err:
+                raise HTTPException(status_code=400, detail=str(cred_err))
+            except AuthUpstreamError as up_err:
+                raise HTTPException(status_code=503, detail=str(up_err))
             except RuntimeError as re_err:
                 raise HTTPException(status_code=400, detail=str(re_err))
             except Exception as e:

@@ -36,6 +36,15 @@ def _invalidate_trend_cache() -> None:
         _TREND_CACHE.clear()
 
 
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    if val is None or val == "":
+        return default
+    try:
+        return float(val)
+    except (ValueError, TypeError):
+        return default
+
+
 def _ensure_data_dir():
     parent = os.path.dirname(HISTORY_FILE) or DATA_DIR
     if parent and not os.path.exists(parent):
@@ -72,9 +81,10 @@ def record_snapshot(room_display: str, air_balance: Optional[float], light_balan
         now_date = now.strftime("%Y-%m-%d")
         now_time = now.strftime("%H:%M:%S")
 
-        air_val = round(float(air_balance), 2) if air_balance is not None else None
-        light_val = round(float(light_balance), 2) if light_balance is not None else None
+        air_val = round(_safe_float(air_balance), 2) if air_balance is not None and str(air_balance).strip() != "" else None
+        light_val = round(_safe_float(light_balance), 2) if light_balance is not None and str(light_balance).strip() != "" else None
         total_val = round((air_val or 0.0) + (light_val or 0.0), 2)
+        price_val = _safe_float(price, 0.5464) or 0.5464
 
         # 防抖检查
         if records:
@@ -94,8 +104,8 @@ def record_snapshot(room_display: str, air_balance: Optional[float], light_balan
             "air": air_val,
             "light": light_val,
             "total": total_val,
-            "price": price,
-            "estimatedCost": round(total_val * price, 2)
+            "price": price_val,
+            "estimatedCost": round(total_val * price_val, 2)
         }
 
         records.append(new_entry)
@@ -238,6 +248,18 @@ def get_electricity_trend(days: int = 14) -> Dict[str, Any]:
     ts_records.sort(key=lambda pair: pair[0])
     records = [pair[1] for pair in ts_records]
 
+    # 跨宿舍房间切换隔离：若最新记录含明确房间名，仅统计该宿舍序列避免相减得出虚假暴增耗电
+    if records:
+        latest_room = str(records[-1].get("room") or "").strip()
+        if latest_room and latest_room != "当前宿舍":
+            same_room_pairs = [
+                pair for pair in ts_records
+                if str(pair[1].get("room") or "").strip() == latest_room
+            ]
+            if same_room_pairs:
+                ts_records = same_room_pairs
+                records = [pair[1] for pair in ts_records]
+
     # 过滤出近 N 天的真实记录
     cutoff_ts = float(int((now - datetime.timedelta(days=days)).timestamp()))
     period_records = [r for ts, r in ts_records if ts >= cutoff_ts]
@@ -266,10 +288,10 @@ def get_electricity_trend(days: int = 14) -> Dict[str, Any]:
         day_records = date_map[d_str]
         # 当天最新一次抄表
         last_of_day = day_records[-1]
-        cur_total = float(last_of_day.get("total") or 0.0)
-        cur_air = float(last_of_day.get("air") or 0.0)
-        cur_light = float(last_of_day.get("light") or 0.0)
-        unit_price = float(last_of_day.get("price") or 0.5464)
+        cur_total = _safe_float(last_of_day.get("total"), 0.0)
+        cur_air = _safe_float(last_of_day.get("air"), 0.0)
+        cur_light = _safe_float(last_of_day.get("light"), 0.0)
+        unit_price = _safe_float(last_of_day.get("price"), 0.5464) or 0.5464
 
         timeline_points.append({
             "date": d_str,
@@ -313,10 +335,10 @@ def get_electricity_trend(days: int = 14) -> Dict[str, Any]:
     if len(timeline_points) < 2 and len(period_records) >= 2:
         timeline_points = []
         for r in period_records:
-            cur_tot = float(r.get("total") or 0.0)
-            cur_a = float(r.get("air") or 0.0)
-            cur_l = float(r.get("light") or 0.0)
-            u_p = float(r.get("price") or 0.5464)
+            cur_tot = _safe_float(r.get("total"), 0.0)
+            cur_a = _safe_float(r.get("air"), 0.0)
+            cur_l = _safe_float(r.get("light"), 0.0)
+            u_p = _safe_float(r.get("price"), 0.5464) or 0.5464
             timeline_points.append({
                 "date": r.get("date", ""),
                 "shortDate": r.get("date", "")[5:] if len(r.get("date", "")) >= 5 else "",
@@ -334,10 +356,10 @@ def get_electricity_trend(days: int = 14) -> Dict[str, Any]:
 
     # 统计数据：基于周期内全部有效非充值区间的实际经过小时数计算：(总耗电 / 总小时数) * 24
     latest_rec = records[-1] if records else None
-    latest_total = float(latest_rec.get("total") or 0.0) if latest_rec else 0.0
-    latest_air = float(latest_rec.get("air") or 0.0) if latest_rec else 0.0
-    latest_light = float(latest_rec.get("light") or 0.0) if latest_rec else 0.0
-    latest_price = float(latest_rec.get("price") or 0.5464) if latest_rec else 0.5464
+    latest_total = _safe_float(latest_rec.get("total"), 0.0) if latest_rec else 0.0
+    latest_air = _safe_float(latest_rec.get("air"), 0.0) if latest_rec else 0.0
+    latest_light = _safe_float(latest_rec.get("light"), 0.0) if latest_rec else 0.0
+    latest_price = (_safe_float(latest_rec.get("price"), 0.5464) or 0.5464) if latest_rec else 0.5464
 
     # 与展示的日期窗口保持一致（受 sorted_dates 首尾范围约束，若不足 2 天则使用全部 period_records）
     if len(sorted_dates) >= 2:

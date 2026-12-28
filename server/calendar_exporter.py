@@ -65,10 +65,15 @@ def _to_shanghai_epoch_ms(dt: datetime.datetime) -> int:
 
 
 def _resolve_start_monday(start_monday_str: str) -> datetime.date:
-    try:
-        return datetime.date.fromisoformat(start_monday_str)
-    except ValueError:
-        return datetime.datetime.strptime(start_monday_str, "%Y-%m-%d").date()
+    raw = str(start_monday_str or "").strip()
+    if raw:
+        norm = raw[:10].replace("/", "-").replace(".", "-")
+        try:
+            return datetime.date.fromisoformat(norm)
+        except ValueError:
+            pass
+    today = datetime.date.today()
+    return today - datetime.timedelta(days=today.isoweekday() - 1)
 
 
 def _resolve_schedule_slot(s: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -103,14 +108,18 @@ def _resolve_schedule_slot(s: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
     raw_weeks = s.get("weeks")
     if isinstance(raw_weeks, (list, tuple)) and raw_weeks:
-        weeks = [
-            int(w)
-            for w in raw_weeks
-            if (isinstance(w, int) and w >= 1)
-            or (isinstance(w, (float, str)) and str(w).isdigit() and int(w) >= 1)
-        ]
+        weeks = []
+        for w in raw_weeks:
+            if isinstance(w, bool):
+                continue
+            try:
+                wi = int(w) if isinstance(w, int) else (int(str(w).strip()) if str(w).strip().isdigit() else 0)
+            except (TypeError, ValueError):
+                wi = 0
+            if 1 <= wi <= 53:
+                weeks.append(wi)
     elif s.get("weekDescription"):
-        weeks = list(_parse_week_description(str(s.get("weekDescription"))))
+        weeks = [wi for wi in _parse_week_description(str(s.get("weekDescription"))) if 1 <= wi <= 53]
     else:
         weeks = []
 
@@ -268,10 +277,7 @@ def generate_ics(
     """
     根据教务处课表与学期起始周一日期生成标准 .ics 文件字符串
     """
-    try:
-        start_monday = datetime.date.fromisoformat(start_monday_str)
-    except ValueError:
-        start_monday = datetime.datetime.strptime(start_monday_str, "%Y-%m-%d").date()
+    start_monday = _resolve_start_monday(start_monday_str or str((schedule_data or {}).get("firstMondayDate") or ""))
 
     base_ordinal = start_monday.toordinal()
     now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -300,13 +306,15 @@ def generate_ics(
     ]
     extend = lines.extend
 
-    courses = schedule_data.get("courses", [])
-    semester_id = schedule_data.get("semesterId", "sem")
+    courses = (schedule_data or {}).get("courses") or []
+    semester_id = (schedule_data or {}).get("semesterId", "sem")
     event_count = 0
     date_str_cache: Dict[int, str] = {}
     fromordinal = datetime.date.fromordinal
 
     for course_idx, c in enumerate(courses, 1):
+        if not isinstance(c, dict):
+            continue
         name = str(c.get("name") or "未命名课程")
         teacher = str(c.get("teacher") or "")
         prop = str(c.get("property") or "")
@@ -710,7 +718,9 @@ def collect_schedule_events(
     events: List[Dict[str, Any]] = []
     fromordinal = datetime.date.fromordinal
 
-    for c in (schedule_data or {}).get("courses", []):
+    for c in ((schedule_data or {}).get("courses") or []):
+        if not isinstance(c, dict):
+            continue
         name = str(c.get("name") or "未命名课程").strip() or "未命名课程"
         teacher = str(c.get("teacher") or "").strip() or "待公布"
         prop = str(c.get("property") or "").strip()

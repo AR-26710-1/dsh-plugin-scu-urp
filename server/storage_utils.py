@@ -107,10 +107,224 @@ def _fast_default(default: Any) -> Any:
     return copy.deepcopy(default)
 
 
+_REPLACE_RETRY_DELAYS = (0.005, 0.010, 0.020, 0.040, 0.080, 0.150)
+
+_WIN_SD_LOCK = threading.Lock()
+_CACHED_WIN_SD: Optional[bytes] = None
+_WIN_SD_INIT_FAILED = False
+
+
+def _get_windows_restricted_sd() -> Optional[bytes]:
+    """懒初始化并缓存当前 Windows 用户的受限自相对 Security Descriptor (SY/BA/CurrentUser)"""
+    global _CACHED_WIN_SD, _WIN_SD_INIT_FAILED
+    if os.name != "nt":
+        return None
+    if _CACHED_WIN_SD is not None:
+        return _CACHED_WIN_SD
+    if _WIN_SD_INIT_FAILED:
+        return None
+
+    with _WIN_SD_LOCK:
+        if _CACHED_WIN_SD is not None:
+            return _CACHED_WIN_SD
+        if _WIN_SD_INIT_FAILED:
+            return None
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            TOKEN_QUERY = 0x0008
+            TokenUser = 1
+            SDDL_REVISION_1 = 1
+
+            class _SID_AND_ATTRIBUTES(ctypes.Structure):
+                _fields_ = [
+                    ("Sid", ctypes.c_void_p),
+                    ("Attributes", wintypes.DWORD),
+                ]
+
+            class _TOKEN_USER(ctypes.Structure):
+                _fields_ = [
+                    ("User", _SID_AND_ATTRIBUTES),
+                ]
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+
+            kernel32.GetCurrentProcess.argtypes = []
+            kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+            kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+            kernel32.LocalFree.restype = ctypes.c_void_p
+
+            advapi32.OpenProcessToken.argtypes = [
+                wintypes.HANDLE,
+                wintypes.DWORD,
+                ctypes.POINTER(wintypes.HANDLE),
+            ]
+            advapi32.OpenProcessToken.restype = wintypes.BOOL
+            advapi32.GetTokenInformation.argtypes = [
+                wintypes.HANDLE,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                wintypes.DWORD,
+                ctypes.POINTER(wintypes.DWORD),
+            ]
+            advapi32.GetTokenInformation.restype = wintypes.BOOL
+            advapi32.ConvertSidToStringSidW.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(wintypes.LPWSTR),
+            ]
+            advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+            advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+                wintypes.LPCWSTR,
+                wintypes.DWORD,
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.POINTER(wintypes.ULONG),
+            ]
+            advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
+
+            h_token = wintypes.HANDLE()
+            if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), TOKEN_QUERY, ctypes.byref(h_token)):
+                _WIN_SD_INIT_FAILED = True
+                return None
+
+            try:
+                needed = wintypes.DWORD(0)
+                advapi32.GetTokenInformation(h_token, TokenUser, None, 0, ctypes.byref(needed))
+                if needed.value == 0:
+                    _WIN_SD_INIT_FAILED = True
+                    return None
+                buf = ctypes.create_string_buffer(needed.value)
+                if not advapi32.GetTokenInformation(h_token, TokenUser, buf, needed.value, ctypes.byref(needed)):
+                    _WIN_SD_INIT_FAILED = True
+                    return None
+                tok_user = ctypes.cast(buf, ctypes.POINTER(_TOKEN_USER)).contents
+                sid_str_ptr = wintypes.LPWSTR()
+                if not advapi32.ConvertSidToStringSidW(tok_user.User.Sid, ctypes.byref(sid_str_ptr)):
+                    _WIN_SD_INIT_FAILED = True
+                    return None
+                try:
+                    user_sid = sid_str_ptr.value
+                finally:
+                    if sid_str_ptr:
+                        kernel32.LocalFree(ctypes.cast(sid_str_ptr, ctypes.c_void_p))
+            finally:
+                if h_token:
+                    kernel32.CloseHandle(h_token)
+
+            if not user_sid:
+                _WIN_SD_INIT_FAILED = True
+                return None
+
+            sddl = f"D:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{user_sid})"
+            sd_ptr = ctypes.c_void_p()
+            sd_size = wintypes.ULONG(0)
+            if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl,
+                SDDL_REVISION_1,
+                ctypes.byref(sd_ptr),
+                ctypes.byref(sd_size),
+            ):
+                _WIN_SD_INIT_FAILED = True
+                return None
+            try:
+                _CACHED_WIN_SD = ctypes.string_at(sd_ptr, sd_size.value)
+                return _CACHED_WIN_SD
+            finally:
+                if sd_ptr:
+                    kernel32.LocalFree(sd_ptr)
+        except Exception:
+            _WIN_SD_INIT_FAILED = True
+            return None
+
+
+def restrict_sensitive_file_permissions(path: PathLike) -> bool:
+    """
+    收紧敏感密钥文件权限（仅限敏感文件调用，常规 JSON 写盘绝不触发）：
+    - 非 Windows: chmod 0600
+    - Windows: 施加 Protected DACL 仅授予 SYSTEM / Administrators / 当前登录用户 SID 完全控制
+    文件系统不支持 ACL（如 FAT32/exFAT）时静默降级返回 False，不阻断读写。
+    """
+    target_str = os.fspath(path)
+    if os.name != "nt":
+        try:
+            os.chmod(target_str, 0o600)
+            return True
+        except OSError:
+            return False
+
+    sd_bytes = _get_windows_restricted_sd()
+    if not sd_bytes:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        # DACL_SECURITY_INFORMATION (0x04) | PROTECTED_DACL_SECURITY_INFORMATION (0x80000000)
+        SECURITY_INFO_FLAGS = 0x80000004
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        advapi32.SetFileSecurityW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+        ]
+        advapi32.SetFileSecurityW.restype = wintypes.BOOL
+        sd_buf = ctypes.create_string_buffer(sd_bytes, len(sd_bytes))
+        return bool(advapi32.SetFileSecurityW(target_str, SECURITY_INFO_FLAGS, sd_buf))
+    except Exception:
+        return False
+
+
+def _is_transient_win_lock_error(exc: BaseException) -> bool:
+    """判断是否为 Windows 杀毒软件扫描或跨进程瞬时文件句柄占用错误"""
+    if isinstance(exc, PermissionError):
+        return True
+    if isinstance(exc, OSError) and getattr(exc, "winerror", None) in (5, 32):
+        return True
+    return False
+
+
+def replace_file_with_retry(src: PathLike, dst: PathLike) -> None:
+    """带指数微退避的 os.replace，抵御 Windows 瞬时句柄占用 (WinError 5 / 32)"""
+    last_err: Optional[BaseException] = None
+    for idx in range(len(_REPLACE_RETRY_DELAYS) + 1):
+        try:
+            os.replace(src, dst)
+            return
+        except Exception as e:
+            if not _is_transient_win_lock_error(e) or idx >= len(_REPLACE_RETRY_DELAYS):
+                raise
+            last_err = e
+            time.sleep(_REPLACE_RETRY_DELAYS[idx])
+    if last_err is not None:
+        raise last_err
+
+
+def read_bytes_with_retry(path: PathLike) -> bytes:
+    """带指数微退避的文件读取，抵御 Windows 杀毒软件瞬时锁文件"""
+    target = Path(path)
+    last_err: Optional[BaseException] = None
+    for idx in range(len(_REPLACE_RETRY_DELAYS) + 1):
+        try:
+            return target.read_bytes()
+        except FileNotFoundError:
+            raise
+        except Exception as e:
+            if not _is_transient_win_lock_error(e) or idx >= len(_REPLACE_RETRY_DELAYS):
+                raise
+            last_err = e
+            time.sleep(_REPLACE_RETRY_DELAYS[idx])
+    if last_err is not None:
+        raise last_err
+    return b""
+
+
 def write_bytes_atomic(path: PathLike, data: bytes, chmod_mode: int | None = None) -> bool:
     """
     线程安全原子写入二进制文件：
-    写入同目录临时文件 -> flush + fsync -> os.replace 原子替换目标文件。
+    写入同目录临时文件 -> flush + fsync -> 带微退避重试的 os.replace 原子替换目标文件。
     """
     target = Path(path)
     norm_path = _norm_key(target)
@@ -124,30 +338,40 @@ def write_bytes_atomic(path: PathLike, data: bytes, chmod_mode: int | None = Non
                 suffix=".tmp",
                 dir=str(target.parent),
             )
+            fd_owned = True
             try:
                 if chmod_mode is not None and os.name != "nt":
                     try:
                         os.chmod(tmp_path, chmod_mode)
                     except OSError:
                         pass
-                with os.fdopen(fd, "wb") as f:
+                f = os.fdopen(fd, "wb")
+                fd_owned = False
+                with f:
                     f.write(data)
                     f.flush()
                     os.fsync(f.fileno())
             except Exception:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
+                if fd_owned:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
                 raise
 
-            os.replace(tmp_path, target)
+            if chmod_mode is not None and os.name == "nt" and (chmod_mode & 0o077) == 0:
+                restrict_sensitive_file_permissions(tmp_path)
+
+            replace_file_with_retry(tmp_path, target)
             tmp_path = None
-            if chmod_mode is not None and os.name != "nt":
-                try:
-                    os.chmod(target, chmod_mode)
-                except OSError:
-                    pass
+            if chmod_mode is not None:
+                if os.name != "nt":
+                    try:
+                        os.chmod(target, chmod_mode)
+                    except OSError:
+                        pass
+                elif (chmod_mode & 0o077) == 0:
+                    restrict_sensitive_file_permissions(target)
             with _CACHE_GUARD:
                 _JSON_CACHE.pop(norm_path, None)
             return True
@@ -202,8 +426,8 @@ def read_json_file_cached(path: PathLike, default: Any = None) -> Any:
                 return cached[4]
 
         try:
-            with open(norm_path, "rb") as f:
-                data = json.loads(f.read().decode("utf-8"))
+            raw = read_bytes_with_retry(norm_path)
+            data = json.loads(raw.decode("utf-8"))
             _store_cache(norm_path, st.st_mtime_ns, st.st_size, data)
             return data
         except Exception as e:
