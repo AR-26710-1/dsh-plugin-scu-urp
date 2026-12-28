@@ -73,7 +73,16 @@ if (isWatch) {
   console.log('[SCU-URP] 正在监听 src/client 变更...')
 } else {
   const start = Date.now()
-  await esbuild.build(buildOptions)
+  const tmpOutFile = `${outFile}.${process.pid}.tmp`
+  try {
+    await esbuild.build({ ...buildOptions, outfile: tmpOutFile })
+    fs.renameSync(tmpOutFile, outFile)
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpOutFile)) fs.unlinkSync(tmpOutFile)
+    } catch (_) {}
+    throw err
+  }
   const sizeKb = (fs.statSync(outFile).size / 1024).toFixed(1)
   console.log(`[SCU-URP] client.js 构建完成 (${sizeKb} KB, ${Date.now() - start}ms)`)
 }

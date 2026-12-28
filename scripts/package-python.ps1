@@ -14,9 +14,15 @@ param(
     [string]$OutputDir = "",
     [string]$PythonVersion = "3.12.8",
     [string]$ServerOutputDir = "",
+    [string]$ExpectedSha256 = "",
     [switch]$SkipServerCopy,
     [switch]$SkipSmokeTest
 )
+
+# 官方 python.org embed zip SHA-256 白名单（如无对应版本哈希则跳过，或通过 -ExpectedSha256 指定）
+$KnownSha256Map = @{
+    "3.12.8" = "8D3F33BE9EB810F23C102F08475AF2854E50484B8E4E06275E937BE61CE3D2FB"
+}
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
@@ -63,10 +69,23 @@ if (-not (Test-Path -LiteralPath $CacheDir)) {
     New-Item -ItemType Directory -Path $CacheDir -Force | Out-Null
 }
 
+$ResolvedExpectedHash = $ExpectedSha256.Trim().ToUpperInvariant()
+if ([string]::IsNullOrWhiteSpace($ResolvedExpectedHash) -and $KnownSha256Map.ContainsKey($PythonVersion)) {
+    $ResolvedExpectedHash = $KnownSha256Map[$PythonVersion]
+}
+
 $NeedDownload = $true
 if (Test-Path -LiteralPath $CachedZipPath) {
     $CachedItem = Get-Item -LiteralPath $CachedZipPath
-    if ($CachedItem.Length -gt 1048576) {
+    $HashOk = $true
+    if (-not [string]::IsNullOrWhiteSpace($ResolvedExpectedHash)) {
+        $ActualHash = (Get-FileHash -LiteralPath $CachedZipPath -Algorithm SHA256).Hash.ToUpperInvariant()
+        if ($ActualHash -ne $ResolvedExpectedHash) {
+            Write-Host "[package-python] 缓存安装包 SHA-256 不匹配 (actual=$ActualHash)，将重新下载..."
+            $HashOk = $false
+        }
+    }
+    if ($CachedItem.Length -gt 1048576 -and $HashOk) {
         $NeedDownload = $false
         Write-Host "[package-python] 使用缓存的嵌入式 Python 安装包: $CachedZipPath"
     }
@@ -94,11 +113,24 @@ if ($NeedDownload) {
         throw "下载失败，未生成文件: $TempZipPath"
     }
     Move-Item -LiteralPath $TempZipPath -Destination $CachedZipPath -Force
+    if (-not [string]::IsNullOrWhiteSpace($ResolvedExpectedHash)) {
+        $ActualHash = (Get-FileHash -LiteralPath $CachedZipPath -Algorithm SHA256).Hash.ToUpperInvariant()
+        if ($ActualHash -ne $ResolvedExpectedHash) {
+            Remove-Item -LiteralPath $CachedZipPath -Force -ErrorAction SilentlyContinue
+            throw "下载的嵌入式 Python SHA-256 校验失败: expected=$ResolvedExpectedHash actual=$ActualHash"
+        }
+    }
     Write-Host "[package-python] 下载完成并已缓存至: $CachedZipPath"
 }
 
 Write-Host "[package-python] 正在解压至: $ResolvedOutputDir"
 if (Test-Path -LiteralPath $ResolvedOutputDir) {
+    $RunningProcs = @(Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($ResolvedOutputDir, [System.StringComparison]::OrdinalIgnoreCase) })
+    if ($RunningProcs.Count -gt 0) {
+        $Pids = ($RunningProcs | ForEach-Object { $_.ProcessId }) -join ", "
+        throw "检测到目标运行时目录正被存活进程占用 (PID: $Pids)，请先退出相关进程后再重新打包。"
+    }
     Remove-Item -LiteralPath $ResolvedOutputDir -Recurse -Force
 }
 New-Item -ItemType Directory -Path $ResolvedOutputDir -Force | Out-Null
@@ -106,7 +138,14 @@ New-Item -ItemType Directory -Path $ResolvedOutputDir -Force | Out-Null
 $PrevProgress = $ProgressPreference
 try {
     $ProgressPreference = "SilentlyContinue"
-    Expand-Archive -LiteralPath $CachedZipPath -DestinationPath $ResolvedOutputDir -Force
+    try {
+        Expand-Archive -LiteralPath $CachedZipPath -DestinationPath $ResolvedOutputDir -Force
+    }
+    catch {
+        Write-Host "[package-python] 解压缓存包失败，清理损坏缓存后重试下载..."
+        Remove-Item -LiteralPath $CachedZipPath -Force -ErrorAction SilentlyContinue
+        throw
+    }
 }
 finally {
     $ProgressPreference = $PrevProgress
@@ -148,6 +187,12 @@ Write-Host "[package-python] 已更新路径配置: $ExpectedPth"
 # 安装依赖至 Lib\site-packages
 $SitePackagesDir = Join-Path $ResolvedOutputDir "Lib\site-packages"
 New-Item -ItemType Directory -Path $SitePackagesDir -Force | Out-Null
+
+# 注入 sitecustomize.py 显式禁用 USER_SITE，彻底隔离宿主机 %APPDATA%\Python 脏包
+$SiteCustomizePath = Join-Path $SitePackagesDir "sitecustomize.py"
+$SiteCustomizeContent = "import site`nsite.ENABLE_USER_SITE = False`n"
+[System.IO.File]::WriteAllText($SiteCustomizePath, $SiteCustomizeContent, $Utf8NoBom)
+Write-Host "[package-python] 已写入隔离补丁: $SiteCustomizePath"
 
 $UvCmd = Get-Command uv -ErrorAction SilentlyContinue
 if ($null -ne $UvCmd) {
