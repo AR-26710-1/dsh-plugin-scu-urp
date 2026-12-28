@@ -849,7 +849,7 @@ export function SettingsView({
             />
             <span style={{ fontWeight: 600, fontSize: 13 }}>插件版本与更新</span>
             <span className="scu-badge scu-num">
-              当前 v{updateInfo?.currentVersion || '2.0.2'}
+              当前 v{updateInfo?.currentVersion || '2.0.3'}
             </span>
             {updateInfo?.hasUpdate ? (
               <span className="scu-badge scu-badge--green scu-num">
