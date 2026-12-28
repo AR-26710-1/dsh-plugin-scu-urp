@@ -69,3 +69,6 @@ src-tauri/gen/
 src-tauri/resources/python-runtime/
 src-tauri/resources/server/
 src-tauri/resources/scu-mcp.exe
+
+# DSH Plugin Market generated static site
+market-site/

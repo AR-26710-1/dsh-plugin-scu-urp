@@ -17,7 +17,7 @@
 
 ### 形态一：独立 Windows 桌面客户端（推荐，开箱即用）
 
-1. 前往 [GitHub Releases](https://github.com/AR-26710-1/dsh-plugin-scu-urp/releases) 下载 `SCU-URP-Assistant_2.0.3_x64-setup.exe` 并安装。
+1. 前往 [GitHub Releases](https://github.com/AR-26710-1/dsh-plugin-scu-urp/releases) 下载 `SCU-URP-Assistant_2.0.4_x64-setup.exe` 并安装。
 2. 双击桌面 **「川大教务助手」** 启动，进入「设置」（快捷键 `8`）支持**微信扫码**或**统一身份认证学号密码**登录（凭据经 Windows DPAPI 加密存储在 `%APPDATA%\scu-urp\`）。
 3. **源码打包便携运行时与安装包**（开发者可选）：
    ```powershell
@@ -36,6 +36,23 @@
 - **手动配置与只读保护**：默认 `SCU_MCP_ALLOW_WRITE=false`（自动拦截充值下单、校园网设备下线、待办增删改 4 个写工具，仅开放 17 个只读查询工具），详细环境变量与 21 个工具清单见 [mcp/README.md](mcp/README.md)。
 
 ---
+
+### 形态三：DeepSeek Harness 插件方式零 — 通过 DSH 插件市场 / npm 一键安装（推荐）
+
+- **DSH 插件市场索引源（可视化安装/升级）**：打开 DeepSeek Harness → **插件** → 在**实验性插件**下开启**自定义插件索引**，切至**发现**标签页 → **添加索引源**，填入：
+  ```text
+  https://ar-26710-1.github.io/dsh-plugin-scu-urp/index.json
+  ```
+  添加后即可在发现页搜索 **四川大学教务与微服务助手** 并一键安装或升级版本。
+- **命令行一键安装**：
+  ```powershell
+  # 通过 npm 公开源安装（发布至 npm 后可用）
+  dsh plugin --profile web add dsh-plugin-scu-urp
+
+  # 或直接通过 GitHub 仓库安装
+  dsh plugin --profile web add github:AR-26710-1/dsh-plugin-scu-urp
+  ```
+  > 提示：插件首次启动后仍需准备 Python 3.11/3.12 环境及 `server/requirements.txt` 依赖（推荐 `server/.venv`），也可使用下述 AI 一句话安装方式自动配齐依赖。
 
 ### 形态三：DeepSeek Harness 插件方式一 — AI 一句话自动安装（DSH 用户）
 
@@ -81,10 +98,10 @@
    - 插件激活后会自动在后台探测 `server/.venv` 或系统 Python 环境并异步拉起本地服务（`http://127.0.0.1:48080`），也支持通过环境变量 `SCU_PYTHON_BIN` 指定自定义 Python 可执行文件路径。
    - 如需手动启动或排查日志，可在项目根目录双击运行 `start.bat`（Windows）或执行 `python server/app.py`（运行日志位于 `server/data/daemon.log`）。
 
-### 🔄 DSH 老用户升级指南（v1.x / v2.0.x → v2.0.3）
+### 🔄 DSH 老用户升级指南（v1.x / v2.0.x → v2.0.4）
 
 1. **AI 一句话无痛升级**
-   - 本次 `v2.0.3` 仅将 `server/requirements.txt` 中的 `ddddocr` 最低版本微调至 `>=1.5.6`（原有 Python 环境若运行正常无需重装；若遇 OCR 识别异常可执行 `pip install -U ddddocr`），直接打开 DeepSeek Harness 发送以下提示词即可自动拉取更新并重装插件：
+   - 本次 `v2.0.4` 新增按运行形态区分的更新交互（Tauri 桌面端接入签名应用内更新、DSH 端保留 AI 更新指令）与 DSH Format-1 插件市场索引自动部署，直接打开 DeepSeek Harness 发送以下提示词即可自动拉取更新并重装插件：
      ```text
      请帮我更新四川大学教务插件：进入插件本地仓库目录执行 git pull origin main，然后调用 plugin_manager 的 install_bundle 工具重新安装该插件目录并确认生效。
      ```

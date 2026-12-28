@@ -9,3 +9,4 @@ server/.auth_secret
 server/data/
 *.log
 start.bat
+market-site/

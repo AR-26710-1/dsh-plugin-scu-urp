@@ -108,12 +108,12 @@ class TestBackendOptimizations(unittest.TestCase):
     # ================== 1. 版本号与模块化向后兼容 ==================
     def test_01_version_and_compat_exports(self):
         self.assertEqual(app_module.app.version, state.APP_VERSION)
-        self.assertEqual(app_module.APP_VERSION, "2.0.3")
+        self.assertEqual(app_module.APP_VERSION, "2.0.4")
         self.assertIs(app_module.cred_store, state.cred_store)
 
         r = self.client.get("/api/health")
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.json().get("version"), "2.0.3")
+        self.assertEqual(r.json().get("version"), "2.0.4")
 
     # ================== 2. CORS、通用令牌端点下线与受信客户端绑定令牌交付 ==================
     def test_02_cors_and_trusted_origins(self):
