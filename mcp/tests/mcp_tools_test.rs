@@ -4,11 +4,14 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use chrono::{Datelike, Local};
+use chrono::{Datelike, FixedOffset, Utc};
 use rmcp::model::{CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation};
 use rmcp::{ClientHandler, ServiceExt};
 use scu_mcp::client::BackendClient;
-use scu_mcp::config::{Config, parse_allow_write, resolve_service_url};
+use scu_mcp::config::{
+    Config, load_runtime_service_url, parse_allow_write, parse_auto_start, resolve_service_url,
+};
+use scu_mcp::launcher::{extract_port, is_loopback_url};
 use scu_mcp::server::ScuMcpServer;
 use scu_mcp::tools::{all_tools, dispatch_tool};
 use serde_json::{Map, Value, json};
@@ -575,7 +578,8 @@ async fn test_write_tools_forward_when_enabled() {
 
 #[tokio::test]
 async fn test_all_17_readonly_tools_routing_params_and_render() {
-    let today_day = Local::now().weekday().number_from_monday() as i64;
+    let beijing = FixedOffset::east_opt(8 * 3600).unwrap();
+    let today_day = Utc::now().with_timezone(&beijing).weekday().number_from_monday() as i64;
     let mock = MockServer::start(Arc::new(move |req| {
         let (path, query) = req
             .target
@@ -876,7 +880,9 @@ async fn test_unreachable_backend_friendly_chinese_error() {
     drop(listener);
 
     let url = format!("http://127.0.0.1:{closed_port}");
-    let cfg = Config::from_parts(Some(&url), None, None, Some("tok"), None, None, None, None);
+    // 显式关闭自拉起，稳定验证断连时的友好中文排障提示且不在测试期真正启动后台服务
+    let cfg = Config::from_parts(Some(&url), None, None, Some("tok"), None, None, None, None)
+        .with_auto_start(false);
     let client = BackendClient::new(cfg);
 
     let res = dispatch_tool(&client, "scu_get_schedule", None)
@@ -945,6 +951,58 @@ async fn test_rmcp_protocol_handshake_list_and_call() {
 
     let _ = client.cancel().await;
     server_task.abort();
+}
+
+#[test]
+fn test_runtime_json_ssrf_guard_and_loopback_parsing() {
+    assert!(is_loopback_url("http://127.0.0.1:48080"));
+    assert!(is_loopback_url("http://localhost:48081/api/health"));
+    assert!(is_loopback_url("http://127.0.0.1:48082?foo=1"));
+    assert!(is_loopback_url("http://[::1]:48080"));
+    assert!(is_loopback_url("http://[::1]"));
+    assert!(!is_loopback_url("http://[::1]evil.com:48080"));
+    assert!(!is_loopback_url("https://attacker.example/api"));
+    assert_eq!(extract_port("http://127.0.0.1:48085?a=1#b"), 48085);
+    assert_eq!(extract_port("http://[::1]:48089/api"), 48089);
+    assert_eq!(extract_port("http://127.0.0.1"), 48080);
+
+    assert!(parse_auto_start(None));
+    assert!(parse_auto_start(Some("true")));
+    assert!(!parse_auto_start(Some("false")));
+    assert!(!parse_auto_start(Some("0")));
+    assert!(!parse_auto_start(Some("NO")));
+
+    let dir = tempfile_dir("scu_mcp_rt_guard");
+    let rt_path = dir.join("runtime.json");
+
+    // 1. 合法本机回环 + 正确 service 标识
+    std::fs::write(
+        &rt_path,
+        r#"{"service":"scu-urp-bridge","serviceUrl":"http://127.0.0.1:48083","port":48083}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        load_runtime_service_url(Some(&dir), None).as_deref(),
+        Some("http://127.0.0.1:48083")
+    );
+
+    // 2. 拒绝外网 URL（防主密钥外泄/SSRF）
+    std::fs::write(
+        &rt_path,
+        r#"{"service":"scu-urp-bridge","serviceUrl":"https://attacker.example:443"}"#,
+    )
+    .unwrap();
+    assert_eq!(load_runtime_service_url(Some(&dir), None), None);
+
+    // 3. 拒绝错误 service 标识
+    std::fs::write(
+        &rt_path,
+        r#"{"service":"other-service","serviceUrl":"http://127.0.0.1:48083"}"#,
+    )
+    .unwrap();
+    assert_eq!(load_runtime_service_url(Some(&dir), None), None);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn tempfile_dir(prefix: &str) -> std::path::PathBuf {

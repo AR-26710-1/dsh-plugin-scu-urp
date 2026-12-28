@@ -6,7 +6,8 @@ use reqwest::Method;
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
 
-use crate::config::Config;
+use crate::config::{Config, DEFAULT_SERVICE_URL};
+use crate::launcher::{ensure_local_backend, is_loopback_url, probe_health_once};
 
 /// 统一的后端调用结果（对应 index.js 中的 `{ success, data, error }`）
 #[derive(Debug, Clone)]
@@ -43,21 +44,25 @@ impl BackendResponse {
 pub struct BackendClient {
     http: reqwest::Client,
     config: Config,
+    active_service_url: RwLock<String>,
     cached_token: RwLock<Option<String>>,
 }
 
 impl BackendClient {
-    /// 构建后端客户端实例
+    /// 构建后端客户端实例（回环地址强制 `.no_proxy().tcp_nodelay(true)` 消除代理劫持）
     pub fn new(config: Config) -> Self {
         let initial_token = config.resolve_auth_token();
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let initial_url = config.service_url.clone();
+        let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(30));
+        if is_loopback_url(&initial_url) {
+            builder = builder.no_proxy().tcp_nodelay(true);
+        }
+        let http = builder.build().unwrap_or_else(|_| reqwest::Client::new());
 
         Self {
             http,
             config,
+            active_service_url: RwLock::new(initial_url),
             cached_token: RwLock::new(initial_token),
         }
     }
@@ -108,8 +113,54 @@ impl BackendClient {
         req.send().await
     }
 
+    /// 构造目标完整 URL
+    fn build_target_url(base_url: &str, endpoint: &str) -> String {
+        if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
+            endpoint.to_owned()
+        } else if endpoint.starts_with('/') {
+            format!("{base_url}{endpoint}")
+        } else {
+            format!("{base_url}/{endpoint}")
+        }
+    }
+
+    /// 断连恢复：优先热重读 `runtime.json` 并探活（含回退默认 48080 端口），避免陈旧 `runtime.json` 导致重复拉起双后端
+    async fn discover_live_loopback_url(&self, failed_url: &str) -> Option<String> {
+        if self.config.explicit_service_url {
+            return None;
+        }
+        let mut candidates = Vec::new();
+        if let Some(rt_url) = self.config.refresh_runtime_service_url()
+            && rt_url != failed_url
+        {
+            candidates.push(rt_url);
+        }
+        if failed_url != DEFAULT_SERVICE_URL && !candidates.iter().any(|u| u == DEFAULT_SERVICE_URL) {
+            candidates.push(DEFAULT_SERVICE_URL.to_owned());
+        }
+        for cand in candidates {
+            if probe_health_once(&self.http, &cand, Duration::from_millis(600)).await {
+                let mut guard = self.active_service_url.write().await;
+                *guard = cand.clone();
+                return Some(cand);
+            }
+        }
+        None
+    }
+
+    /// 从磁盘强制刷新令牌缓存（用于后端刚唤醒或 401 时感知新生成的 `.auth_secret`）
+    async fn refresh_token_from_disk(&self) -> Option<String> {
+        if let Some(disk_tok) = self.config.load_disk_token() {
+            let mut guard = self.cached_token.write().await;
+            *guard = Some(disk_tok.clone());
+            return Some(disk_tok);
+        }
+        self.current_token().await
+    }
+
     /// 调用后端 REST 接口，支持：
     /// - 自动携带 `X-Auth-Token` 与 `Authorization: Bearer`
+    /// - 断连时热重读 `runtime.json` 探活或按需无窗口自拉起后端，并刷新磁盘令牌缓存
     /// - 遇到 HTTP 401 时从磁盘重新加载 `.auth_secret` 并重试一次
     /// - 连接失败时返回可操作中文排障引导
     pub async fn call_backend(
@@ -119,31 +170,71 @@ impl BackendClient {
         body: Option<Value>,
         err_prefix: &str,
     ) -> BackendResponse {
-        let url = if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
-            endpoint.to_owned()
-        } else if endpoint.starts_with('/') {
-            format!("{}{}", self.config.service_url, endpoint)
-        } else {
-            format!("{}/{}", self.config.service_url, endpoint)
-        };
+        let mut base_url = self.active_service_url.read().await.clone();
+        let mut url = Self::build_target_url(&base_url, endpoint);
 
-        let token = self.current_token().await;
+        let mut used_token = self.current_token().await;
         let first_resp = match self
-            .send_once(&url, &method, body.as_ref(), token.as_deref())
+            .send_once(&url, &method, body.as_ref(), used_token.as_deref())
             .await
         {
             Ok(resp) => resp,
             Err(e) => {
-                return BackendResponse::err(
-                    format_unreachable_error(err_prefix, &self.config.service_url, &e.to_string()),
-                    Value::Null,
-                );
+                let mut recovered = false;
+                if e.is_connect() && is_loopback_url(&base_url) {
+                    // 1. 优先感知端口迁移或默认 48080 上已存活的同族后端，杜绝拉起双实例
+                    if let Some(live_url) = self.discover_live_loopback_url(&base_url).await {
+                        base_url = live_url;
+                        url = Self::build_target_url(&base_url, endpoint);
+                        used_token = self.refresh_token_from_disk().await;
+                        recovered = true;
+                    } else if self.config.auto_start_backend {
+                        // 若原先指向陈旧 runtime.json 的非默认端口，优先尝试在默认 48080 拉起
+                        if !self.config.explicit_service_url && base_url != DEFAULT_SERVICE_URL {
+                            base_url = DEFAULT_SERVICE_URL.to_owned();
+                            url = Self::build_target_url(&base_url, endpoint);
+                            let mut guard = self.active_service_url.write().await;
+                            *guard = base_url.clone();
+                        }
+                        if ensure_local_backend(&self.http, &self.config, &base_url, used_token.as_deref()).await {
+                            used_token = self.refresh_token_from_disk().await;
+                            recovered = true;
+                        }
+                    }
+                }
+                if recovered {
+                    match self
+                        .send_once(&url, &method, body.as_ref(), used_token.as_deref())
+                        .await
+                    {
+                        Ok(retry_resp) => retry_resp,
+                        Err(retry_err) => {
+                            return BackendResponse::err(
+                                format_unreachable_error(
+                                    err_prefix,
+                                    &base_url,
+                                    &retry_err.to_string(),
+                                ),
+                                Value::Null,
+                            );
+                        }
+                    }
+                } else {
+                    return BackendResponse::err(
+                        format_unreachable_error(
+                            err_prefix,
+                            &base_url,
+                            &e.to_string(),
+                        ),
+                        Value::Null,
+                    );
+                }
             }
         };
 
         let final_resp = if first_resp.status().as_u16() == 401 {
             if let Some(disk_token) = self.config.load_disk_token()
-                && token.as_deref() != Some(disk_token.as_str())
+                && used_token.as_deref() != Some(disk_token.as_str())
             {
                 {
                     let mut guard = self.cached_token.write().await;
@@ -158,7 +249,7 @@ impl BackendClient {
                         return BackendResponse::err(
                             format_unreachable_error(
                                 err_prefix,
-                                &self.config.service_url,
+                                &base_url,
                                 &e.to_string(),
                             ),
                             Value::Null,
@@ -217,12 +308,31 @@ impl BackendClient {
     }
 }
 
-/// 从后端错误响应 JSON 提取可读错误信息
+/// 从后端错误响应 JSON 提取可读错误信息（兼容 FastAPI 422 数组型 `detail`）
 fn extract_http_error(data: &Value, status_code: u16) -> String {
-    if let Some(detail) = data.get("detail").and_then(Value::as_str)
-        && !detail.trim().is_empty()
-    {
-        return detail.to_owned();
+    if let Some(detail) = data.get("detail") {
+        if let Some(s) = detail.as_str()
+            && !s.trim().is_empty()
+        {
+            return s.to_owned();
+        }
+        if let Some(arr) = detail.as_array()
+            && !arr.is_empty()
+        {
+            let parts: Vec<String> = arr
+                .iter()
+                .map(|item| {
+                    if let Some(s) = item.as_str() {
+                        s.to_owned()
+                    } else if let Some(msg) = item.get("msg").and_then(Value::as_str) {
+                        msg.to_owned()
+                    } else {
+                        item.to_string()
+                    }
+                })
+                .collect();
+            return parts.join("; ");
+        }
     }
     if let Some(msg) = data.get("message").and_then(Value::as_str)
         && !msg.trim().is_empty()

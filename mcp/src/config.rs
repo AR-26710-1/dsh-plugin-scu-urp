@@ -34,12 +34,52 @@ pub fn write_blocked_message(tool_name: &str) -> String {
 pub struct Config {
     /// 后端基础 URL（不含末尾斜杠）
     pub service_url: String,
+    /// 是否由环境变量 `SCU_SERVICE_URL` / `SCU_PORT` 显式固定服务地址（未显式固定时允许热重读 `runtime.json`）
+    pub explicit_service_url: bool,
     /// 是否允许执行写操作（默认 false）
     pub allow_write: bool,
+    /// 连接被拒绝时是否允许对本地回环后端自动无窗口自拉起（默认 true，可通过 `SCU_MCP_AUTO_START=false` 关闭）
+    pub auto_start_backend: bool,
     /// 环境变量 `SCU_AUTH_TOKEN` 显式指定的令牌
     pub env_auth_token: Option<String>,
+    /// 解析出的数据根目录（Windows 默认 `%APPDATA%\scu-urp`）
+    pub data_dir: Option<PathBuf>,
     /// 磁盘 `.auth_secret` 按优先级排列的候选路径
     pub disk_token_candidates: Vec<PathBuf>,
+}
+
+/// 从 `{data_dir}/runtime.json` 动态发现当前运行中的后端 serviceUrl（严格校验 `service` 与本机回环 `http://`，防 SSRF/主密钥外泄）
+pub fn load_runtime_service_url(data_dir: Option<&Path>, appdata_env: Option<&str>) -> Option<String> {
+    let mut candidates = Vec::new();
+    if let Some(dir) = data_dir {
+        candidates.push(dir.join("runtime.json"));
+    }
+    if let Some(appdata) = appdata_env.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(appdata).join("scu-urp").join("runtime.json");
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    }
+    for path in candidates {
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) else {
+            continue;
+        };
+        if val.get("service").and_then(serde_json::Value::as_str) != Some("scu-urp-bridge") {
+            continue;
+        }
+        if let Some(url) = val
+            .get("serviceUrl")
+            .and_then(serde_json::Value::as_str)
+            .map(|s| s.trim().trim_end_matches('/'))
+            .filter(|s| s.starts_with("http://") && crate::launcher::is_loopback_url(s))
+        {
+            return Some(url.to_owned());
+        }
+    }
+    None
 }
 
 impl Config {
@@ -53,8 +93,9 @@ impl Config {
         let appdata_env = std::env::var("APPDATA").ok();
         let exe_path = std::env::current_exe().ok();
         let cwd = std::env::current_dir().ok();
+        let auto_start_env = std::env::var("SCU_MCP_AUTO_START").ok();
 
-        Self::from_parts(
+        let mut cfg = Self::from_parts(
             service_url_env.as_deref(),
             port_env.as_deref(),
             allow_write_env.as_deref(),
@@ -63,7 +104,15 @@ impl Config {
             appdata_env.as_deref(),
             exe_path.as_deref(),
             cwd.as_deref(),
-        )
+        );
+        cfg.auto_start_backend = parse_auto_start(auto_start_env.as_deref());
+        cfg
+    }
+
+    /// 显式设置是否允许自动拉起本地回环后端（便于单元测试隔离，不污染全局环境变量）
+    pub fn with_auto_start(mut self, enabled: bool) -> Self {
+        self.auto_start_backend = enabled;
+        self
     }
 
     /// 通过显式参数构造配置（便于单元测试覆盖所有优先级分支）
@@ -78,7 +127,29 @@ impl Config {
         exe_path: Option<&Path>,
         cwd: Option<&Path>,
     ) -> Self {
-        let service_url = resolve_service_url(service_url_env, port_env);
+        let data_dir = data_dir_env
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                appdata_env
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|a| PathBuf::from(a).join("scu-urp"))
+            });
+        let has_explicit_url = service_url_env
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+            || port_env
+                .map(str::trim)
+                .and_then(|p| p.parse::<u16>().ok())
+                .is_some_and(|p| p >= 1);
+        let service_url = if has_explicit_url {
+            resolve_service_url(service_url_env, port_env)
+        } else {
+            load_runtime_service_url(data_dir.as_deref(), appdata_env)
+                .unwrap_or_else(|| DEFAULT_SERVICE_URL.to_owned())
+        };
         let allow_write = parse_allow_write(allow_write_env);
         let env_auth_token = auth_token_env
             .map(str::trim)
@@ -89,10 +160,19 @@ impl Config {
 
         Self {
             service_url,
+            explicit_service_url: has_explicit_url,
             allow_write,
+            auto_start_backend: true,
             env_auth_token,
+            data_dir,
             disk_token_candidates,
         }
+    }
+
+    /// 热重读 `{data_dir}/runtime.json` 感知端口迁移（未显式指定 `SCU_SERVICE_URL`/`SCU_PORT` 时使用）
+    pub fn refresh_runtime_service_url(&self) -> Option<String> {
+        let appdata = std::env::var("APPDATA").ok();
+        load_runtime_service_url(self.data_dir.as_deref(), appdata.as_deref())
     }
 
     /// 按优先级解析当前可用认证令牌：环境变量优先，其次磁盘 `.auth_secret`
@@ -125,6 +205,17 @@ pub fn parse_allow_write(val: Option<&str>) -> bool {
     matches!(
         raw.trim().to_ascii_lowercase().as_str(),
         "true" | "1" | "yes"
+    )
+}
+
+/// 解析 `SCU_MCP_AUTO_START` 开关（默认 `true`，仅 `"false"` / `"0"` / `"no"` 关闭）
+pub fn parse_auto_start(val: Option<&str>) -> bool {
+    let Some(raw) = val else {
+        return true;
+    };
+    !matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "false" | "0" | "no"
     )
 }
 

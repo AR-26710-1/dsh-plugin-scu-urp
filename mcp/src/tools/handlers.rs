@@ -4,8 +4,9 @@ use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use chrono::{Datelike, Local};
+use chrono::{Datelike, FixedOffset, Utc};
 use serde_json::{Map, Value, json};
+use tokio::sync::Mutex;
 
 use crate::client::{BackendClient, BackendResponse};
 
@@ -15,6 +16,13 @@ const RECHARGE_ERR_PREFIX: &str = "无法连接到本地充值服务";
 const WFW_ERR_PREFIX: &str = "无法连接到本地微服务后端";
 
 static TODO_SEQ: AtomicU64 = AtomicU64::new(0);
+/// 进程内待办写操作串行互斥锁，避免并发 `scu_add_todo` / `scu_update_todo` 全量覆写丢数据
+static TODO_WRITE_LOCK: Mutex<()> = Mutex::const_new(());
+
+fn beijing_now() -> chrono::DateTime<FixedOffset> {
+    let offset = FixedOffset::east_opt(8 * 3600).expect("valid UTC+8 offset");
+    Utc::now().with_timezone(&offset)
+}
 
 /// 执行指定名称的工具，返回统一封装的 `BackendResponse`
 pub async fn execute_tool(client: &BackendClient, name: &str, args: &Value) -> BackendResponse {
@@ -50,7 +58,7 @@ async fn exec_get_schedule(client: &BackendClient, args: &Value) -> BackendRespo
         return res;
     }
     if bool_arg(args, "filterToday") {
-        let today_day = Local::now().weekday().number_from_monday() as i64;
+        let today_day = beijing_now().weekday().number_from_monday() as i64;
         let today_courses: Vec<Value> = res
             .data
             .get("courses")
@@ -550,6 +558,8 @@ async fn exec_add_todo(client: &BackendClient, args: &Value) -> BackendResponse 
         );
     }
 
+    let _guard = TODO_WRITE_LOCK.lock().await;
+
     // 尝试自动对齐课表中的精确课程名称，让课表卡片右上角角标精准高亮
     let mut matched_course_name = raw_course.to_owned();
     let sched_res = client.get("/api/schedule", DEFAULT_ERR_PREFIX).await;
@@ -588,7 +598,7 @@ async fn exec_add_todo(client: &BackendClient, args: &Value) -> BackendResponse 
         .cloned()
         .unwrap_or_default();
 
-    let created_at = Local::now().format("%m/%d").to_string();
+    let created_at = beijing_now().format("%m/%d").to_string();
     let new_todo = json!({
         "id": generate_todo_id(),
         "courseName": matched_course_name,
@@ -632,6 +642,8 @@ async fn exec_update_todo(client: &BackendClient, args: &Value) -> BackendRespon
             Value::Null,
         );
     }
+
+    let _guard = TODO_WRITE_LOCK.lock().await;
 
     let load_res = client.get("/api/todos", DEFAULT_ERR_PREFIX).await;
     if !load_res.success {

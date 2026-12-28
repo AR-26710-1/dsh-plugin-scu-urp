@@ -2,5 +2,6 @@
 
 pub mod client;
 pub mod config;
+pub mod launcher;
 pub mod server;
 pub mod tools;
