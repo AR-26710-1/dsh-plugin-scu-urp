@@ -44,6 +44,11 @@ try {
       entryPoints: [path.join(repoRoot, 'src', 'client', 'components', 'UiPrimitives.jsx')],
       outfile: path.join(tmpDir, 'UiPrimitives.mjs'),
     }),
+    esbuild.build({
+      ...common,
+      entryPoints: [path.join(repoRoot, 'src', 'client', 'views', 'SettingsView.jsx')],
+      outfile: path.join(tmpDir, 'SettingsView.mjs'),
+    }),
   ])
 
   const testFiles = fs

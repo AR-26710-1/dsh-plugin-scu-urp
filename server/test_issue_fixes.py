@@ -921,6 +921,93 @@ console.log(JSON.stringify({ sentHeaders, diskSecretAfter }));
         self.assertEqual(body["latestVersion"], "1.3.0")
         update_checker.clear_update_cache()
 
+    def test_14_update_checker_installer_asset_extraction(self):
+        """Issue #5: 从 GitHub Release assets 精准提取 Windows x64 安装包直链与更新清单标志"""
+        import update_checker
+
+        update_checker.clear_update_cache()
+        fake_meta = {
+            "version": "2.0.3",
+            "repo": "AR-26710-1/dsh-plugin-scu-urp",
+            "repoUrl": "https://github.com/AR-26710-1/dsh-plugin-scu-urp",
+        }
+        release_payload = {
+            "tag_name": "v2.0.4",
+            "name": "v2.0.4 更新体验升级",
+            "body": "区分桌面端与 DSH 插件更新交互",
+            "html_url": "https://github.com/AR-26710-1/dsh-plugin-scu-urp/releases/tag/v2.0.4",
+            "published_at": "2026-12-28T04:00:00Z",
+            "assets": [
+                {
+                    "name": "SCU-URP-Assistant_2.0.4_x64-setup.exe.sig",
+                    "browser_download_url": "https://github.com/AR-26710-1/dsh-plugin-scu-urp/releases/download/v2.0.4/SCU-URP-Assistant_2.0.4_x64-setup.exe.sig",
+                },
+                {
+                    "name": "SCU-URP-Assistant_2.0.4_x64-setup.nsis.zip",
+                    "browser_download_url": "https://github.com/AR-26710-1/dsh-plugin-scu-urp/releases/download/v2.0.4/SCU-URP-Assistant_2.0.4_x64-setup.nsis.zip",
+                },
+                {
+                    "name": "scu-mcp.exe",
+                    "browser_download_url": "https://github.com/AR-26710-1/dsh-plugin-scu-urp/releases/download/v2.0.4/scu-mcp.exe",
+                },
+                {
+                    "name": "SCU-URP-Assistant_2.0.4_arm64-setup.exe",
+                    "browser_download_url": "https://github.com/AR-26710-1/dsh-plugin-scu-urp/releases/download/v2.0.4/SCU-URP-Assistant_2.0.4_arm64-setup.exe",
+                },
+                {
+                    "name": "SCU-URP-Assistant_2.0.4_x64_en-US.msi",
+                    "browser_download_url": "https://github.com/AR-26710-1/dsh-plugin-scu-urp/releases/download/v2.0.4/SCU-URP-Assistant_2.0.4_x64_en-US.msi",
+                },
+                {
+                    "name": "SCU-URP-Assistant_2.0.4_x64-setup.exe",
+                    "browser_download_url": "https://github.com/AR-26710-1/dsh-plugin-scu-urp/releases/download/v2.0.4/SCU-URP-Assistant_2.0.4_x64-setup.exe",
+                },
+                {
+                    "name": "latest.json",
+                    "browser_download_url": "https://github.com/AR-26710-1/dsh-plugin-scu-urp/releases/download/v2.0.4/latest.json",
+                },
+            ],
+        }
+
+        with mock.patch.object(update_checker, "get_local_plugin_meta", return_value=fake_meta), mock.patch.object(
+            update_checker.requests, "get", return_value=_DummyResp(json_data=release_payload)
+        ):
+            r = update_checker.check_plugin_update(force_refresh=True)
+
+        self.assertTrue(r["hasUpdate"])
+        self.assertEqual(r["installerName"], "SCU-URP-Assistant_2.0.4_x64-setup.exe")
+        self.assertTrue(r["installerUrl"].endswith("/SCU-URP-Assistant_2.0.4_x64-setup.exe"))
+        self.assertTrue(r["hasUpdaterManifest"])
+
+        # 无 assets 时返回空直链且不报错；纯非 HTTPS 资产应被拒绝
+        self.assertEqual(update_checker._extract_windows_installer_asset(None), ("", "", False))
+        self.assertEqual(
+            update_checker._extract_windows_installer_asset(
+                [{"name": "bad-setup.exe", "browser_download_url": "http://evil.example/bad-setup.exe"}]
+            ),
+            ("", "", False),
+        )
+
+        # Tags 降级分支同样包含完整字段
+        update_checker.clear_update_cache()
+
+        def fake_tags(url, **kwargs):
+            if "releases/latest" in url:
+                return _DummyResp(status_code=404, json_data={})
+            if "/tags" in url:
+                return _DummyResp(json_data=[{"name": "v2.0.5"}])
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with mock.patch.object(update_checker, "get_local_plugin_meta", return_value=fake_meta), mock.patch.object(
+            update_checker.requests, "get", side_effect=fake_tags
+        ):
+            r_tag = update_checker.check_plugin_update(force_refresh=True)
+
+        self.assertEqual(r_tag["installerUrl"], "")
+        self.assertEqual(r_tag["installerName"], "")
+        self.assertFalse(r_tag["hasUpdaterManifest"])
+        update_checker.clear_update_cache()
+
 
 if __name__ == "__main__":
     unittest.main()

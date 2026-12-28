@@ -1,5 +1,16 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react'
-import { apiFetch, getMcpConfig, getServiceUrl, isTauriRuntime, safeReadJson } from '../api.js'
+import {
+  apiFetch,
+  checkDesktopUpdate,
+  getDesktopUpdateProgress,
+  getMcpConfig,
+  getServiceUrl,
+  installDesktopUpdate,
+  isTauriRuntime,
+  openExternalUrl,
+  resolveDesktopDownloadUrl,
+  safeReadJson,
+} from '../api.js'
 import {
   ShieldIcon,
   KeyIcon,
@@ -7,6 +18,7 @@ import {
   EyeIcon,
   EyeOffIcon,
   RefreshIcon,
+  DownloadIcon,
   ExternalLinkIcon,
   CheckCircleIcon,
   TerminalIcon,
@@ -111,12 +123,31 @@ async function copyTextCompat(text) {
   }
 }
 
+export function formatUpdateBytes(bytes) {
+  const num = Number(bytes)
+  if (!Number.isFinite(num) || num <= 0) return '0 B'
+  if (num >= 1024 * 1024) return `${(num / (1024 * 1024)).toFixed(1)} MB`
+  if (num >= 1024) return `${Math.round(num / 1024)} KB`
+  return `${Math.round(num)} B`
+}
+
+export function resolveUpdateUiMode({ inTauri, desktopUpdater, autoUpdateFailed }) {
+  if (!inTauri) return 'dsh_copy_prompt'
+  if (desktopUpdater?.supported && desktopUpdater?.available && !autoUpdateFailed) {
+    return 'tauri_auto_updater'
+  }
+  return 'tauri_direct_download'
+}
+
 export function SettingsView({
   isLoggedIn,
   studentName,
   serviceHealth,
   statusDetail,
   updateInfo,
+  desktopUpdaterInfo,
+  onDesktopUpdaterChange,
+  initialUpdateProgress = null,
   checkingUpdate,
   autoCheckUpdate,
   onToggleAutoCheckUpdate,
@@ -167,7 +198,166 @@ export function SettingsView({
   const mcpCopyTimerRef = useRef(null)
   const mcpPromptCopyTimerRef = useRef(null)
 
+  const [localDesktopUpdater, setLocalDesktopUpdater] = useState(null)
+  const [updateProgress, setUpdateProgress] = useState(() => initialUpdateProgress)
+  const [updatingDesktop, setUpdatingDesktop] = useState(false)
+  const [autoUpdateFailed, setAutoUpdateFailed] = useState(false)
+  const [updateErrorMsg, setUpdateErrorMsg] = useState('')
+  const updatePollTimerRef = useRef(null)
+  const desktopProbeVerRef = useRef('')
+
   const inTauri = isTauriRuntime()
+  const effectiveDesktopUpdater = desktopUpdaterInfo !== undefined && desktopUpdaterInfo !== null
+    ? desktopUpdaterInfo
+    : localDesktopUpdater
+
+  useEffect(() => {
+    setAutoUpdateFailed(false)
+    setUpdateErrorMsg('')
+  }, [updateInfo?.latestVersion, desktopUpdaterInfo?.version])
+
+  useEffect(() => {
+    if (!inTauri || !updateInfo?.hasUpdate) {
+      desktopProbeVerRef.current = ''
+      return
+    }
+    if (desktopUpdaterInfo !== undefined && desktopUpdaterInfo !== null) return
+    const targetVer = String(updateInfo.latestVersion || 'unknown')
+    if (desktopProbeVerRef.current === targetVer) return
+    desktopProbeVerRef.current = targetVer
+    let cancelled = false
+    checkDesktopUpdate({ timeoutMs: 10000 })
+      .then((res) => {
+        if (cancelled || !mountedRef.current) return
+        setLocalDesktopUpdater(res)
+        onDesktopUpdaterChange?.(res)
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [inTauri, updateInfo?.hasUpdate, updateInfo?.latestVersion, desktopUpdaterInfo, onDesktopUpdaterChange])
+
+  useEffect(() => {
+    return () => {
+      if (updatePollTimerRef.current) {
+        clearInterval(updatePollTimerRef.current)
+        updatePollTimerRef.current = null
+      }
+    }
+  }, [])
+
+  const stopUpdateProgressPoll = useCallback(() => {
+    if (updatePollTimerRef.current) {
+      clearInterval(updatePollTimerRef.current)
+      updatePollTimerRef.current = null
+    }
+  }, [])
+
+  const handleDesktopAutoUpdate = useCallback(async () => {
+    if (updatingDesktop) return
+    stopUpdateProgressPoll()
+    setUpdatingDesktop(true)
+    setAutoUpdateFailed(false)
+    setUpdateErrorMsg('')
+    setUpdateProgress({
+      phase: 'downloading',
+      version: effectiveDesktopUpdater?.version || updateInfo?.latestVersion || null,
+      downloadedBytes: 0,
+      totalBytes: null,
+      percent: 0,
+      error: null,
+    })
+
+    updatePollTimerRef.current = setInterval(async () => {
+      const p = await getDesktopUpdateProgress()
+      if (!mountedRef.current) return
+      if (p && p.phase && p.phase !== 'idle') {
+        setUpdateProgress(p)
+      }
+    }, 120)
+
+    try {
+      await installDesktopUpdate()
+      stopUpdateProgressPoll()
+      if (mountedRef.current) {
+        setUpdateProgress((prev) => ({
+          ...(prev || {}),
+          phase: 'restarting',
+          percent: 100,
+          error: null,
+        }))
+        toast.success('更新包校验通过，正在自动安装并重启应用...')
+      }
+    } catch (err) {
+      stopUpdateProgressPoll()
+      const errMsg = err?.message || '自动下载或校验更新包失败，请改为直接下载新版安装包'
+      if (mountedRef.current) {
+        setAutoUpdateFailed(true)
+        setUpdateErrorMsg(errMsg)
+        setUpdateProgress(null)
+        toast.warning(errMsg)
+      }
+    } finally {
+      if (mountedRef.current) {
+        setUpdatingDesktop(false)
+      }
+    }
+  }, [
+    updatingDesktop,
+    stopUpdateProgressPoll,
+    effectiveDesktopUpdater?.version,
+    updateInfo?.latestVersion,
+    toast,
+  ])
+
+  const handleDirectDownloadInstaller = useCallback(async () => {
+    const targetUrl = resolveDesktopDownloadUrl(updateInfo, effectiveDesktopUpdater)
+    try {
+      await openExternalUrl(targetUrl)
+      toast.info('已在系统浏览器打开新版安装包下载页面')
+    } catch (err) {
+      toast.warning(err?.message || '打开下载链接失败，请点击「前往 GitHub 查看」手动下载')
+    }
+  }, [updateInfo, effectiveDesktopUpdater, toast])
+
+  const handleOpenGitHubLink = useCallback(
+    async (e, url) => {
+      if (!inTauri) return
+      e.preventDefault()
+      try {
+        await openExternalUrl(url)
+      } catch {
+        toast.warning('打开浏览器失败，请手动访问 GitHub Releases 页面')
+      }
+    },
+    [inTauri, toast]
+  )
+
+  const updateUiMode = resolveUpdateUiMode({
+    inTauri,
+    desktopUpdater: effectiveDesktopUpdater,
+    autoUpdateFailed,
+  })
+  const updatePhase = updateProgress?.phase || 'idle'
+  const showUpdateProgressBar =
+    inTauri &&
+    updateUiMode === 'tauri_auto_updater' &&
+    ['downloading', 'verifying', 'installing', 'restarting'].includes(updatePhase)
+  const updatePhaseLabel =
+    updatePhase === 'verifying'
+      ? '正在校验数字签名...'
+      : updatePhase === 'installing'
+        ? '正在释放后台服务并启动安装器...'
+        : updatePhase === 'restarting'
+          ? '正在重启应用以完成更新...'
+          : '正在下载新版安装包...'
+  const updatePercentNum =
+    typeof updateProgress?.percent === 'number' && Number.isFinite(updateProgress.percent)
+      ? Math.max(0, Math.min(100, updateProgress.percent))
+      : null
+  const desktopGithubUrl =
+    updateInfo?.releaseUrl || updateInfo?.repoUrl || 'https://github.com/AR-26710-1/dsh-plugin-scu-urp/releases/latest'
 
   const effectiveStatus = statusDetail || fallbackStatus
 
@@ -839,7 +1029,7 @@ export function SettingsView({
         )}
       </div>
 
-      {/* 插件版本与自动更新卡片 */}
+      {/* 版本与自动更新卡片 */}
       <div className="scu-card" style={{ marginBottom: 14, padding: '14px 16px' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
@@ -847,7 +1037,9 @@ export function SettingsView({
               size={15}
               style={{ color: updateInfo?.hasUpdate ? 'var(--scu-green)' : 'var(--scu-text-sub)' }}
             />
-            <span style={{ fontWeight: 600, fontSize: 13 }}>插件版本与更新</span>
+            <span style={{ fontWeight: 600, fontSize: 13 }}>
+              {inTauri ? '桌面端版本与更新' : '插件版本与更新'}
+            </span>
             <span className="scu-badge scu-num">
               当前 v{updateInfo?.currentVersion || '2.0.3'}
             </span>
@@ -874,8 +1066,10 @@ export function SettingsView({
             <button
               type="button"
               className="scu-btn scu-btn--sm"
-              disabled={checkingUpdate}
+              disabled={checkingUpdate || updatingDesktop}
               onClick={async () => {
+                setAutoUpdateFailed(false)
+                setUpdateErrorMsg('')
                 const res = await onCheckUpdate?.(true)
                 if (!res) {
                   toast.warning('检查更新请求失败，请确认本地服务在线')
@@ -928,44 +1122,161 @@ export function SettingsView({
                 {updateInfo.releaseNotes}
               </div>
             )}
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-              <button
-                type="button"
-                className="scu-btn scu-btn--primary scu-btn--sm"
-                onClick={async () => {
-                  const cmdText =
-                    '请帮我更新四川大学教务插件：进入插件所在本地仓库目录，先执行 git pull 拉取最新代码；若 server/requirements.txt 有新增依赖则同步安装到对应 Python 环境（优先 server/.venv）；最后调用 plugin_manager 的 install_bundle 工具重新安装该插件目录并确认生效。'
-                  const ok = await copyTextCompat(cmdText)
-                  if (ok) {
-                    toast.success('已复制 AI 一键更新指令，粘贴到对话框发送给 DeepSeek Harness 即可完成更新')
-                  } else {
-                    toast.warning('剪贴板复制受限，请前往 GitHub 查看更新后手动 git pull')
-                  }
+
+            {updateUiMode === 'tauri_auto_updater' && showUpdateProgressBar && (
+              <div
+                style={{
+                  marginBottom: 10,
+                  padding: '9px 10px',
+                  borderRadius: 'var(--scu-radius-sm)',
+                  border: '1px solid var(--scu-border-subtle)',
+                  background: 'var(--scu-surface)',
                 }}
+                aria-live="polite"
               >
-                复制 AI 更新指令
-              </button>
-              <a
-                href={updateInfo.releaseUrl || updateInfo.repoUrl || 'https://github.com/AR-26710-1/dsh-plugin-scu-urp'}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="scu-btn scu-btn--sm"
-                style={{ textDecoration: 'none' }}
-              >
-                <ExternalLinkIcon size={12} /> 前往 GitHub 查看
-              </a>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, fontSize: 12, marginBottom: 6 }}>
+                  <span style={{ fontWeight: 500, color: 'var(--scu-text)' }}>{updatePhaseLabel}</span>
+                  <span className="scu-num" style={{ fontSize: 11.5, color: 'var(--scu-text-sub)' }}>
+                    {formatUpdateBytes(updateProgress?.downloadedBytes)}
+                    {updateProgress?.totalBytes ? ` / ${formatUpdateBytes(updateProgress.totalBytes)}` : ''}
+                    {updatePercentNum !== null ? ` (${updatePercentNum.toFixed(1)}%)` : ''}
+                  </span>
+                </div>
+                <div
+                  style={{
+                    height: 6,
+                    borderRadius: 999,
+                    background: 'var(--scu-border-subtle)',
+                    overflow: 'hidden',
+                  }}
+                >
+                  <div
+                    style={{
+                      width: `${updatePercentNum !== null ? updatePercentNum : 100}%`,
+                      height: '100%',
+                      borderRadius: 999,
+                      background: 'var(--scu-green)',
+                      transition: 'width 0.16s ease',
+                      opacity: updatePercentNum !== null ? 1 : 0.65,
+                    }}
+                  />
+                </div>
+                <div style={{ fontSize: 11, color: 'var(--scu-text-sub)', marginTop: 5 }}>
+                  更新完成后将自动重启应用生效，本地加密凭据与课表数据会自动保留。
+                </div>
+              </div>
+            )}
+
+            {updateUiMode === 'tauri_direct_download' && autoUpdateFailed && updateErrorMsg && (
+              <div className="scu-alert scu-alert--warn" style={{ fontSize: 12, marginBottom: 10 }}>
+                <span>{updateErrorMsg}</span>
+              </div>
+            )}
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              {updateUiMode === 'dsh_copy_prompt' ? (
+                <>
+                  <button
+                    type="button"
+                    className="scu-btn scu-btn--primary scu-btn--sm"
+                    onClick={async () => {
+                      const cmdText =
+                        '请帮我更新四川大学教务插件：进入插件所在本地仓库目录，先执行 git pull 拉取最新代码；若 server/requirements.txt 有新增依赖则同步安装到对应 Python 环境（优先 server/.venv）；最后调用 plugin_manager 的 install_bundle 工具重新安装该插件目录并确认生效。'
+                      const ok = await copyTextCompat(cmdText)
+                      if (ok) {
+                        toast.success('已复制 AI 一键更新指令，粘贴到对话框发送给 DeepSeek Harness 即可完成更新')
+                      } else {
+                        toast.warning('剪贴板复制受限，请前往 GitHub 查看更新后手动 git pull')
+                      }
+                    }}
+                  >
+                    复制 AI 更新指令
+                  </button>
+                  <a
+                    href={desktopGithubUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="scu-btn scu-btn--sm"
+                    style={{ textDecoration: 'none' }}
+                  >
+                    <ExternalLinkIcon size={12} /> 前往 GitHub 查看
+                  </a>
+                </>
+              ) : updateUiMode === 'tauri_auto_updater' ? (
+                <>
+                  <button
+                    type="button"
+                    className="scu-btn scu-btn--primary scu-btn--sm"
+                    disabled={updatingDesktop || showUpdateProgressBar}
+                    onClick={handleDesktopAutoUpdate}
+                  >
+                    <DownloadIcon size={12} />
+                    {updatingDesktop || showUpdateProgressBar ? updatePhaseLabel : '立即下载并更新'}
+                  </button>
+                  <a
+                    href={desktopGithubUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="scu-btn scu-btn--sm"
+                    style={{ textDecoration: 'none' }}
+                    onClick={(e) => handleOpenGitHubLink(e, desktopGithubUrl)}
+                  >
+                    <ExternalLinkIcon size={12} /> 前往 GitHub 查看
+                  </a>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className="scu-btn scu-btn--primary scu-btn--sm"
+                    onClick={handleDirectDownloadInstaller}
+                  >
+                    <DownloadIcon size={12} /> 直接下载新版安装包
+                  </button>
+                  {autoUpdateFailed && effectiveDesktopUpdater?.supported && effectiveDesktopUpdater?.available && (
+                    <button
+                      type="button"
+                      className="scu-btn scu-btn--sm"
+                      onClick={handleDesktopAutoUpdate}
+                    >
+                      <RefreshIcon size={12} /> 重试自动更新
+                    </button>
+                  )}
+                  <a
+                    href={desktopGithubUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="scu-btn scu-btn--sm"
+                    style={{ textDecoration: 'none' }}
+                    onClick={(e) => handleOpenGitHubLink(e, desktopGithubUrl)}
+                  >
+                    <ExternalLinkIcon size={12} /> 前往 GitHub 查看
+                  </a>
+                </>
+              )}
             </div>
+
+            {updateUiMode === 'tauri_direct_download' && (
+              <div style={{ fontSize: 11.5, color: 'var(--scu-text-sub)', marginTop: 8 }}>
+                下载新版安装包后直接运行即可覆盖升级，本地加密凭据与课表数据会自动保留。
+              </div>
+            )}
           </div>
         ) : (
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginTop: 8, fontSize: 11.5, color: 'var(--scu-text-sub)' }}>
             <span>
-              {updateInfo?.checkedAt ? `最近检查: ${updateInfo.checkedAt}${updateInfo.cached ? ' (缓存)' : ''}` : '开启自动检查后，每次启动插件将静默比对 GitHub 最新版本'}
+              {updateInfo?.checkedAt
+                ? `最近检查: ${updateInfo.checkedAt}${updateInfo.cached ? ' (缓存)' : ''}`
+                : inTauri
+                  ? '开启自动检查后，每次启动桌面端将静默比对 GitHub 最新版本'
+                  : '开启自动检查后，每次启动插件将静默比对 GitHub 最新版本'}
             </span>
             <a
               href={updateInfo?.repoUrl || 'https://github.com/AR-26710-1/dsh-plugin-scu-urp'}
               target="_blank"
               rel="noopener noreferrer"
               style={{ color: 'var(--scu-link)', textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: 4 }}
+              onClick={(e) => handleOpenGitHubLink(e, updateInfo?.repoUrl || 'https://github.com/AR-26710-1/dsh-plugin-scu-urp')}
             >
               <span>GitHub 仓库</span>
               <ExternalLinkIcon size={11} />

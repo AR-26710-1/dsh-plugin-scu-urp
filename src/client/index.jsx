@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback, useRef } from 'react'
 import {
   apiFetch,
   bindDshClientContext,
+  checkDesktopUpdate,
   clearAllUserLocalState,
   clearAuthTokenCache,
   getActiveStoredUser,
@@ -118,6 +119,7 @@ function ScuWorkspace({ themeMode = 'auto', onCycleTheme }) {
   const [statusDetail, setStatusDetail] = useState(null)
   const [autoCheckUpdate, setAutoCheckUpdate] = useState(() => loadAutoCheckUpdate())
   const [updateInfo, setUpdateInfo] = useState(null)
+  const [desktopUpdaterInfo, setDesktopUpdaterInfo] = useState(null)
   const [checkingUpdate, setCheckingUpdate] = useState(false)
 
   const retryTimerRef = useRef(null)
@@ -256,11 +258,49 @@ function ScuWorkspace({ themeMode = 'auto', onCycleTheme }) {
   const checkForUpdates = useCallback(async (force = false) => {
     setCheckingUpdate(true)
     try {
-      const resp = await apiFetch(`/api/system/check-update${force ? '?refresh=true' : ''}`, { timeoutMs: 8000 })
-      if (!resp.ok) return null
-      const d = await safeReadJson(resp, null)
+      let d = null
+      try {
+        const resp = await apiFetch(`/api/system/check-update${force ? '?refresh=true' : ''}`, { timeoutMs: 8000 })
+        if (resp.ok) {
+          d = await safeReadJson(resp, null)
+        }
+      } catch {}
+
       if (!mountedRef.current) return d
-      setUpdateInfo(d)
+
+      if (isTauriRuntime() && (!d?.checked || d?.hasUpdate)) {
+        const du = await checkDesktopUpdate({ timeoutMs: 10000 })
+        if (mountedRef.current) {
+          setDesktopUpdaterInfo(du)
+        }
+        if ((!d || !d.checked) && du?.available && du?.version) {
+          const synthetic = {
+            success: true,
+            checked: true,
+            hasUpdate: true,
+            currentVersion: du.currentVersion || d?.currentVersion || '2.0.3',
+            latestVersion: du.version,
+            releaseName: `v${du.version}`,
+            releaseNotes: du.body || '',
+            releaseUrl: `https://github.com/AR-26710-1/dsh-plugin-scu-urp/releases/tag/v${du.version}`,
+            installerUrl: du.downloadUrl || '',
+            installerName: '',
+            hasUpdaterManifest: true,
+            repoUrl: d?.repoUrl || 'https://github.com/AR-26710-1/dsh-plugin-scu-urp',
+            checkedAt: d?.checkedAt || '',
+            source: 'tauri_updater',
+            error: '',
+          }
+          if (mountedRef.current) setUpdateInfo(synthetic)
+          return synthetic
+        }
+      } else if (isTauriRuntime() && d?.checked && !d?.hasUpdate) {
+        if (mountedRef.current) setDesktopUpdaterInfo(null)
+      }
+
+      if (d && mountedRef.current) {
+        setUpdateInfo(d)
+      }
       return d
     } catch {
       return null
@@ -516,6 +556,8 @@ function ScuWorkspace({ themeMode = 'auto', onCycleTheme }) {
             serviceHealth={serviceHealth}
             statusDetail={statusDetail}
             updateInfo={updateInfo}
+            desktopUpdaterInfo={desktopUpdaterInfo}
+            onDesktopUpdaterChange={setDesktopUpdaterInfo}
             checkingUpdate={checkingUpdate}
             autoCheckUpdate={autoCheckUpdate}
             onToggleAutoCheckUpdate={toggleAutoCheckUpdate}

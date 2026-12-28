@@ -28,6 +28,7 @@
    Copy-Item mcp\target\x86_64-pc-windows-msvc\release\scu-mcp.exe src-tauri\resources\scu-mcp.exe -Force
    npx @tauri-apps/cli@2 build --bundles nsis --target x86_64-pc-windows-msvc
    ```
+   > 可选开启桌面端应用内签名自动更新：构建前注入 `SCU_UPDATER_PUBKEY`（minisign Base64 公钥）与 `TAURI_SIGNING_PRIVATE_KEY` 并在发布时附带 `latest.json` 清单；未启用签名的构建包检测到新版本时会自动优雅降级为「直接下载新版安装包」。
 
 ### 形态二：外部 AI Agent 接入（MCP Server）
 

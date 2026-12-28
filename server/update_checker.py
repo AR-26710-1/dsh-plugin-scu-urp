@@ -150,6 +150,64 @@ def is_newer_version(latest: str, current: str) -> bool:
     return compare_semver(latest, current) > 0
 
 
+def _extract_windows_installer_asset(assets: Any) -> Tuple[str, str, bool]:
+    """从 GitHub Release assets 列表中提取 Windows x64 安装包直链与更新清单标志。"""
+    if not isinstance(assets, list):
+        return "", "", False
+
+    has_updater_manifest = False
+    best_score = -1
+    best_url = ""
+    best_name = ""
+    excluded_suffixes = (
+        ".sig",
+        ".zip",
+        ".tar.gz",
+        ".tgz",
+        ".dmg",
+        ".appimage",
+        ".deb",
+        ".rpm",
+        ".sha256",
+        ".blockmap",
+        ".json",
+        ".txt",
+    )
+
+    for item in assets:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        url = str(item.get("browser_download_url") or "").strip()
+        if not name or not url.startswith("https://"):
+            continue
+
+        lower_name = name.lower()
+        if lower_name == "latest.json":
+            has_updater_manifest = True
+            continue
+        if lower_name == "scu-mcp.exe" or lower_name.endswith(excluded_suffixes):
+            continue
+        if "arm64" in lower_name or "aarch64" in lower_name:
+            continue
+
+        score = -1
+        is_x64 = "x64" in lower_name or "x86_64" in lower_name
+        if lower_name.endswith(".exe") and "setup" in lower_name:
+            score = 30 + (5 if is_x64 else 0)
+        elif lower_name.endswith(".msi"):
+            score = 20 + (5 if is_x64 else 0)
+        elif lower_name.endswith(".exe"):
+            score = 10 + (5 if is_x64 else 0)
+
+        if score > best_score:
+            best_score = score
+            best_url = url
+            best_name = name
+
+    return best_url, best_name, has_updater_manifest
+
+
 def _probe_github_update(repo: str, current_version: str) -> Dict[str, Any]:
     headers = {
         "Accept": "application/vnd.github+json",
@@ -171,6 +229,9 @@ def _probe_github_update(repo: str, current_version: str) -> Dict[str, Any]:
                 body = str(data.get("body") or "").strip()
                 if len(body) > 1500:
                     body = body[:1497].rstrip() + "..."
+                installer_url, installer_name, has_manifest = _extract_windows_installer_asset(
+                    data.get("assets")
+                )
                 return {
                     "checked": True,
                     "hasUpdate": is_newer_version(latest_ver, current_version),
@@ -179,6 +240,9 @@ def _probe_github_update(repo: str, current_version: str) -> Dict[str, Any]:
                     "releaseNotes": body,
                     "releaseUrl": str(data.get("html_url") or f"https://github.com/{repo}/releases/tag/{tag_name}").strip(),
                     "publishedAt": str(data.get("published_at") or "").strip(),
+                    "installerUrl": installer_url,
+                    "installerName": installer_name,
+                    "hasUpdaterManifest": has_manifest,
                     "source": "release",
                     "error": "",
                 }
@@ -216,6 +280,9 @@ def _probe_github_update(repo: str, current_version: str) -> Dict[str, Any]:
                             "releaseNotes": "",
                             "releaseUrl": f"https://github.com/{repo}/releases/tag/{best_tag}",
                             "publishedAt": "",
+                            "installerUrl": "",
+                            "installerName": "",
+                            "hasUpdaterManifest": False,
                             "source": "tag",
                             "error": "",
                         }
@@ -241,6 +308,9 @@ def _probe_github_update(repo: str, current_version: str) -> Dict[str, Any]:
                     "releaseNotes": "",
                     "releaseUrl": f"https://github.com/{repo}",
                     "publishedAt": "",
+                    "installerUrl": "",
+                    "installerName": "",
+                    "hasUpdaterManifest": False,
                     "source": "package",
                     "error": "",
                 }
@@ -255,6 +325,9 @@ def _probe_github_update(repo: str, current_version: str) -> Dict[str, Any]:
         "releaseNotes": "",
         "releaseUrl": f"https://github.com/{repo}",
         "publishedAt": "",
+        "installerUrl": "",
+        "installerName": "",
+        "hasUpdaterManifest": False,
         "source": "error",
         "error": "暂时无法连接 GitHub 检查更新，请稍后重试",
     }

@@ -99,6 +99,127 @@ export async function getMcpConfig() {
   return invokeTauri('get_mcp_config')
 }
 
+export const DEFAULT_GITHUB_REPO_URL = 'https://github.com/AR-26710-1/dsh-plugin-scu-urp'
+
+function isValidHttpsUrl(raw) {
+  if (typeof raw !== 'string') return false
+  const trimmed = raw.trim()
+  if (!trimmed.startsWith('https://')) return false
+  try {
+    const parsed = new URL(trimmed)
+    return parsed.protocol === 'https:' && Boolean(parsed.hostname)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 解析 Tauri 桌面端直接下载新版安装包的最佳链接：
+ * 1. GitHub Release 资产中精确提取的 x64 安装包直链（updateInfo.installerUrl）
+ * 2. Tauri updater 清单中的 .exe / .msi 直链（排除 .zip / .sig）
+ * 3. 对应版本的 GitHub Release 页面（releaseUrl 包含 /releases/）
+ * 4. 根据 latestVersion 拼装对应版本 Tag Release 页（source === 'package' 回退 latest）
+ * 5. 兜底仓库最新 Releases 页
+ */
+export function resolveDesktopDownloadUrl(updateInfo, desktopUpdater = null) {
+  if (isValidHttpsUrl(updateInfo?.installerUrl)) {
+    return updateInfo.installerUrl.trim()
+  }
+  const updaterUrl = typeof desktopUpdater?.downloadUrl === 'string' ? desktopUpdater.downloadUrl.trim() : ''
+  if (isValidHttpsUrl(updaterUrl)) {
+    const pathname = new URL(updaterUrl).pathname.toLowerCase()
+    if (pathname.endsWith('.exe') || pathname.endsWith('.msi')) {
+      return updaterUrl
+    }
+  }
+  if (isValidHttpsUrl(updateInfo?.releaseUrl) && updateInfo.releaseUrl.includes('/releases/')) {
+    return updateInfo.releaseUrl.trim()
+  }
+  const baseRepo = isValidHttpsUrl(updateInfo?.repoUrl)
+    ? updateInfo.repoUrl.trim().replace(/\/+$/, '')
+    : DEFAULT_GITHUB_REPO_URL
+  const cleanVer = String(updateInfo?.latestVersion || '').trim().replace(/^[vV]+/, '')
+  if (cleanVer && updateInfo?.source !== 'package') {
+    return `${baseRepo}/releases/tag/v${cleanVer}`
+  }
+  return `${baseRepo}/releases/latest`
+}
+
+/**
+ * 探测 Tauri 2 桌面端签名自动更新是否可用（未启用签名 / 清单缺失 / 异常时零报错降级）
+ */
+export async function checkDesktopUpdate({ timeoutMs = 10000 } = {}) {
+  if (!isTauriRuntime()) {
+    return { supported: false, available: false, reason: 'not_tauri' }
+  }
+  try {
+    const res = await invokeTauri('check_desktop_update', { timeoutMs })
+    if (res && typeof res === 'object') {
+      return res
+    }
+    return { supported: false, available: false, reason: 'invalid_response' }
+  } catch (err) {
+    return {
+      supported: false,
+      available: false,
+      reason: 'ipc_error',
+      error: err?.message || String(err || '检查桌面端自动更新失败'),
+    }
+  }
+}
+
+/**
+ * 查询 Tauri 2 桌面端自动更新下载与安装进度
+ */
+export async function getDesktopUpdateProgress() {
+  const idle = { phase: 'idle', downloadedBytes: 0, totalBytes: null, percent: null, error: null }
+  if (!isTauriRuntime()) {
+    return idle
+  }
+  try {
+    const res = await invokeTauri('get_desktop_update_progress')
+    if (res && typeof res === 'object' && typeof res.phase === 'string') {
+      return res
+    }
+    return idle
+  } catch {
+    return idle
+  }
+}
+
+/**
+ * 触发 Tauri 2 桌面端下载、minisign 验签并重启安装更新
+ */
+export async function installDesktopUpdate() {
+  if (!isTauriRuntime()) {
+    throw new Error('当前环境不支持桌面端应用内自动更新')
+  }
+  return invokeTauri('install_desktop_update')
+}
+
+/**
+ * 安全打开外部 HTTPS 链接（Tauri 下优先走系统浏览器 IPC，非 Tauri 或失败时回退 window.open）
+ */
+export async function openExternalUrl(url) {
+  if (!isValidHttpsUrl(url)) {
+    throw new Error('仅允许打开合法的 HTTPS 安全链接')
+  }
+  const safeUrl = url.trim()
+  if (isTauriRuntime()) {
+    try {
+      await invokeTauri('open_external_url', { url: safeUrl })
+      return true
+    } catch {
+      // 优雅降级至 window.open
+    }
+  }
+  if (typeof window !== 'undefined' && typeof window.open === 'function') {
+    window.open(safeUrl, '_blank', 'noopener,noreferrer')
+    return true
+  }
+  return false
+}
+
 /**
  * 消费并隐藏 DSH Host 经 webserver/index-inject 注入的一次性握手配置
  * 读取后立即从全局对象移除，转存模块私有闭包，防其他页面脚本窥探

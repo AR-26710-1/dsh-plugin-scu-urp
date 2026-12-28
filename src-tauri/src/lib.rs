@@ -1,6 +1,7 @@
 pub mod backend;
 pub mod commands;
 pub mod job_object;
+pub mod updater;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -10,6 +11,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Manager, RunEvent, WindowEvent};
 
 use crate::backend::BackendManager;
+use crate::updater::{resolve_compile_or_env_pubkey, AppQuittingFlag, DesktopUpdaterState};
 
 fn show_and_focus_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
@@ -33,18 +35,41 @@ pub fn run() {
     let backend_for_exit = Arc::clone(&backend);
     let quitting_for_window = Arc::clone(&is_quitting);
     let quitting_for_tray = Arc::clone(&is_quitting);
+    let quitting_state = AppQuittingFlag(Arc::clone(&is_quitting));
 
     let app = tauri::Builder::default()
         .manage(Arc::clone(&backend))
+        .manage(quitting_state)
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_and_focus_main_window(app);
         }))
+        .plugin({
+            let mut builder = tauri_plugin_updater::Builder::new();
+            if let Some(pk) = resolve_compile_or_env_pubkey() {
+                builder = builder.pubkey(pk);
+            }
+            builder.build()
+        })
         .invoke_handler(tauri::generate_handler![
             commands::get_backend_config,
             commands::issue_client_token,
             commands::get_mcp_config,
+            commands::check_desktop_update,
+            commands::get_desktop_update_progress,
+            commands::install_desktop_update,
+            commands::open_external_url,
         ])
         .setup(move |app| {
+            let cfg_pubkey = app
+                .config()
+                .plugins
+                .0
+                .get("updater")
+                .and_then(|v| v.get("pubkey"))
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
+            app.manage(Arc::new(DesktopUpdaterState::new(cfg_pubkey)));
+
             if let Ok(res_dir) = app.path().resource_dir() {
                 backend_for_setup.set_resource_dir(res_dir);
             }

@@ -1,13 +1,17 @@
-//! Tauri IPC 命令导出：`get_backend_config`、`issue_client_token`、`get_mcp_config`。
+//! Tauri IPC 命令导出：`get_backend_config`、`issue_client_token`、`get_mcp_config`、桌面端自动更新与安全外链命令。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use tauri::State;
+use tauri::{AppHandle, State};
 
 use crate::backend::{
     find_repo_root, normalize_windows_path, BackendManager, ClientTokenResponse, DiscoveryContext,
+};
+use crate::updater::{
+    open_https_url_in_browser, AppQuittingFlag, DesktopUpdateProgress, DesktopUpdaterCheckResult,
+    DesktopUpdaterState,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -186,6 +190,37 @@ pub fn get_mcp_config(backend: State<'_, Arc<BackendManager>>) -> Result<McpConf
         backend.data_dir(),
         allow_write,
     )
+}
+
+#[tauri::command]
+pub async fn check_desktop_update(
+    app: AppHandle,
+    updater: State<'_, Arc<DesktopUpdaterState>>,
+    timeout_ms: Option<u64>,
+) -> Result<DesktopUpdaterCheckResult, String> {
+    Ok(updater.check(&app, timeout_ms).await)
+}
+
+#[tauri::command]
+pub fn get_desktop_update_progress(
+    updater: State<'_, Arc<DesktopUpdaterState>>,
+) -> DesktopUpdateProgress {
+    updater.current_progress()
+}
+
+#[tauri::command]
+pub async fn install_desktop_update(
+    app: AppHandle,
+    backend: State<'_, Arc<BackendManager>>,
+    updater: State<'_, Arc<DesktopUpdaterState>>,
+    quitting: State<'_, AppQuittingFlag>,
+) -> Result<(), String> {
+    updater.download_and_install(&app, &backend, &quitting).await
+}
+
+#[tauri::command]
+pub fn open_external_url(url: String) -> Result<(), String> {
+    open_https_url_in_browser(&url)
 }
 
 #[cfg(test)]
