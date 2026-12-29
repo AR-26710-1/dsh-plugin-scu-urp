@@ -36,9 +36,14 @@ class GrabTaskAddRequest(BaseModel):
     campus: Optional[str] = ""
     courseCategory: Optional[str] = ""
     restriction: Optional[str] = ""
-    groupId: Optional[int] = 0
+    groupId: Optional[int] = None
     schedules: Optional[List[Dict[str, Any]]] = None
     raw: Optional[Dict[str, Any]] = None
+
+
+class GrabTaskGroupUpdateRequest(BaseModel):
+    groupId: Optional[int] = None
+    createNew: Optional[bool] = False
 
 
 class GrabTasksReorderRequest(BaseModel):
@@ -188,6 +193,8 @@ def get_grab_tasks_api():
                 "lastMessage": t.last_message,
                 "errorCategory": t.error_category,
                 "autoCancelled": t.auto_cancelled,
+                "groupCompleted": t.group_completed,
+                "manualUngrouped": t.manual_ungrouped,
                 "createdAt": t.created_at,
                 "updatedAt": t.updated_at,
                 "course": {
@@ -239,14 +246,55 @@ def add_grab_task_api(req: GrabTaskAddRequest):
         schedules=schedules,
         raw=raw_dict,
     )
-    task = grabber_manager.add_task(course, group_id=req.groupId or 0)
+    try:
+        task, meta = grabber_manager.add_task_with_meta(course, group_id=req.groupId)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    notice = meta.get("notice") or ""
+    base_msg = f"成功将《{course.name}》({course.display_id}) 添加至抢课队列"
+    if notice:
+        if meta.get("autoGrouped") or meta.get("alreadySucceededSameCourse"):
+            full_msg = f"{base_msg}；{notice}"
+        else:
+            full_msg = notice
+    else:
+        full_msg = base_msg
     return {
         "success": True,
-        "message": f"成功将《{course.name}》({course.display_id}) 添加至抢课队列",
+        "message": full_msg,
+        "autoGrouped": bool(meta.get("autoGrouped", False)),
+        "groupedPeerCount": int(meta.get("groupedPeerCount", 0)),
+        "alreadySucceededSameCourse": bool(meta.get("alreadySucceededSameCourse", False)),
+        "notice": notice,
         "task": {
             "kcId": task.kc_id,
             "status": task.status.value,
             "groupId": task.group_id,
+            "groupCompleted": task.group_completed,
+            "manualUngrouped": task.manual_ungrouped,
+        },
+    }
+
+
+@router.put("/api/grab/tasks/{kc_id}/group")
+def update_grab_task_group_api(kc_id: str, req: GrabTaskGroupUpdateRequest):
+    """调整指定抢课任务的选课组（新建组、移入已有组或移出为独立抢课）"""
+    ok, msg, task, status_code = grabber_manager.update_task_group(
+        kc_id,
+        group_id=req.groupId,
+        create_new=bool(req.createNew),
+    )
+    if not ok or task is None:
+        raise HTTPException(status_code=status_code, detail=msg)
+    return {
+        "success": True,
+        "message": msg,
+        "task": {
+            "kcId": task.kc_id,
+            "status": task.status.value,
+            "groupId": task.group_id,
+            "groupCompleted": task.group_completed,
+            "manualUngrouped": task.manual_ungrouped,
         },
     }
 
@@ -262,17 +310,19 @@ def delete_grab_task_api(kc_id: str):
 
 @router.post("/api/grab/tasks/{kc_id}/requeue")
 def requeue_grab_task_api(kc_id: str):
-    """将已取消或熔断的抢课任务重新放回待抢队列"""
-    task = grabber_manager.requeue_task(kc_id)
-    if not task:
-        raise HTTPException(status_code=404, detail="未找到该抢课任务")
+    """将已取消或熔断的抢课任务重新放回待抢队列（拦截已结束选课组）"""
+    ok, msg, task, status_code = grabber_manager.requeue_task_checked(kc_id)
+    if not ok or task is None:
+        raise HTTPException(status_code=status_code, detail=msg)
     return {
         "success": True,
-        "message": f"已将《{task.course.name}》重新放回抢课队列",
+        "message": msg,
         "task": {
             "kcId": task.kc_id,
             "status": task.status.value,
             "groupId": task.group_id,
+            "groupCompleted": task.group_completed,
+            "manualUngrouped": task.manual_ungrouped,
         },
     }
 

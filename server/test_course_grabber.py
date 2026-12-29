@@ -23,6 +23,7 @@ from course_grabber import (
     CourseItem,
     GrabOutcomeKind,
     GrabStatus,
+    _looks_like_course_code,
 )
 
 
@@ -353,7 +354,8 @@ class TestCourseGrabber(unittest.TestCase):
         self.assertFalse(task.auto_cancelled)
 
     def test_06_lottery_preselection_negative_seats_and_non_001_status(self):
-        # 用例 A: bkskyl = -15 (预选超选池)，且 yxkclist 状态码为 002 (预选中)
+        # 用例 A: 开启 ignore_seats_limit 时，bkskyl = -15 (预选超选池) 提交并识别 002 (预选中)
+        self.gm.config.ignore_seats_limit = True
         course = _make_course(seats_free=-15)
         self.gm.add_task(course)
 
@@ -826,6 +828,556 @@ class TestCourseGrabber(unittest.TestCase):
         self.assertEqual(task.status, GrabStatus.CANCELLED)
         self.assertTrue(task.auto_cancelled)
         self.assertEqual(task.error_category, "RESTRICTION_MISMATCH")
+
+    def test_13_negative_seats_skipped_when_lottery_mode_disabled(self):
+        # 场景 1: 默认正式抢课模式 (ignore_seats_limit=False) 下，bkskyl="-15" 连续 3 轮均不提交也不拉取验证码
+        self.assertFalse(self.gm.config.ignore_seats_limit)
+        course = _make_course(seats_free=-15)
+        self.gm.add_task(course)
+        counts = {"query": 0, "captcha": 0, "submit": 0}
+
+        def on_get_s1(url, **kwargs):
+            if "getYzmPic" in url:
+                counts["captcha"] += 1
+                return _DummyResp(content=b"fakeimg")
+            return _DummyResp(text='<input id="tokenValue" value="11111111111111111111111111111111" />')
+
+        def on_post_s1(url, data=None, **kwargs):
+            if "freeCourse/courseList" in url:
+                counts["query"] += 1
+                if counts["query"] >= 3:
+                    self.gm.stop_engine()
+                return _DummyResp(json_data={
+                    "rwRxkZlList": [{
+                        "kch": "202276010",
+                        "kxh": "01",
+                        "kcm": "创新能力实践(1)",
+                        "bkskyl": "-15",
+                        "bkskrl": 30,
+                        "zxjxjhh": "2026-2027-1-1",
+                    }]
+                })
+            if "checkInputCodeAndSubmit" in url:
+                counts["submit"] += 1
+                return _DummyResp(text="ok")
+            return _DummyResp(text="")
+
+        client_s1 = _DummyUrpClient(_DummySession(on_get_s1, on_post_s1))
+        with mock.patch.object(CourseGrabberManager, "ocr", new_callable=mock.PropertyMock, return_value=_DummyOcr("1234")), \
+             mock.patch("course_grabber.time.sleep", return_value=None):
+            self.gm.start_engine(client_s1)
+            self.gm._worker_thread.join(timeout=5)
+
+        task_s1 = self.gm.get_task(course.kc_id)
+        self.assertEqual(counts["submit"], 0)
+        self.assertEqual(counts["captcha"], 0)
+        self.assertGreaterEqual(task_s1.attempts, 3)
+        self.assertEqual(task_s1.course.seats_free, -15)
+        self.assertEqual(task_s1.status, GrabStatus.WAITING)
+        self.assertFalse(task_s1.auto_cancelled)
+        self.assertEqual(task_s1.last_message, "课余量为 -15，继续等待名额释放")
+        logs_text = "\n".join(x.get("message", "") for x in self.gm.get_logs(since_id=0))
+        self.assertNotIn("预选/抽签模式提交", logs_text)
+        self.assertNotIn("发现余量", logs_text)
+
+        # 场景 2: 正式抢课模式下负余量 -> 0 -> 正余量动态捡漏，仅在余量为正时提交 1 次并成功
+        with tempfile.TemporaryDirectory(prefix="scu_neg_to_pos_") as tmpdir2:
+            gm2 = CourseGrabberManager(tmpdir2)
+            gm2.config.sleep_time = 0.01
+            gm2.config.sleep_jitter = 0.0
+            self.assertFalse(gm2.config.ignore_seats_limit)
+            c2 = _make_course(course_id="302001010", seq_no="01", name="动态捡漏测试课", seats_free=-5)
+            gm2.add_task(c2)
+            seat_seq = [-5, -5, 0, 1]
+            state2 = {"query": 0, "submit": 0, "submit_at_seat": None}
+
+            def on_get_s2(url, **kwargs):
+                if "getYzmPic" in url:
+                    return _DummyResp(content=b"fakeimg")
+                return _DummyResp(text='<input id="tokenValue" value="22222222222222222222222222222222" />')
+
+            def on_post_s2(url, data=None, **kwargs):
+                if "freeCourse/courseList" in url:
+                    idx = min(state2["query"], len(seat_seq) - 1)
+                    cur_seat = seat_seq[idx]
+                    state2["query"] += 1
+                    state2["last_seat"] = cur_seat
+                    return _DummyResp(json_data={
+                        "rwRxkZlList": [{
+                            "kch": "302001010",
+                            "kxh": "01",
+                            "kcm": "动态捡漏测试课",
+                            "bkskyl": cur_seat,
+                            "bkskrl": 30,
+                            "zxjxjhh": "2026-2027-1-1",
+                        }]
+                    })
+                if "checkInputCodeAndSubmit" in url:
+                    state2["submit"] += 1
+                    state2["submit_at_seat"] = state2.get("last_seat")
+                    return _DummyResp(text="ok")
+                if "waitingfor" in url:
+                    return _DummyResp(text="var redisKey = 'rk_pos';")
+                if "selectResult/query" in url:
+                    return _DummyResp(json_data={"isFinish": True, "result": ["选课成功！"]})
+                return _DummyResp(text="")
+
+            client_s2 = _DummyUrpClient(_DummySession(on_get_s2, on_post_s2))
+            with mock.patch.object(CourseGrabberManager, "ocr", new_callable=mock.PropertyMock, return_value=_DummyOcr("2345")), \
+                 mock.patch("course_grabber.time.sleep", return_value=None):
+                gm2.start_engine(client_s2)
+                gm2._worker_thread.join(timeout=5)
+
+            self.assertEqual(state2["submit"], 1)
+            self.assertEqual(state2["submit_at_seat"], 1)
+            self.assertEqual(gm2.get_task(c2.kc_id).status, GrabStatus.SUCCESS)
+
+        # 场景 3: 运行时从关闭切换为开启 ignore_seats_limit=True，负余量 -8 从跳过转为立即提交并成功
+        with tempfile.TemporaryDirectory(prefix="scu_neg_toggle_") as tmpdir3:
+            gm3 = CourseGrabberManager(tmpdir3)
+            gm3.config.sleep_time = 0.01
+            gm3.config.sleep_jitter = 0.0
+            gm3.config.ignore_seats_limit = False
+            c3 = _make_course(course_id="303001010", seq_no="02", name="运行时切换测试课", seats_free=-8)
+            gm3.add_task(c3)
+            state3 = {"query": 0, "submit": 0, "submit_on_query": None}
+
+            def on_get_s3(url, **kwargs):
+                if "getYzmPic" in url:
+                    return _DummyResp(content=b"fakeimg")
+                return _DummyResp(text='<input id="tokenValue" value="33333333333333333333333333333333" />')
+
+            def on_post_s3(url, data=None, **kwargs):
+                if "freeCourse/courseList" in url:
+                    state3["query"] += 1
+                    if state3["query"] == 2:
+                        with gm3._lock:
+                            gm3.config.ignore_seats_limit = True
+                    return _DummyResp(json_data={
+                        "rwRxkZlList": [{
+                            "kch": "303001010",
+                            "kxh": "02",
+                            "kcm": "运行时切换测试课",
+                            "bkskyl": -8,
+                            "bkskrl": 30,
+                            "zxjxjhh": "2026-2027-1-1",
+                        }]
+                    })
+                if "checkInputCodeAndSubmit" in url:
+                    state3["submit"] += 1
+                    state3["submit_on_query"] = state3["query"]
+                    return _DummyResp(text="ok")
+                if "waitingfor" in url:
+                    return _DummyResp(text="var redisKey = 'rk_tog';")
+                if "selectResult/query" in url:
+                    return _DummyResp(json_data={"isFinish": True, "result": ["预选成功！"]})
+                return _DummyResp(text="")
+
+            client_s3 = _DummyUrpClient(_DummySession(on_get_s3, on_post_s3))
+            with mock.patch.object(CourseGrabberManager, "ocr", new_callable=mock.PropertyMock, return_value=_DummyOcr("6789")), \
+                 mock.patch("course_grabber.time.sleep", return_value=None):
+                gm3.start_engine(client_s3)
+                gm3._worker_thread.join(timeout=5)
+
+            self.assertEqual(state3["submit"], 1)
+            self.assertEqual(state3["submit_on_query"], 2)
+            self.assertEqual(gm3.get_task(c3.kc_id).status, GrabStatus.SUCCESS)
+
+    def test_14_alphanumeric_course_code_search_and_negative_seats(self):
+        # 1) _looks_like_course_code 正反用例
+        for valid_code in ("106983020", "888007010", "888007010A43", "202276010B", "888007010 a43"):
+            self.assertTrue(_looks_like_course_code(valid_code), f"should be course code: {valid_code!r}")
+        for non_code in ("", "体育-4太极拳", "Python", "Python3", "CET4", "Math101", "3D打印", "C++"):
+            self.assertFalse(_looks_like_course_code(non_code), f"should NOT be course code: {non_code!r}")
+
+        # 2) search_courses 对含字母课程号走 kch 字段，对英文课程名走 kcm 字段
+        recorded = []
+
+        def on_get(url, **kwargs):
+            return _DummyResp(text='<input id="tokenValue" value="44444444444444444444444444444444" />')
+
+        def on_post(url, data=None, **kwargs):
+            if "freeCourse/courseList" in url:
+                recorded.append(dict(data or {}))
+                if (data or {}).get("kch") == "888007010A43":
+                    return _DummyResp(json_data={
+                        "rwRxkZlList": [{
+                            "kch": "888007010A43",
+                            "kxh": "01",
+                            "kcm": "体育-4太极拳",
+                            "skjs": "王燚",
+                            "bkskyl": -1,
+                            "bkskrl": 40,
+                            "zxjxjhh": "2026-2027-1-1",
+                        }]
+                    })
+                return _DummyResp(json_data={"rwRxkZlList": []})
+            if "checkInputCodeAndSubmit" in url:
+                recorded.append({"_submit": True})
+                return _DummyResp(text="ok")
+            return _DummyResp(text="")
+
+        session = _DummySession(on_get, on_post)
+        hits = self.gm.search_courses(session, keyword="888007010A43", phase="free")
+        self.assertEqual(recorded[-1]["kch"], "888007010A43")
+        self.assertEqual(recorded[-1]["kcm"], "")
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0].seats_free, -1)
+
+        cet_hits = self.gm.search_courses(session, keyword="CET4", phase="free")
+        self.assertEqual(recorded[-1]["kch"], "")
+        self.assertEqual(recorded[-1]["kcm"], "CET4")
+        self.assertEqual(cet_hits, [])
+
+        # 3) _run_grab_loop 在正式抢课模式下对 888007010A43_01 (-1) 正常匹配且不提交
+        recorded.clear()
+        self.gm.config.ignore_seats_limit = False
+        course = _make_course(course_id="888007010A43", seq_no="01", name="体育-4太极拳", seats_free=-1)
+        self.gm.add_task(course)
+        queries = {"n": 0}
+
+        def on_post_loop(url, data=None, **kwargs):
+            if "freeCourse/courseList" in url:
+                queries["n"] += 1
+                recorded.append(dict(data or {}))
+                if queries["n"] >= 2:
+                    self.gm.stop_engine()
+                return _DummyResp(json_data={
+                    "rwRxkZlList": [{
+                        "kch": "888007010A43",
+                        "kxh": "01",
+                        "kcm": "体育-4太极拳",
+                        "skjs": "王燚",
+                        "bkskyl": -1,
+                        "bkskrl": 40,
+                        "zxjxjhh": "2026-2027-1-1",
+                    }]
+                })
+            if "checkInputCodeAndSubmit" in url:
+                recorded.append({"_submit": True})
+                return _DummyResp(text="ok")
+            return _DummyResp(text="")
+
+        client = _DummyUrpClient(_DummySession(on_get, on_post_loop))
+        with mock.patch.object(CourseGrabberManager, "ocr", new_callable=mock.PropertyMock, return_value=_DummyOcr("9999")), \
+             mock.patch("course_grabber.time.sleep", return_value=None):
+            self.gm.start_engine(client)
+            self.gm._worker_thread.join(timeout=5)
+
+        task = self.gm.get_task(course.kc_id)
+        self.assertGreaterEqual(queries["n"], 2)
+        self.assertTrue(all(r.get("kch") == "888007010A43" and r.get("kcm") == "" for r in recorded if "_submit" not in r))
+        self.assertFalse(any("_submit" in r for r in recorded))
+        self.assertEqual(task.status, GrabStatus.WAITING)
+        self.assertEqual(task.last_message, "课余量为 -1，继续等待名额释放")
+
+    def test_15_auto_grouping_same_course_and_manual_ungroup_rules(self):
+        # 1) 同课程号不同课序号自动归组为组 1
+        c1 = _make_course(course_id="888001010", seq_no="01", name="大学物理(II)")
+        c2 = _make_course(course_id="888001010", seq_no="02", name="大学物理(II)")
+        c3 = _make_course(course_id="888001010", seq_no="03", name="大学物理(II)")
+        c_other = _make_course(course_id="999002010", seq_no="01", name="乒乓球")
+
+        t1, m1 = self.gm.add_task_with_meta(c1)
+        self.assertEqual(t1.group_id, 0)
+        self.assertFalse(m1["autoGrouped"])
+
+        t2, m2 = self.gm.add_task_with_meta(c2)
+        self.assertTrue(m2["autoGrouped"])
+        self.assertEqual(m2["groupId"], 1)
+        self.assertEqual(self.gm.get_task(c1.kc_id).group_id, 1)
+        self.assertEqual(t2.group_id, 1)
+
+        # 2) 第三门同课程号自动并入既有组 1；不同课程号保持独立
+        t3, m3 = self.gm.add_task_with_meta(c3)
+        self.assertTrue(m3["autoGrouped"])
+        self.assertEqual(t3.group_id, 1)
+
+        t_other, m_other = self.gm.add_task_with_meta(c_other)
+        self.assertEqual(t_other.group_id, 0)
+        self.assertFalse(m_other["autoGrouped"])
+
+        # 3) 手动移出为独立后标记 manual_ungrouped=True，新加同课程号不会把它拉回
+        ok, _, updated, code = self.gm.update_task_group(c2.kc_id, group_id=0)
+        self.assertTrue(ok)
+        self.assertEqual(code, 200)
+        self.assertEqual(updated.group_id, 0)
+        self.assertTrue(updated.manual_ungrouped)
+
+        c4 = _make_course(course_id="888001010", seq_no="04", name="大学物理(II)")
+        t4, m4 = self.gm.add_task_with_meta(c4)
+        self.assertTrue(m4["autoGrouped"])
+        self.assertEqual(t4.group_id, 1)
+        self.assertEqual(self.gm.get_task(c2.kc_id).group_id, 0)
+
+        # 4) 删课到某组仅剩 1 门课时保留单课组不自动解散
+        self.gm.remove_task(c3.kc_id)
+        self.gm.remove_task(c4.kc_id)
+        self.assertEqual(self.gm.get_task(c1.kc_id).group_id, 1)
+
+        # 5) 最小可用正整数编号：组 1 存在，为 c_other 新建组应分配组 2
+        ok_new, _, t_other_new, _ = self.gm.update_task_group(c_other.kc_id, create_new=True)
+        self.assertTrue(ok_new)
+        self.assertEqual(t_other_new.group_id, 2)
+        # 移除组 1 后再新建组应复用编号 1
+        self.gm.remove_task(c1.kc_id)
+        ok_reuse, _, t_c2_reuse, _ = self.gm.update_task_group(c2.kc_id, create_new=True)
+        self.assertTrue(ok_reuse)
+        self.assertEqual(t_c2_reuse.group_id, 1)
+        self.assertFalse(t_c2_reuse.manual_ungrouped)
+
+        # 6) 已有同课程号 SUCCESS 时，新加入课程保持独立并给出提醒
+        t_c2_reuse.status = GrabStatus.SUCCESS
+        c5 = _make_course(course_id="888001010", seq_no="05", name="大学物理(II)")
+        t5, m5 = self.gm.add_task_with_meta(c5)
+        self.assertEqual(t5.group_id, 0)
+        self.assertFalse(m5["autoGrouped"])
+        self.assertTrue(m5["alreadySucceededSameCourse"])
+        self.assertIn("已抢中", m5["notice"])
+
+    def test_16_group_completion_cancels_all_peers_and_locks_group(self):
+        c1 = _make_course(course_id="777001010", seq_no="01", name="羽毛球")
+        c2 = _make_course(course_id="777002010", seq_no="01", name="乒乓球")
+        c3 = _make_course(course_id="777003010", seq_no="01", name="网球")
+        c4 = _make_course(course_id="777004010", seq_no="01", name="游泳")
+
+        t1 = self.gm.add_task(c1, group_id=1)
+        t2 = self.gm.add_task(c2, group_id=1)
+        t3 = self.gm.add_task(c3, group_id=1)
+        t4 = self.gm.add_task(c4, group_id=0)
+
+        t1.status = GrabStatus.SUCCESS
+        t2.status = GrabStatus.WAITING
+        t3.status = GrabStatus.FAILED
+        self.gm._cancel_group_peers(t1)
+
+        # 组内其余 WAITING / FAILED 全部变为 CANCELLED + group_completed=True
+        for peer in (t2, t3):
+            self.assertEqual(peer.status, GrabStatus.CANCELLED)
+            self.assertTrue(peer.group_completed)
+            self.assertFalse(peer.auto_cancelled)
+            self.assertIn("已结束", peer.last_message)
+
+        # 组 1 已锁定：禁止重排队、禁止移入其他任务、禁止改 SUCCESS 任务组别
+        ok_rq, msg_rq, _, code_rq = self.gm.requeue_task_checked(c2.kc_id)
+        self.assertFalse(ok_rq)
+        self.assertEqual(code_rq, 400)
+        self.assertIn("已结束", msg_rq)
+
+        ok_mv_in, _, _, code_mv_in = self.gm.update_task_group(c4.kc_id, group_id=1)
+        self.assertFalse(ok_mv_in)
+        self.assertEqual(code_mv_in, 400)
+
+        ok_mv_win, _, _, code_mv_win = self.gm.update_task_group(c1.kc_id, group_id=0)
+        self.assertFalse(ok_mv_win)
+        self.assertEqual(code_mv_win, 400)
+
+        with self.assertRaises(ValueError):
+            self.gm.add_task_with_meta(_make_course(course_id="777005010", seq_no="01", name="篮球"), group_id=1)
+
+        # start_engine 自动跳过并结束已成功组内的残余 WAITING 任务
+        t2.status = GrabStatus.WAITING
+        t2.group_completed = False
+        self.gm.remove_task(c4.kc_id)
+        dummy_client = _DummyUrpClient(_DummySession(lambda *a, **kw: _DummyResp(), lambda *a, **kw: _DummyResp()))
+        started, start_msg = self.gm.start_engine(dummy_client)
+        self.assertFalse(started)
+        self.assertIn("已完成", start_msg)
+        self.assertEqual(t2.status, GrabStatus.CANCELLED)
+        self.assertTrue(t2.group_completed)
+
+        # 将已结束组中的 t2 移出为独立后自动清除 group_completed 并恢复 WAITING
+        ok_out, out_msg, t2_out, code_out = self.gm.update_task_group(c2.kc_id, group_id=0)
+        self.assertTrue(ok_out)
+        self.assertEqual(code_out, 200)
+        self.assertEqual(t2_out.group_id, 0)
+        self.assertEqual(t2_out.status, GrabStatus.WAITING)
+        self.assertFalse(t2_out.group_completed)
+        self.assertIn("恢复为待抢", out_msg)
+
+    def test_17_group_fields_persistence_and_router_endpoints(self):
+        # 1) 持久化往返与历史记录自动推断 group_completed
+        c1 = _make_course(course_id="666001010", seq_no="01", name="线性代数")
+        c2 = _make_course(course_id="666001010", seq_no="02", name="线性代数")
+        self.gm.add_task_with_meta(c1)
+        self.gm.add_task_with_meta(c2)
+        t1 = self.gm.get_task(c1.kc_id)
+        t2 = self.gm.get_task(c2.kc_id)
+        t1.status = GrabStatus.SUCCESS
+        self.gm._cancel_group_peers(t1)
+        self.gm.save_tasks()
+
+        gm_reload = CourseGrabberManager(self.tmpdir.name)
+        self.assertTrue(gm_reload.get_task(c2.kc_id).group_completed)
+
+        # 旧版无 group_completed 键但包含 "同备选组(" 的取消记录应自动兼容推断
+        legacy_file = Path(self.tmpdir.name) / "grab_tasks.json"
+        legacy_file.write_text(json.dumps([{
+            "course": {"course_id": "666002010", "seq_no": "01", "name": "高数"},
+            "status": "CANCELLED",
+            "group_id": 2,
+            "auto_cancelled": False,
+            "last_message": "同备选组(2)课程《高数》已抢到，本任务自动取消",
+        }], ensure_ascii=False), encoding="utf-8")
+        gm_legacy = CourseGrabberManager(self.tmpdir.name)
+        self.assertTrue(gm_legacy.get_task("666002010_01").group_completed)
+
+        # 2) FastAPI 路由端到端校验（隔离替换 grabber_manager）
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        import routers.grab as grab_router
+
+        app = FastAPI()
+        app.include_router(grab_router.router)
+        tc = TestClient(app)
+
+        with tempfile.TemporaryDirectory(prefix="scu_grab_router_") as rtmp:
+            rgm = CourseGrabberManager(rtmp)
+            with mock.patch.object(grab_router, "grabber_manager", rgm):
+                r1 = tc.post("/api/grab/tasks", json={"courseId": "555001010", "seqNo": "01", "name": "高等数学"})
+                self.assertEqual(r1.status_code, 200)
+                self.assertEqual(r1.json()["task"]["groupId"], 0)
+                self.assertFalse(r1.json()["autoGrouped"])
+
+                r2 = tc.post("/api/grab/tasks", json={"courseId": "555001010", "seqNo": "02", "name": "高等数学"})
+                self.assertEqual(r2.status_code, 200)
+                self.assertTrue(r2.json()["autoGrouped"])
+                self.assertEqual(r2.json()["task"]["groupId"], 1)
+
+                r_list = tc.get("/api/grab/tasks")
+                self.assertEqual(r_list.status_code, 200)
+                tasks_json = r_list.json()["tasks"]
+                self.assertEqual(len(tasks_json), 2)
+                self.assertIn("groupCompleted", tasks_json[0])
+                self.assertIn("manualUngrouped", tasks_json[0])
+
+                # 模拟组 1 已成功，校验路由 400 锁定拦截
+                kc1, kc2 = tasks_json[0]["kcId"], tasks_json[1]["kcId"]
+                rgm.get_task(kc1).status = GrabStatus.SUCCESS
+                rgm._cancel_group_peers(rgm.get_task(kc1))
+
+                r_rq_block = tc.post(f"/api/grab/tasks/{kc2}/requeue")
+                self.assertEqual(r_rq_block.status_code, 400)
+
+                r_mv_out = tc.put(f"/api/grab/tasks/{kc2}/group", json={"groupId": 0})
+                self.assertEqual(r_mv_out.status_code, 200)
+                self.assertEqual(r_mv_out.json()["task"]["groupId"], 0)
+                self.assertEqual(r_mv_out.json()["task"]["status"], "WAITING")
+                self.assertFalse(r_mv_out.json()["task"]["groupCompleted"])
+
+                r_mv_back_block = tc.put(f"/api/grab/tasks/{kc2}/group", json={"groupId": 1})
+                self.assertEqual(r_mv_back_block.status_code, 400)
+
+                r_new_grp = tc.put(f"/api/grab/tasks/{kc2}/group", json={"createNew": True})
+                self.assertEqual(r_new_grp.status_code, 200)
+                self.assertEqual(r_new_grp.json()["task"]["groupId"], 2)
+
+    def test_18_token_extract_and_search_errors_trigger_circuit_breaker(self):
+        # 1) 会话存活但选课页持续缺少 tokenValue：连续 3 次即触发全局安全熔断并自动停止
+        self.gm.config.max_failures = 3
+        c1 = _make_course(course_id="444001010", seq_no="01", name="熔断测试课A")
+        c2 = _make_course(course_id="444002010", seq_no="01", name="熔断测试课B")
+        self.gm.add_task(c1)
+        self.gm.add_task(c2)
+
+        token_fetches = {"n": 0}
+
+        def on_get_no_token(url, **kwargs):
+            if "courseSelect/index" in url:
+                token_fetches["n"] += 1
+            return _DummyResp(text="<html><body>当前非选课时间，暂未开放</body></html>")
+
+        client1 = _DummyUrpClient(_DummySession(on_get_no_token, lambda *a, **kw: _DummyResp()))
+        with mock.patch("course_grabber.time.sleep", return_value=None):
+            ok, _ = self.gm.start_engine(client1)
+            self.assertTrue(ok)
+            self.gm._worker_thread.join(timeout=5)
+
+        self.assertFalse(self.gm.is_running)
+        self.assertEqual(token_fetches["n"], 3)
+        for c in (c1, c2):
+            t = self.gm.get_task(c.kc_id)
+            self.assertEqual(t.status, GrabStatus.FAILED)
+            self.assertEqual(t.error_category, "CAPTCHA_OR_TOKEN")
+            self.assertIn("非选课开放期", t.last_message)
+
+        # 2) 前 2 次拉取 Token 失败、第 3 次恢复正常并成功抢中：不应误熔断
+        with tempfile.TemporaryDirectory(prefix="scu_tok_recover_") as tmp2:
+            gm2 = CourseGrabberManager(tmp2)
+            gm2.config.sleep_time = 0.01
+            gm2.config.sleep_jitter = 0.0
+            gm2.config.max_failures = 3
+            cr = _make_course(course_id="444003010", seq_no="01", name="恢复测试课")
+            gm2.add_task(cr)
+            round_idx = {"n": 0}
+
+            def on_get_recover(url, **kwargs):
+                if "getYzmPic" in url:
+                    return _DummyResp(content=b"fakeimg")
+                if "courseSelect/index" in url:
+                    round_idx["n"] += 1
+                if round_idx["n"] <= 2:
+                    return _DummyResp(text="<html><body>临时页面异常</body></html>")
+                return _DummyResp(text='<input id="tokenValue" value="abababababababababababababababab" />')
+
+            def on_post_recover(url, data=None, **kwargs):
+                if "freeCourse/courseList" in url:
+                    return _DummyResp(json_data={
+                        "rwRxkZlList": [{
+                            "kch": "444003010",
+                            "kxh": "01",
+                            "kcm": "恢复测试课",
+                            "bkskyl": 3,
+                            "zxjxjhh": "2026-2027-1-1",
+                        }]
+                    })
+                if "checkInputCodeAndSubmit" in url:
+                    return _DummyResp(text="ok")
+                if "selectResult/query" in url:
+                    return _DummyResp(json_data={"isFinish": True, "result": ["选课成功！"]})
+                return _DummyResp(text="")
+
+            client2 = _DummyUrpClient(_DummySession(on_get_recover, on_post_recover))
+            with mock.patch.object(CourseGrabberManager, "ocr", new_callable=mock.PropertyMock, return_value=_DummyOcr("7788")), \
+                 mock.patch("course_grabber.time.sleep", return_value=None):
+                ok, _ = gm2.start_engine(client2)
+                self.assertTrue(ok)
+                gm2._worker_thread.join(timeout=5)
+
+            self.assertEqual(gm2.get_task(cr.kc_id).status, GrabStatus.SUCCESS)
+            self.assertFalse(gm2.is_running)
+
+        # 3) search_courses 连续异常达到 max_failures=3 时单任务自动熔断为 FAILED
+        with tempfile.TemporaryDirectory(prefix="scu_search_fail_") as tmp3:
+            gm3 = CourseGrabberManager(tmp3)
+            gm3.config.sleep_time = 0.01
+            gm3.config.sleep_jitter = 0.0
+            gm3.config.max_failures = 3
+            cs = _make_course(course_id="444004010", seq_no="01", name="检索熔断课")
+            gm3.add_task(cs)
+            search_calls = {"n": 0}
+
+            def on_get_ok(url, **kwargs):
+                return _DummyResp(text='<input id="tokenValue" value="cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd" />')
+
+            def on_post_bad_search(url, data=None, **kwargs):
+                if "freeCourse/courseList" in url:
+                    search_calls["n"] += 1
+                    return _DummyResp(status_code=500, text="server error")
+                return _DummyResp(text="")
+
+            client3 = _DummyUrpClient(_DummySession(on_get_ok, on_post_bad_search))
+            with mock.patch("course_grabber.time.sleep", return_value=None):
+                ok, _ = gm3.start_engine(client3)
+                self.assertTrue(ok)
+                gm3._worker_thread.join(timeout=5)
+
+            self.assertEqual(search_calls["n"], 3)
+            ts = gm3.get_task(cs.kc_id)
+            self.assertEqual(ts.status, GrabStatus.FAILED)
+            self.assertEqual(ts.error_category, "NETWORK_OR_TIMEOUT")
+            self.assertIn("连续检索异常 3 次", ts.last_message)
+            self.assertFalse(gm3.is_running)
 
 
 if __name__ == "__main__":

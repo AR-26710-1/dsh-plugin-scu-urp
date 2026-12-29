@@ -119,6 +119,17 @@ PHASE_META = {
 }
 
 
+_RE_ALNUM_COURSE_CODE = re.compile(r"^\d{5,}[A-Za-z][0-9A-Za-z]*$")
+
+
+def _looks_like_course_code(keyword: str) -> bool:
+    """判断检索词是否为川大课程号（兼容纯数字课程号/前缀，以及 5 位及以上数字起头的字母数字混合课程号如 888007010A43）"""
+    compact = (keyword or "").replace(" ", "").strip()
+    if not compact:
+        return False
+    return compact.isdigit() or bool(_RE_ALNUM_COURSE_CODE.fullmatch(compact))
+
+
 class GrabStatus(str, Enum):
     WAITING = "WAITING"        # 等待中
     GRABBING = "GRABBING"      # 抢课轮询中
@@ -648,11 +659,13 @@ class CourseItem:
 class GrabTask:
     course: CourseItem
     status: GrabStatus = GrabStatus.WAITING
-    group_id: int = 0          # 0 表示独立抢课; >0 表示同组备选 (同组任意一门抢中其余自动取消)
+    group_id: int = 0          # 0 表示独立抢课; >0 表示同组多选一 (同组任意一门抢中其余自动结束)
     attempts: int = 0          # 尝试轮询次数
     last_message: str = ""     # 最近一次执行结果描述
     error_category: str = ""   # 最近一次失败/自动取消的错误分类
     auto_cancelled: bool = False  # 是否因硬性校验错误被系统自动取消
+    group_completed: bool = False  # 是否因同选课组已有课程抢中而结束
+    manual_ungrouped: bool = False  # 是否由用户手动移出为独立（不再被自动归组拉回）
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
 
@@ -1037,14 +1050,26 @@ class CourseGrabberManager:
                         updated_at = float(item.get("updated_at") if item.get("updated_at") is not None else now_ts)
                     except (ValueError, TypeError):
                         updated_at = now_ts
+                    last_msg_val = str(item.get("last_message") or "")
+                    auto_cancelled_val = bool(item.get("auto_cancelled", False))
+                    if "group_completed" in item:
+                        group_completed_val = bool(item.get("group_completed", False))
+                    else:
+                        group_completed_val = (
+                            status_enum == GrabStatus.CANCELLED
+                            and not auto_cancelled_val
+                            and ("同备选组(" in last_msg_val or "同选课组(" in last_msg_val)
+                        )
                     task = GrabTask(
                         course=course,
                         status=status_enum,
                         group_id=_safe_int(item.get("group_id"), 0),
                         attempts=_safe_int(item.get("attempts"), 0),
-                        last_message=str(item.get("last_message") or ""),
+                        last_message=last_msg_val,
                         error_category=str(item.get("error_category") or ""),
-                        auto_cancelled=bool(item.get("auto_cancelled", False)),
+                        auto_cancelled=auto_cancelled_val,
+                        group_completed=group_completed_val,
+                        manual_ungrouped=bool(item.get("manual_ungrouped", False)),
                         created_at=created_at,
                         updated_at=updated_at,
                     )
@@ -1068,6 +1093,8 @@ class CourseGrabberManager:
                         "last_message": t.last_message,
                         "error_category": t.error_category,
                         "auto_cancelled": t.auto_cancelled,
+                        "group_completed": t.group_completed,
+                        "manual_ungrouped": t.manual_ungrouped,
                         "created_at": t.created_at,
                         "updated_at": t.updated_at,
                     })
@@ -1175,6 +1202,7 @@ class CourseGrabberManager:
             urls_to_probe.append((index_url, {**HTTP_HEADERS, "Referer": COURSE_SELECT_URL}))
 
         last_err: Optional[Exception] = None
+        maybe_not_open = False
         for url, req_headers in urls_to_probe:
             try:
                 resp = session.get(url, headers=req_headers, timeout=(3.05, 12.0))
@@ -1182,6 +1210,11 @@ class CourseGrabberManager:
                 if resp.status_code != 200 or "login" in (resp.url or ""):
                     continue
                 html = resp.text or ""
+                if any(
+                    kw in html
+                    for kw in ("非选课时间", "不在选课时间", "未开放", "选课尚未开始", "选课已结束")
+                ):
+                    maybe_not_open = True
                 tok = self._extract_token_from_html(html)
                 if tok:
                     ctx["token"] = tok
@@ -1217,7 +1250,8 @@ class CourseGrabberManager:
         if not ctx["token"]:
             if last_err is not None:
                 raise RuntimeError(f"提取选课页面安全 Token 失败: {last_err}")
-            raise RuntimeError("选课页面未找到动态 tokenValue 标识")
+            hint = "（教务系统提示当前可能非选课开放期）" if maybe_not_open else ""
+            raise RuntimeError(f"选课页面未找到动态 tokenValue 标识{hint}")
 
         return ctx
 
@@ -1258,10 +1292,11 @@ class CourseGrabberManager:
         keyword: str,
         phase: str = "free",
         major_id: str = "",
+        force_course_id: bool = False,
     ) -> List[CourseItem]:
         """
         按关键词、选课批次和专业号检索可用课程
-        支持纯数字课程号 (kch) 精准检索，以及课程名称 (kcm) 模糊搜索
+        支持纯数字及含字母的课程号 (kch，如 888007010A43) 精准检索，以及课程名称 (kcm) 模糊搜索
         """
         clean_kw = keyword.strip()
         if not clean_kw:
@@ -1269,12 +1304,14 @@ class CourseGrabberManager:
 
         meta = PHASE_META.get(phase, PHASE_META["free"])
         fajhh = major_id.strip() or self.config.major_id or ""
+        compact_kw = clean_kw.replace(" ", "")
+        is_course_code = bool(force_course_id) or _looks_like_course_code(clean_kw)
 
         # 构造查询载荷
         payload = {
             "kkxsh": "",
-            "kch": clean_kw if clean_kw.replace(" ", "").isdigit() else "",
-            "kcm": "" if clean_kw.replace(" ", "").isdigit() else clean_kw,
+            "kch": compact_kw if is_course_code else "",
+            "kcm": "" if is_course_code else clean_kw,
             "skjs": "",
             "kclbdm": "",
             "xq": "0",
@@ -1367,7 +1404,7 @@ class CourseGrabberManager:
                     ex.credit = c.credit
 
         # 如果是按关键词模糊搜，且接口返回全量时做本地双重过滤
-        if not clean_kw.replace(" ", "").isdigit():
+        if not is_course_code:
             kw_low = clean_kw.lower()
             results = [
                 c for c in results
@@ -2221,44 +2258,302 @@ class CourseGrabberManager:
                     return t
         return None
 
-    def add_task(self, course: CourseItem, group_id: int = 0) -> GrabTask:
+    def _next_available_group_id_locked(self) -> int:
+        """分配当前队列中未被占用的最小正整数选课组编号（1, 2, 3...）"""
+        used = {t.group_id for t in self.tasks if t.group_id and t.group_id > 0}
+        candidate = 1
+        while candidate in used:
+            candidate += 1
+        return candidate
+
+    def _get_group_winner_locked(self, group_id: int) -> Optional[GrabTask]:
+        """返回指定选课组内已抢中 (SUCCESS) 的课程任务；未结束则返回 None"""
+        if not group_id or group_id <= 0:
+            return None
+        for t in self.tasks:
+            if t.group_id == group_id and t.status == GrabStatus.SUCCESS:
+                return t
+        return None
+
+    def _is_group_completed_locked(self, group_id: int) -> bool:
+        return self._get_group_winner_locked(group_id) is not None
+
+    def _apply_auto_group_locked(
+        self,
+        course: CourseItem,
+        exclude_task: Optional[GrabTask] = None,
+    ) -> Tuple[int, Dict[str, Any]]:
+        """
+        对未显式指定组别的新增/重激活任务执行同课程号自动归组：
+        - 若同课程号已有 SUCCESS 任务，保持独立并返回提醒；
+        - 若存在未抢中、未手动拆出且位于未结束组内的同课程号同伴，并入最早出现的组（同时收拢同课号独立同伴）；
+        - 若存在未抢中、未手动拆出且当前的独立同伴，分配最小可用正整数新建一组并打包；
+        - 否则保持独立 (0)。
+        """
+        meta: Dict[str, Any] = {
+            "autoGrouped": False,
+            "groupId": 0,
+            "groupedPeerCount": 0,
+            "alreadySucceededSameCourse": False,
+            "notice": "",
+        }
+        cid = (course.course_id or "").strip()
+        if not cid:
+            return 0, meta
+
+        same_course_peers = [
+            t for t in self.tasks
+            if t is not exclude_task
+            and (t.course.course_id or "").strip() == cid
+            and (t.course.seq_no or "").strip() != (course.seq_no or "").strip()
+        ]
+        if not same_course_peers:
+            return 0, meta
+
+        succeeded_peers = [t for t in same_course_peers if t.status == GrabStatus.SUCCESS]
+        if succeeded_peers:
+            winner = succeeded_peers[0]
+            meta["alreadySucceededSameCourse"] = True
+            meta["notice"] = (
+                f"同课程号《{winner.course.name}》({winner.course.display_id}) 已抢中，本次新加课程已保持独立加入"
+            )
+            return 0, meta
+
+        eligible_peers = [
+            t for t in same_course_peers
+            if t.status != GrabStatus.SUCCESS and not t.manual_ungrouped
+        ]
+        grouped_peers = [
+            t for t in eligible_peers
+            if t.group_id > 0 and not self._is_group_completed_locked(t.group_id)
+        ]
+        ungrouped_peers = [t for t in eligible_peers if t.group_id == 0]
+
+        now_ts = time.time()
+        if grouped_peers:
+            target_gid = grouped_peers[0].group_id
+            for peer in ungrouped_peers:
+                peer.group_id = target_gid
+                peer.updated_at = now_ts
+            meta["autoGrouped"] = True
+            meta["groupId"] = target_gid
+            meta["groupedPeerCount"] = len(grouped_peers) + len(ungrouped_peers)
+            meta["notice"] = f"检测到同课程号 ({cid}) 备选课，已自动并入选课组 {target_gid}"
+            return target_gid, meta
+
+        if ungrouped_peers:
+            target_gid = self._next_available_group_id_locked()
+            for peer in ungrouped_peers:
+                peer.group_id = target_gid
+                peer.updated_at = now_ts
+            meta["autoGrouped"] = True
+            meta["groupId"] = target_gid
+            meta["groupedPeerCount"] = len(ungrouped_peers)
+            meta["notice"] = f"检测到同课程号 ({cid}) 多门课序号，已自动归入选课组 {target_gid}（多选一）"
+            return target_gid, meta
+
+        return 0, meta
+
+    def add_task_with_meta(
+        self,
+        course: CourseItem,
+        group_id: Optional[int] = None,
+    ) -> Tuple[GrabTask, Dict[str, Any]]:
+        """
+        添加或更新抢课任务，返回 (task, meta)。
+        group_id 为 None 时自动触发同课程号归组；显式传 0 表示强制独立；显式传 >0 表示指定组。
+        """
         with self._lock:
-            # 检查是否已存在
+            meta: Dict[str, Any] = {
+                "autoGrouped": False,
+                "groupId": 0,
+                "groupedPeerCount": 0,
+                "alreadySucceededSameCourse": False,
+                "notice": "",
+            }
+            if group_id is not None:
+                group_id = int(group_id)
+                if group_id < 0:
+                    raise ValueError("选课组编号不能为负数")
+
+            existing: Optional[GrabTask] = None
             for t in self.tasks:
                 if t.kc_id == course.kc_id:
-                    t.course = course
-                    t.group_id = group_id
-                    t.status = GrabStatus.WAITING
-                    t.error_category = ""
-                    t.auto_cancelled = False
-                    t.last_message = ""
-                    t.updated_at = time.time()
-                    self.save_tasks()
-                    self.add_log("INFO", f"已更新任务: {course.name} ({course.display_id}) 备选组={group_id}")
-                    return t
+                    existing = t
+                    break
 
-            new_task = GrabTask(course=course, status=GrabStatus.WAITING, group_id=group_id)
+            if group_id is not None and group_id > 0 and self._is_group_completed_locked(group_id):
+                if existing is None or existing.status != GrabStatus.SUCCESS or existing.group_id != group_id:
+                    raise ValueError(f"选课组 {group_id} 已有课程抢中并已结束，无法再加入新课程")
+
+            if existing is not None:
+                if existing.status == GrabStatus.SUCCESS:
+                    meta["groupId"] = existing.group_id
+                    meta["notice"] = f"《{existing.course.name}》已抢中，无需重复添加"
+                    return existing, meta
+
+                if group_id is None and existing.group_id > 0 and self._is_group_completed_locked(existing.group_id):
+                    raise ValueError(
+                        f"选课组 {existing.group_id} 已有课程抢中并已结束，如需继续抢本课，请先将其移出该选课组"
+                    )
+
+                existing.course = course
+                existing.status = GrabStatus.WAITING
+                existing.error_category = ""
+                existing.auto_cancelled = False
+                existing.group_completed = False
+                existing.last_message = ""
+                existing.updated_at = time.time()
+                self._consecutive_failures.pop(existing.kc_id, None)
+
+                if group_id is not None:
+                    existing.group_id = group_id
+                    existing.manual_ungrouped = (group_id == 0)
+                    meta["groupId"] = group_id
+                elif existing.group_id == 0 and not existing.manual_ungrouped:
+                    assigned_gid, auto_meta = self._apply_auto_group_locked(course, exclude_task=existing)
+                    existing.group_id = assigned_gid
+                    meta = auto_meta
+                else:
+                    meta["groupId"] = existing.group_id
+
+                self.save_tasks()
+                if meta["autoGrouped"]:
+                    self.add_log("INFO", f"已更新任务: {course.name} ({course.display_id}) · {meta['notice']}")
+                elif meta["alreadySucceededSameCourse"]:
+                    self.add_log("WARNING", f"已更新任务: {course.name} ({course.display_id}) · {meta['notice']}")
+                else:
+                    self.add_log("INFO", f"已更新任务: {course.name} ({course.display_id}) 选课组={existing.group_id or '独立'}")
+                return existing, meta
+
+            if group_id is not None:
+                assigned_gid = group_id
+                manual_ungrouped = (assigned_gid == 0)
+                meta["groupId"] = assigned_gid
+            else:
+                assigned_gid, meta = self._apply_auto_group_locked(course)
+                manual_ungrouped = False
+
+            new_task = GrabTask(
+                course=course,
+                status=GrabStatus.WAITING,
+                group_id=assigned_gid,
+                manual_ungrouped=manual_ungrouped,
+            )
             self.tasks.append(new_task)
             self.save_tasks()
-            self.add_log("INFO", f"新增抢课目标: {course.name} ({course.display_id}) 备选组={group_id}")
-            return new_task
+            if meta["autoGrouped"]:
+                self.add_log("INFO", f"新增抢课目标: {course.name} ({course.display_id}) · {meta['notice']}")
+            elif meta["alreadySucceededSameCourse"]:
+                self.add_log("WARNING", f"新增抢课目标: {course.name} ({course.display_id}) · {meta['notice']}")
+            else:
+                self.add_log("INFO", f"新增抢课目标: {course.name} ({course.display_id}) 选课组={assigned_gid or '独立'}")
+            return new_task, meta
 
-    def requeue_task(self, kc_id: str) -> Optional[GrabTask]:
-        """将已取消或熔断的任务重新放回待抢队列，同时清零该课程连续失败计数"""
+    def add_task(self, course: CourseItem, group_id: Optional[int] = None) -> GrabTask:
+        task, _ = self.add_task_with_meta(course, group_id=group_id)
+        return task
+
+    def update_task_group(
+        self,
+        kc_id: str,
+        group_id: Optional[int] = None,
+        create_new: bool = False,
+    ) -> Tuple[bool, str, Optional[GrabTask], int]:
+        """调整指定任务的选课组（支持新建组、并入已有未结束组、或移出为独立抢课）"""
+        with self._lock:
+            task: Optional[GrabTask] = None
+            for t in self.tasks:
+                if t.kc_id == kc_id:
+                    task = t
+                    break
+            if task is None:
+                return False, "未找到该抢课任务", None, 404
+
+            if task.status == GrabStatus.SUCCESS:
+                return (
+                    False,
+                    "已抢中课程不可调整选课组；如需解锁该组，请移除已抢中记录或将其他课程移出该组",
+                    None,
+                    400,
+                )
+
+            if create_new:
+                target_gid = self._next_available_group_id_locked()
+            else:
+                if group_id is None:
+                    return False, "请指定目标选课组编号", None, 400
+                try:
+                    target_gid = int(group_id)
+                except (TypeError, ValueError):
+                    return False, "选课组编号必须为非负整数", None, 400
+                if target_gid < 0:
+                    return False, "选课组编号不能为负数", None, 400
+
+            if target_gid > 0 and self._is_group_completed_locked(target_gid):
+                return False, f"选课组 {target_gid} 已有课程抢中并已结束，无法加入该组", None, 400
+
+            old_gid = task.group_id
+            was_group_completed = task.group_completed
+            task.group_id = target_gid
+            task.manual_ungrouped = (target_gid == 0)
+
+            restored_waiting = False
+            if was_group_completed and target_gid != old_gid:
+                task.group_completed = False
+                task.auto_cancelled = False
+                task.error_category = ""
+                task.last_message = ""
+                task.status = GrabStatus.WAITING
+                self._consecutive_failures.pop(kc_id, None)
+                restored_waiting = True
+
+            task.updated_at = time.time()
+            self.save_tasks()
+
+            if create_new:
+                msg = f"已为《{task.course.name}》新建并移入选课组 {target_gid}"
+            elif target_gid == 0:
+                msg = f"已将《{task.course.name}》设为独立抢课"
+            else:
+                msg = f"已将《{task.course.name}》移入选课组 {target_gid}"
+
+            if restored_waiting:
+                msg += "，并恢复为待抢状态"
+
+            self.add_log("INFO", msg)
+            return True, msg, task, 200
+
+    def requeue_task_checked(self, kc_id: str) -> Tuple[bool, str, Optional[GrabTask], int]:
+        """将已取消或熔断的任务重新放回待抢队列（拦截已结束选课组）"""
         with self._lock:
             for t in self.tasks:
                 if t.kc_id == kc_id:
+                    if t.group_id > 0 and self._is_group_completed_locked(t.group_id):
+                        return (
+                            False,
+                            f"选课组 {t.group_id} 已有课程抢中并已结束，请先将本课移出该组再重新排队",
+                            None,
+                            400,
+                        )
                     t.status = GrabStatus.GRABBING if self.is_running else GrabStatus.WAITING
                     t.attempts = 0
                     t.error_category = ""
                     t.auto_cancelled = False
+                    t.group_completed = False
                     t.last_message = ""
                     t.updated_at = time.time()
                     self._consecutive_failures.pop(kc_id, None)
                     self.save_tasks()
-                    self.add_log("INFO", f"已将《{t.course.name}》({t.course.display_id}) 重新加入待抢队列")
-                    return t
-        return None
+                    msg = f"已将《{t.course.name}》({t.course.display_id}) 重新加入待抢队列"
+                    self.add_log("INFO", msg)
+                    return True, msg, t, 200
+        return False, "未找到该抢课任务", None, 404
+
+    def requeue_task(self, kc_id: str) -> Optional[GrabTask]:
+        """将已取消或熔断的任务重新放回待抢队列，同时清零该课程连续失败计数"""
+        ok, _, task, _ = self.requeue_task_checked(kc_id)
+        return task if ok else None
 
     def remove_task(self, kc_id: str) -> bool:
         with self._lock:
@@ -2299,21 +2594,36 @@ class CourseGrabberManager:
                 not stop_event.is_set()
                 and task.status == GrabStatus.GRABBING
                 and any(current is task for current in self.tasks)
+                and not (task.group_id > 0 and self._is_group_completed_locked(task.group_id))
             )
 
     def _cancel_group_peers(self, succeeded_task: GrabTask):
-        """互斥备选组联动: 同组任意一门成功抢到，同组其余任务立即自动取消"""
+        """互斥选课组联动: 同组任意一门成功抢到，同组其余 WAITING/GRABBING/FAILED 任务立即全部结束"""
         gid = succeeded_task.group_id
         if not gid or gid <= 0:
             return
         with self._lock:
+            changed = False
             for t in self.tasks:
                 if t is not succeeded_task and t.group_id == gid:
-                    if t.status in (GrabStatus.WAITING, GrabStatus.GRABBING):
+                    if t.status in (GrabStatus.WAITING, GrabStatus.GRABBING, GrabStatus.FAILED):
                         t.status = GrabStatus.CANCELLED
-                        t.last_message = f"同备选组({gid})课程《{succeeded_task.course.name}》已抢到，本任务自动取消"
+                        t.group_completed = True
+                        t.auto_cancelled = False
+                        t.error_category = ""
+                        t.last_message = (
+                            f"同选课组(组 {gid})课程《{succeeded_task.course.name}》"
+                            f"({succeeded_task.course.display_id})已抢中，本组已结束"
+                        )
                         t.updated_at = time.time()
-                        self.add_log("INFO", f"备选组 {gid} 联动: 《{t.course.name}》已自动取消")
+                        changed = True
+                        self.add_log(
+                            "INFO",
+                            f"🏁 选课组 {gid} 已完成（《{succeeded_task.course.name}》抢中），"
+                            f"同组《{t.course.name}》({t.course.display_id}) 已自动结束",
+                        )
+            if changed:
+                self.save_tasks()
 
     # ================== 后台抢课线程生命周期 ==================
 
@@ -2332,9 +2642,40 @@ class CourseGrabberManager:
             if not urp_client.is_logged_in:
                 return False, "教务系统尚未登录，请先登录账号"
 
-            pending_tasks = [t for t in self.tasks if t.status in (GrabStatus.WAITING, GrabStatus.FAILED)]
+            # 严格闭环保护：若某任务所属选课组已有 SUCCESS 任务，自动结束并跳过
+            completed_winners: Dict[int, GrabTask] = {}
+            for t in self.tasks:
+                if t.group_id > 0 and t.status == GrabStatus.SUCCESS and t.group_id not in completed_winners:
+                    completed_winners[t.group_id] = t
+
+            cleaned_completed = False
+            for t in self.tasks:
+                if t.group_id in completed_winners and t.status in (GrabStatus.WAITING, GrabStatus.FAILED):
+                    winner = completed_winners[t.group_id]
+                    t.status = GrabStatus.CANCELLED
+                    t.group_completed = True
+                    t.auto_cancelled = False
+                    t.error_category = ""
+                    t.last_message = (
+                        f"同选课组(组 {t.group_id})课程《{winner.course.name}》"
+                        f"({winner.course.display_id})已抢中，本组已结束"
+                    )
+                    t.updated_at = time.time()
+                    cleaned_completed = True
+                    self.add_log(
+                        "INFO",
+                        f"选课组 {t.group_id} 已结束，启动时自动跳过同组《{t.course.name}》({t.course.display_id})",
+                    )
+
+            pending_tasks = [
+                t for t in self.tasks
+                if t.status in (GrabStatus.WAITING, GrabStatus.FAILED)
+                and not (t.group_id > 0 and t.group_id in completed_winners)
+            ]
             if not pending_tasks:
-                return False, "队列中没有等待中的抢课任务，请先添加课程"
+                if cleaned_completed:
+                    self.save_tasks()
+                return False, "队列中没有可执行的待抢任务（无待抢课程或所属选课组均已完成）"
 
             # 将等待中的任务状态置为 GRABBING
             for t in pending_tasks:
@@ -2512,6 +2853,9 @@ class CourseGrabberManager:
                     f"🚀【准星击发】到达指定开抢时间 ({datetime.datetime.now().strftime('%H:%M:%S.%f')[:-3]})！并发唤醒所有待抢任务！",
                 )
 
+            consecutive_context_failures = 0
+            search_fail_counts: Dict[str, int] = {}
+
             while not run_stop_ev.is_set():
                 # 1. 过滤当前仍在进行中的任务
                 with self._lock:
@@ -2527,14 +2871,48 @@ class CourseGrabberManager:
                     token = select_ctx["token"]
                     if not student_id and select_ctx.get("student_id"):
                         student_id = select_ctx["student_id"]
+                    consecutive_context_failures = 0
                 except Exception as e:
-                    self.add_log("ERROR", f"拉取选课动态 Token 异常: {e}，尝试检测会话存活...")
                     if not urp_client.verify_session_alive():
-                        self.add_log("WARNING", "教务处会话已失效，正在尝试静默重新登录保活...")
+                        self.add_log("ERROR", f"拉取选课动态 Token 异常: {e}，检测到教务处会话已失效，正在尝试静默重新登录保活...")
                         ok = urp_client.keep_alive()
                         if not ok:
                             self.add_log("ERROR", "自动重登失败，抢课引擎暂停，请在面板重新登录")
                             break
+                    consecutive_context_failures += 1
+                    max_fail = max(1, int(self.config.max_failures))
+                    if consecutive_context_failures >= max_fail:
+                        with self._lock:
+                            now_ts = time.time()
+                            for t in self.tasks:
+                                if t.status == GrabStatus.GRABBING:
+                                    t.status = GrabStatus.FAILED
+                                    t.error_category = "CAPTCHA_OR_TOKEN"
+                                    t.auto_cancelled = False
+                                    t.last_message = (
+                                        f"连续 {consecutive_context_failures} 次无法获取选课动态 Token，"
+                                        f"已触发安全熔断停止（可能当前未开放选课或页面异常；最后原因：{e}）"
+                                    )
+                                    t.updated_at = now_ts
+                        self.save_tasks()
+                        self.add_log(
+                            "ERROR",
+                            f"⚠️ 连续 {consecutive_context_failures} 次无法获取选课动态 Token（已达 {max_fail} 次上限），"
+                            f"已触发全局安全熔断并自动停止抢课引擎（可能当前未处于选课开放期）",
+                        )
+                        break
+
+                    with self._lock:
+                        now_ts = time.time()
+                        for t in self.tasks:
+                            if t.status == GrabStatus.GRABBING:
+                                t.error_category = "CAPTCHA_OR_TOKEN"
+                                t.last_message = f"拉取选课动态 Token 失败 ({consecutive_context_failures}/{max_fail})：{e}"
+                                t.updated_at = now_ts
+                    self.add_log(
+                        "ERROR",
+                        f"拉取选课动态 Token 异常 ({consecutive_context_failures}/{max_fail}): {e}，会话仍有效，稍后重试...",
+                    )
                     _interruptible_wait(run_stop_ev, self.get_sleep_interval())
                     continue
 
@@ -2566,18 +2944,42 @@ class CourseGrabberManager:
                             keyword=search_kw,
                             phase=self.config.phase,
                             major_id=self.config.major_id,
+                            force_course_id=bool(course.course_id),
                         )
+                        search_fail_counts.pop(course.kc_id, None)
                     except Exception as e:
                         err_str = str(e)
-                        self.add_log("WARNING", f"检索课程《{course.name}》失败: {err_str}")
                         if any(k in err_str for k in ("会话已过期", "登录页", "401")):
-                            self.add_log("WARNING", "检测到选课会话已失效，尝试自动保活重连...")
+                            self.add_log("WARNING", f"检索课程《{course.name}》失败: {err_str}，尝试自动保活重连...")
                             try:
                                 if not urp_client.keep_alive():
                                     self.add_log("ERROR", "自动重连失败，抢课引擎暂停")
                                     return
                             except Exception:
                                 pass
+                        curr_search_fail = search_fail_counts.get(course.kc_id, 0) + 1
+                        search_fail_counts[course.kc_id] = curr_search_fail
+                        max_fail = max(1, int(self.config.max_failures))
+                        if curr_search_fail >= max_fail:
+                            with self._lock:
+                                if self._task_is_active(task, run_stop_ev):
+                                    task.status = GrabStatus.FAILED
+                                    task.error_category = "NETWORK_OR_TIMEOUT"
+                                    task.auto_cancelled = False
+                                    task.last_message = f"连续检索异常 {curr_search_fail} 次，已触发安全熔断停止（最后原因：{err_str}）"
+                                    task.updated_at = time.time()
+                            self.save_tasks()
+                            self.add_log(
+                                "ERROR",
+                                f"⚠️ 《{course.name}》连续检索异常达到 {max_fail} 次上限，自动熔断停止: {err_str}",
+                            )
+                        else:
+                            with self._lock:
+                                if self._task_is_active(task, run_stop_ev):
+                                    task.error_category = "NETWORK_OR_TIMEOUT"
+                                    task.last_message = f"检索异常 ({curr_search_fail}/{max_fail})：{err_str}"
+                                    task.updated_at = time.time()
+                            self.add_log("WARNING", f"检索课程《{course.name}》失败 ({curr_search_fail}/{max_fail}): {err_str}")
                         _interruptible_wait(run_stop_ev, self.get_sleep_interval())
                         continue
 
@@ -2601,7 +3003,7 @@ class CourseGrabberManager:
                         _interruptible_wait(run_stop_ev, self.get_sleep_interval())
                         continue
 
-                    # 更新最新余量与排课信息
+                    # 更新最新余量与排课信息，并快照当前预选/抽签模式开关
                     with self._lock:
                         if not self._task_is_active(task, run_stop_ev):
                             continue
@@ -2610,17 +3012,18 @@ class CourseGrabberManager:
                         if matched.schedules:
                             task.course.schedules = matched.schedules
                             task.course.schedule = matched.schedule or task.course.schedule
+                        ignore_seats_limit = bool(self.config.ignore_seats_limit)
 
-                    # 5. 余量判断（支持预选抽签负数余量与 ignore_seats_limit 模式）
-                    should_submit = (
-                        matched.seats_free > 0
-                        or matched.seats_free < 0
-                        or self.config.ignore_seats_limit
-                    )
+                    # 5. 余量判断：仅在课余量 > 0，或显式开启预选/抽签模式 (ignore_seats_limit) 时提交
+                    should_submit = matched.seats_free > 0 or ignore_seats_limit
                     if not should_submit:
                         with self._lock:
                             if self._task_is_active(task, run_stop_ev):
-                                task.last_message = "课余量为 0，继续等待名额释放"
+                                task.last_message = f"课余量为 {matched.seats_free}，继续等待名额释放"
+                        self.add_log(
+                            "DEBUG",
+                            f"《{course.name}》({course.display_id}) 当前课余量为 {matched.seats_free}，未开启预选/抽签模式，继续等待名额释放",
+                        )
                         _interruptible_wait(run_stop_ev, self.get_sleep_interval())
                         continue
 
@@ -2634,7 +3037,28 @@ class CourseGrabberManager:
                             if refreshed_ctx.get("referer"):
                                 active_referer = refreshed_ctx["referer"]
                         except Exception as tok_err:
-                            self.add_log("WARNING", f"刷新多任务提交 Token 失败: {tok_err}")
+                            max_fail = max(1, int(self.config.max_failures))
+                            with self._lock:
+                                curr_fail = self._consecutive_failures.get(course.kc_id, 0) + 1
+                                self._consecutive_failures[course.kc_id] = curr_fail
+                                tripped = curr_fail >= max_fail
+                                if self._task_is_active(task, run_stop_ev):
+                                    task.error_category = "CAPTCHA_OR_TOKEN"
+                                    task.updated_at = time.time()
+                                    if tripped:
+                                        task.status = GrabStatus.FAILED
+                                        task.auto_cancelled = False
+                                        task.last_message = f"连续失败 {curr_fail} 次，已触发安全熔断停止（刷新 Token 异常：{tok_err}）"
+                                    else:
+                                        task.last_message = f"刷新多任务提交 Token 失败 ({curr_fail}/{max_fail})：{tok_err}"
+                            if tripped:
+                                self.save_tasks()
+                                self.add_log(
+                                    "ERROR",
+                                    f"⚠️ 《{course.name}》刷新 Token 连续失败达到 {max_fail} 次上限，自动熔断停止: {tok_err}",
+                                )
+                            else:
+                                self.add_log("WARNING", f"刷新多任务提交 Token 失败 ({curr_fail}/{max_fail}): {tok_err}")
                             _interruptible_wait(run_stop_ev, self.get_sleep_interval())
                             continue
 

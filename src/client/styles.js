@@ -1808,4 +1808,73 @@ export const SCU_CSS_TEXT = `
   border-color: var(--scu-amber-border);
   color: var(--scu-amber-label);
 }
+
+/* 选课组别（多选一抢课）色板与行内胶囊选择器 */
+.scu-grab-task-row--grouped {
+  border-left: 3px solid var(--scu-group-color, var(--scu-accent));
+  padding-left: 11px;
+}
+
+.scu-group-tone-0 { --scu-group-color: #2563eb; }
+.scu-group-tone-1 { --scu-group-color: #7c3aed; }
+.scu-group-tone-2 { --scu-group-color: #0d9488; }
+.scu-group-tone-3 { --scu-group-color: #d97706; }
+.scu-group-tone-4 { --scu-group-color: #db2777; }
+.scu-group-tone-5 { --scu-group-color: #0284c7; }
+
+.scu-group-pill {
+  appearance: auto;
+  height: 21px;
+  padding: 0 6px;
+  border-radius: 999px;
+  corner-shape: round;
+  border: 1px solid var(--scu-border-strong);
+  background: var(--scu-surface-sub);
+  color: var(--scu-text-sub);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.2;
+  cursor: pointer;
+  max-width: 148px;
+  outline: none;
+  transition: border-color 0.14s ease, background 0.14s ease, opacity 0.14s ease;
+}
+
+.scu-group-pill:hover:not(:disabled) {
+  border-color: var(--scu-accent);
+  color: var(--scu-text);
+}
+
+.scu-group-pill:disabled {
+  cursor: not-allowed;
+  opacity: 0.72;
+}
+
+.scu-group-pill--0,
+.scu-group-pill--1,
+.scu-group-pill--2,
+.scu-group-pill--3,
+.scu-group-pill--4,
+.scu-group-pill--5 {
+  font-weight: 600;
+  color: var(--scu-group-pill-fg, var(--scu-accent));
+  background: color-mix(in srgb, var(--scu-group-pill-fg, var(--scu-accent)) 13%, transparent);
+  border-color: color-mix(in srgb, var(--scu-group-pill-fg, var(--scu-accent)) 36%, transparent);
+}
+
+.scu-group-pill--0 { --scu-group-pill-fg: #2563eb; }
+.scu-group-pill--1 { --scu-group-pill-fg: #7c3aed; }
+.scu-group-pill--2 { --scu-group-pill-fg: #0d9488; }
+.scu-group-pill--3 { --scu-group-pill-fg: #d97706; }
+.scu-group-pill--4 { --scu-group-pill-fg: #db2777; }
+.scu-group-pill--5 { --scu-group-pill-fg: #0284c7; }
+
+.scu-group-pill.is-locked {
+  opacity: 0.85;
+}
+
+.scu-group-pill option {
+  background: var(--scu-menu-bg);
+  color: var(--scu-text);
+}
 `

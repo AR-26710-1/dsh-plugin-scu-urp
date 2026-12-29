@@ -25,6 +25,11 @@ import {
   getCourseCampus,
   getCourseFullLocation,
 } from '../components/GrabSchedulePreview.jsx'
+import {
+  buildGroupSelectOptions,
+  getGroupToneIndex,
+  summarizeGrabGroups,
+} from '../grabGroups.js'
 
 const TASK_STATUS_META = {
   WAITING: { label: '待抢', badgeClass: 'scu-badge--blue' },
@@ -55,6 +60,9 @@ const LOG_LEVEL_COLOR = {
 
 function getTaskStatusMeta(task) {
   const key = String(task?.status || '').toUpperCase()
+  if (key === 'CANCELLED' && task?.groupCompleted) {
+    return { label: '同组已中', badgeClass: 'scu-badge--green' }
+  }
   if (key === 'CANCELLED' && task?.autoCancelled) {
     return { label: '已自动取消', badgeClass: 'scu-badge--red' }
   }
@@ -152,6 +160,7 @@ export function CourseGrabView({ onRequireLogin }) {
   const logContainerRef = useRef(null)
   const lastLogIdRef = useRef(0)
   const isRunningRef = useRef(false)
+  const showSettingsRef = useRef(false)
   const prevSuccessCountRef = useRef(0)
   const selectedReqSeqRef = useRef(0)
   const searchReqSeqRef = useRef(0)
@@ -162,6 +171,10 @@ export function CourseGrabView({ onRequireLogin }) {
   useEffect(() => {
     isRunningRef.current = isRunning
   }, [isRunning])
+
+  useEffect(() => {
+    showSettingsRef.current = showSettings
+  }, [showSettings])
 
   const fetchSelectedSchedule = useCallback(
     async (sourceOverride, phaseOverride, silent = false) => {
@@ -230,11 +243,13 @@ export function CourseGrabView({ onRequireLogin }) {
         } else {
           prevSuccessCountRef.current = nextSuccess
         }
-        if (sd.ignoreSeatsLimit !== undefined) {
-          setIgnoreSeatsLimit(Boolean(sd.ignoreSeatsLimit))
-        }
-        if (sd.majorId) {
-          setMajorId(String(sd.majorId))
+        if (!showSettingsRef.current) {
+          if (sd.ignoreSeatsLimit !== undefined) {
+            setIgnoreSeatsLimit(Boolean(sd.ignoreSeatsLimit))
+          }
+          if (sd.majorId) {
+            setMajorId(String(sd.majorId))
+          }
         }
         const scheduledActive = Boolean(sd.isWaiting || sd.isScheduledWaiting || sd.isScheduled || sd.hasScheduled)
         setIsScheduled(scheduledActive)
@@ -511,6 +526,7 @@ export function CourseGrabView({ onRequireLogin }) {
   }, [isScheduled, scheduledTime])
 
   const primaryCampus = useMemo(() => detectPrimaryCampus(selectedData?.courses), [selectedData])
+  const groupSummary = useMemo(() => summarizeGrabGroups(tasks), [tasks])
 
   // 预计算每条检索结果与已选课表的时间冲突情况
   const searchConflictMap = useMemo(() => {
@@ -582,17 +598,46 @@ export function CourseGrabView({ onRequireLogin }) {
           campus: course.campus || '',
           courseCategory: course.courseCategory || '',
           restriction: course.restriction || '',
-          groupId: 0,
           schedules: course.schedules || [],
           raw: course.raw || {},
         }),
       })
-      const d = await resp.json().catch(() => ({}))
+      const d = await safeReadJson(resp, {})
       if (!resp.ok) throw new Error(d.detail || d.message || '添加任务失败')
-      toast.success(d.message || '已加入抢课队列')
+      if (d.alreadySucceededSameCourse) {
+        toast.warning(d.notice || d.message || '同课程号课程已抢中，本次新课保持独立加入')
+      } else if (d.autoGrouped) {
+        toast.success(d.notice || d.message || '已自动归入选课组')
+      } else {
+        toast.success(d.message || '已加入抢课队列')
+      }
       await refreshQueueAndStatus()
     } catch (e) {
       toast.error(e.message || '添加任务失败')
+    }
+  }
+
+  const handleChangeTaskGroup = async (kcId, rawValue) => {
+    try {
+      const payload = rawValue === '__new__'
+        ? { createNew: true }
+        : { groupId: Number(rawValue) }
+      const resp = await apiFetch(`/api/grab/tasks/${encodeURIComponent(kcId)}/group`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      })
+      const d = await safeReadJson(resp, {})
+      if (!resp.ok) {
+        if (resp.status === 404 && String(d.detail || '').trim() === 'Not Found') {
+          throw new Error('本地后端服务尚未重启更新，请重启后端或重新打开应用后再试')
+        }
+        throw new Error(d.detail || d.message || '调整选课组失败')
+      }
+      toast.success(d.message || '选课组已更新')
+      await refreshQueueAndStatus()
+    } catch (e) {
+      toast.error(e.message || '调整选课组失败')
     }
   }
 
@@ -1039,9 +1084,15 @@ export function CourseGrabView({ onRequireLogin }) {
                                 余 {c.seatsFree}/{c.capacity}
                               </span>
                             ) : c.seatsFree < 0 ? (
-                              <span className="scu-badge scu-num scu-badge--amber" title="预选抽签超选池状态">
-                                超选抽签 ({c.seatsFree}/{c.capacity})
-                              </span>
+                              ignoreSeatsLimit ? (
+                                <span className="scu-badge scu-num scu-badge--amber" title="预选抽签超选池状态（已开启预选/抽签模式，将直接提交）">
+                                  超选抽签 ({c.seatsFree}/{c.capacity})
+                                </span>
+                              ) : (
+                                <span className="scu-badge scu-num scu-badge--amber" title="课余量为负：正式抢课模式不会自动提交，如需预选抽签请在频率参数中勾选“预选 / 抽签模式”">
+                                  余 {c.seatsFree}/{c.capacity}
+                                </span>
+                              )
                             ) : (
                               <span className="scu-badge scu-num scu-badge--amber">
                                 余 0/{c.capacity}
@@ -1123,9 +1174,17 @@ export function CourseGrabView({ onRequireLogin }) {
         {/* 目标抢课队列 */}
         <div className="scu-card scu-grab-panel scu-grab-bottom-panel">
           <div className="scu-grab-panel-head">
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               <span className="scu-section-title" style={{ margin: 0 }}>目标抢课队列</span>
               <span className="scu-badge scu-num">{tasks.length}</span>
+              {groupSummary.activeGroupCount > 0 && (
+                <span
+                  className="scu-badge scu-badge--blue scu-num"
+                  title="同选课组内任意一门抢中后，组内其余课程自动结束"
+                >
+                  {groupSummary.activeGroupCount} 个多选一组
+                </span>
+              )}
             </div>
             {tasks.length > 0 && (
               <button type="button" className="scu-btn scu-btn--ghost scu-btn--sm" onClick={handleClearTasks}>
@@ -1157,13 +1216,27 @@ export function CourseGrabView({ onRequireLogin }) {
                   const statusMeta = getTaskStatusMeta(t)
                   const catLabel = t.errorCategory ? ERROR_CATEGORY_LABELS[t.errorCategory] : ''
                   const canRequeue = t.status === 'CANCELLED' || t.status === 'FAILED'
+                  const gid = Number(t.groupId || 0)
+                  const groupInfo = gid > 0 ? groupSummary.groupMap.get(gid) : null
+                  const toneIdx = getGroupToneIndex(gid)
+                  const isGroupLocked = Boolean(groupInfo?.isCompleted)
+                  const isSelfSuccess = t.status === 'SUCCESS'
+                  const groupOptions = buildGroupSelectOptions(t, groupSummary)
+                  const requeueBlockedByGroup = canRequeue && isGroupLocked && !isSelfSuccess
                   const tCampus = getCourseCampus(t.course)
                   const tCampusMeta = getCampusBadgeMeta(tCampus, primaryCampus)
                   const tFullLoc = getCourseFullLocation(t.course)
+                  const groupSelectTitle = isSelfSuccess
+                    ? '已抢中课程不可修改选课组'
+                    : isGroupLocked
+                      ? `选课组 ${gid} 已有课程抢中并已结束；可将本课移出该组以恢复待抢`
+                      : gid > 0
+                        ? `选课组 ${gid}（多选一：同组任一门抢中其余自动结束）`
+                        : '点击切换选课组（同组多选一，任一门抢中其余自动结束）'
                   return (
                     <div
                       key={t.kcId}
-                      className="scu-list-row scu-grab-task-row"
+                      className={`scu-list-row scu-grab-task-row${gid > 0 ? ` scu-grab-task-row--grouped scu-group-tone-${toneIdx}` : ''}`}
                       onMouseEnter={() => t.course && setHoveredCourse(t.course)}
                       onMouseLeave={() => setHoveredCourse((prev) => (prev?.kcId === t.kcId ? null : prev))}
                     >
@@ -1194,6 +1267,20 @@ export function CourseGrabView({ onRequireLogin }) {
                             <span className="scu-num" style={{ fontSize: 11, color: 'var(--dsw-alias-label-secondary, var(--scu-text-sub))' }}>
                               {t.course?.displayId}
                             </span>
+                            <select
+                              className={`scu-group-pill scu-num${gid > 0 ? ` scu-group-pill--${toneIdx}` : ''}${isGroupLocked ? ' is-locked' : ''}`}
+                              value={String(gid)}
+                              disabled={isSelfSuccess}
+                              aria-label="选择选课组"
+                              title={groupSelectTitle}
+                              onChange={(e) => handleChangeTaskGroup(t.kcId, e.target.value)}
+                            >
+                              {groupOptions.map((opt) => (
+                                <option key={opt.value} value={opt.value} disabled={opt.disabled}>
+                                  {opt.label}
+                                </option>
+                              ))}
+                            </select>
                             {tCampusMeta && (
                               <span
                                 className={`scu-badge ${tCampusMeta.badgeClass}`}
@@ -1226,7 +1313,9 @@ export function CourseGrabView({ onRequireLogin }) {
                               fontSize: 11,
                               color: t.autoCancelled
                                 ? 'var(--dsw-alias-state-error-primary, var(--scu-red))'
-                                : 'var(--dsw-alias-label-secondary, var(--scu-text-sub))',
+                                : t.groupCompleted
+                                  ? 'var(--dsw-alias-state-success-primary, var(--scu-green))'
+                                  : 'var(--dsw-alias-label-secondary, var(--scu-text-sub))',
                               marginTop: 3,
                               lineHeight: 1.45,
                               wordBreak: 'break-word',
@@ -1243,7 +1332,12 @@ export function CourseGrabView({ onRequireLogin }) {
                             type="button"
                             className="scu-btn scu-btn--ghost scu-btn--sm"
                             style={{ padding: '4px 6px' }}
-                            title="重新放回待抢队列"
+                            disabled={requeueBlockedByGroup}
+                            title={
+                              requeueBlockedByGroup
+                                ? '所属选课组已有课程抢中，请先将该课移出该组后再重新排队'
+                                : '重新放回待抢队列'
+                            }
                             aria-label="重新排队"
                             onClick={() => handleRequeueTask(t.kcId)}
                           >
