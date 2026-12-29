@@ -17,7 +17,7 @@
 
 ### 形态一：独立 Windows 桌面客户端（推荐，开箱即用）
 
-1. 前往 [GitHub Releases](https://github.com/AR-26710-1/dsh-plugin-scu-urp/releases) 下载 `SCU-URP-Assistant_2.0.4_x64-setup.exe` 并安装。
+1. 前往 [GitHub Releases](https://github.com/AR-26710-1/dsh-plugin-scu-urp/releases) 下载 `SCU-URP-Assistant_2.0.5_x64-setup.exe` 并安装。
 2. 双击桌面 **「川大教务助手」** 启动，进入「设置」（快捷键 `8`）支持**微信扫码**或**统一身份认证学号密码**登录（凭据经 Windows DPAPI 加密存储在 `%APPDATA%\scu-urp\`）。
 3. **源码打包便携运行时与安装包**（开发者可选）：
    ```powershell
@@ -98,10 +98,10 @@
    - 插件激活后会自动在后台探测 `server/.venv` 或系统 Python 环境并异步拉起本地服务（`http://127.0.0.1:48080`），也支持通过环境变量 `SCU_PYTHON_BIN` 指定自定义 Python 可执行文件路径。
    - 如需手动启动或排查日志，可在项目根目录双击运行 `start.bat`（Windows）或执行 `python server/app.py`（运行日志位于 `server/data/daemon.log`）。
 
-### 🔄 DSH 老用户升级指南（v1.x / v2.0.x → v2.0.4）
+### 🔄 DSH 老用户升级指南（v1.x / v2.0.x → v2.0.5）
 
 1. **AI 一句话无痛升级**
-   - 本次 `v2.0.4` 新增按运行形态区分的更新交互（Tauri 桌面端接入签名应用内更新、DSH 端保留 AI 更新指令）与 DSH Format-1 插件市场索引自动部署，直接打开 DeepSeek Harness 发送以下提示词即可自动拉取更新并重装插件：
+   - 本次 `v2.0.5` 新增选课组别（多选一抢课）、同课程号自动归组与全路径失败安全熔断（涵盖持续无法获取选课动态 Token、检索异常与刷新 Token 异常），直接打开 DeepSeek Harness 发送以下提示词即可自动拉取更新并重装插件：
      ```text
      请帮我更新四川大学教务插件：进入插件本地仓库目录执行 git pull origin main，然后调用 plugin_manager 的 install_bundle 工具重新安装该插件目录并确认生效。
      ```

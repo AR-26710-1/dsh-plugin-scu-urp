@@ -278,7 +278,7 @@ function ScuWorkspace({ themeMode = 'auto', onCycleTheme }) {
             success: true,
             checked: true,
             hasUpdate: true,
-            currentVersion: du.currentVersion || d?.currentVersion || '2.0.4',
+            currentVersion: du.currentVersion || d?.currentVersion || '2.0.5',
             latestVersion: du.version,
             releaseName: `v${du.version}`,
             releaseNotes: du.body || '',

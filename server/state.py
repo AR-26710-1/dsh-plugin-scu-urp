@@ -29,7 +29,7 @@ from storage_utils import read_json_file_cached, write_json_atomic
 from urp_client import SCUUrpClient
 from wfw_client import wfw_client
 
-APP_VERSION = os.environ.get("SCU_APP_VERSION", "").strip().lstrip("vV") or "2.0.4"
+APP_VERSION = os.environ.get("SCU_APP_VERSION", "").strip().lstrip("vV") or "2.0.5"
 SERVER_START_TIME = time.time()
 
 # 优雅关停协作事件：供 SSE 长连接等监听并在关停时毫秒级退出
