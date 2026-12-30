@@ -391,22 +391,58 @@ export function apply(ctx, config) {
   }
 
   /**
-   * 尝试优雅停止不兼容的旧版后端进程并等待端口释放
+   * 尝试优雅停止后端进程并等待端口释放。
+   * 安全红线：绝不终止由 Tauri 桌面端托管的后端。
    */
-  async function tryRestartLegacyBackend() {
+  async function stopBackendGracefully(healthInfo = null, targetServerDir = serverDir) {
+    let info = healthInfo
+    if (!info) {
+      info = await getServiceHealthInfo()
+    }
+    if (info?.__conflict || (info?.service && info.service !== SERVICE_NAME)) {
+      return false
+    }
+    if (info?.hostMode === 'tauri') {
+      console.warn('[SCU-URP] 检测到端口由 Tauri 桌面端托管，跳过停止/重启操作')
+      return false
+    }
+
     try {
       await authFetch(`${getActiveServiceUrl()}/api/system/shutdown`, {
         method: 'POST',
         signal: AbortSignal.timeout(1500),
       }).catch(() => null)
     } catch (_) {}
-    for (let i = 0; i < 12; i++) {
-      await new Promise((r) => setTimeout(r, 200))
+
+    // 最长等待 4.5s（前 10 次 100ms 快速感知新版百毫秒退出，后 18 次 200ms 覆盖旧版 3.15s 看门狗窗口）
+    for (let i = 0; i < 28; i++) {
+      await new Promise((r) => setTimeout(r, i < 10 ? 100 : 200))
       if (!(await isServiceAlive())) {
         return true
       }
     }
+
+    // 超时兜底：仅在确认 PID 属于 python/pythonw 映像后发送 SIGTERM
+    const candidatePid = Number(info?.pid) || readPidFile(targetServerDir)
+    if (candidatePid && Number.isInteger(candidatePid) && candidatePid > 0 && isProcessPythonByPid(candidatePid)) {
+      try {
+        process.kill(candidatePid, 'SIGTERM')
+      } catch (_) {}
+      for (let i = 0; i < 10; i++) {
+        await new Promise((r) => setTimeout(r, 150))
+        if (!(await isServiceAlive())) {
+          return true
+        }
+      }
+    }
     return false
+  }
+
+  /**
+   * 尝试优雅停止不兼容的旧版后端进程并等待端口释放
+   */
+  async function tryRestartLegacyBackend() {
+    return await stopBackendGracefully()
   }
 
   /**
@@ -518,6 +554,40 @@ export function apply(ctx, config) {
     } catch (_) {
       return false
     }
+  }
+
+  function computeServerCodeFingerprint(targetServerDir) {
+    const files = []
+    for (const sub of ['', 'routers']) {
+      const dir = sub ? path.resolve(targetServerDir, sub) : targetServerDir
+      let entries = []
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true })
+      } catch (_) {
+        continue
+      }
+      for (const entry of entries) {
+        if (!entry.isFile()) continue
+        const name = entry.name
+        if (!name.endsWith('.py') || name.startsWith('test_')) continue
+        const rel = sub ? `${sub}/${name}` : name
+        files.push({ rel, fullPath: path.resolve(dir, name) })
+      }
+    }
+    if (files.length === 0) return ''
+    files.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0))
+    const hasher = crypto.createHash('sha256')
+    for (const item of files) {
+      let data
+      try {
+        data = fs.readFileSync(item.fullPath)
+      } catch (_) {
+        continue
+      }
+      hasher.update(Buffer.from(`${item.rel}\0`, 'utf-8'))
+      hasher.update(data)
+    }
+    return hasher.digest('hex').slice(0, 12)
   }
 
   function getLatestServerPyMtimeSec(serverDir) {
@@ -889,15 +959,17 @@ export function apply(ctx, config) {
           const fpMatch = !healthInfo.tokenFingerprint || !expectedFp || healthInfo.tokenFingerprint === expectedFp
           const authed = fpMatch && await isServiceAuthorized()
           if (authed) {
-            // 复用已有外部后端实例：绝不接管关闭权（spawnedByThisHost 保持原值）
-            const latestMtime = getLatestServerPyMtimeSec(serverDir)
-            if (
-              spawnedByThisHost
-              && typeof healthInfo.startedAt === 'number'
-              && latestMtime > healthInfo.startedAt + 1
-            ) {
-              console.log('[SCU-URP] 检测到后端代码已更新，自动平滑重启受管守护进程...')
-              const stopped = await tryRestartLegacyBackend()
+            const localFp = computeServerCodeFingerprint(serverDir)
+            const remoteFp = typeof healthInfo.codeFingerprint === 'string' ? healthInfo.codeFingerprint.trim() : ''
+            const isCodeStale = Boolean(
+              healthInfo.codeStale === true
+              || (remoteFp && localFp && remoteFp !== localFp)
+              || (!remoteFp && typeof healthInfo.startedAt === 'number' && getLatestServerPyMtimeSec(serverDir) > healthInfo.startedAt + 1)
+            )
+            // 解除 spawnedByThisHost 限制：重开 DSH 后遗留的旧版非 Tauri 后端只要代码过期即平滑替换
+            if (isCodeStale && healthInfo.hostMode !== 'tauri') {
+              console.log('[SCU-URP] 检测到后端代码已更新，自动平滑重启本地服务...')
+              const stopped = await stopBackendGracefully(healthInfo, serverDir)
               if (!stopped && await isServiceAlive()) {
                 return true
               }
@@ -931,6 +1003,7 @@ export function apply(ctx, config) {
           SCU_DATA_DIR: dataRootDir,
           SCU_HOST_MODE: 'dsh',
           SCU_PORT: parsedPort,
+          SCU_PARENT_PID: String(process.pid),
         })
 
         try {
@@ -958,6 +1031,64 @@ export function apply(ctx, config) {
       return false
     }
     return await waitForServiceReady(12000, expectedFp)
+  }
+
+  let restartBackendPromise = null
+
+  /**
+   * 受控平滑重启本地 Python 后端（单飞防连点并发，绝不终止 Tauri 托管后端）
+   */
+  async function restartManagedBackend() {
+    if (restartBackendPromise) return restartBackendPromise
+    restartBackendPromise = (async () => {
+      const healthInfo = await getServiceHealthInfo(getActiveServiceUrl(true))
+      if (healthInfo?.__conflict) {
+        return {
+          success: false,
+          statusCode: 409,
+          error: `端口已被非 ${SERVICE_NAME} 服务占用，无法重启`,
+        }
+      }
+      if (healthInfo?.hostMode === 'tauri') {
+        return {
+          success: false,
+          statusCode: 409,
+          error: '当前本地后端由 Tauri 桌面端托管，请在桌面端设置页执行重启',
+        }
+      }
+
+      const previousPid = Number(healthInfo?.pid) || readPidFile(serverDir) || null
+      if (healthInfo) {
+        const stopped = await stopBackendGracefully(healthInfo, serverDir)
+        if (!stopped && await isServiceAlive()) {
+          return {
+            success: false,
+            statusCode: 503,
+            error: '旧后端未能及时退出释放端口，请稍后重试或运行 npm run restart:server',
+          }
+        }
+      }
+
+      const ready = await ensureBackendRunning(true)
+      if (!ready) {
+        return {
+          success: false,
+          statusCode: 503,
+          error: '后端重启后未能在预期时间内就绪，请检查 daemon.log',
+        }
+      }
+
+      const freshHealth = await getServiceHealthInfo(getActiveServiceUrl(true))
+      return {
+        success: true,
+        previousPid,
+        pid: Number(freshHealth?.pid) || managedBackendPid || null,
+        health: freshHealth || null,
+      }
+    })().finally(() => {
+      restartBackendPromise = null
+    })
+    return restartBackendPromise
   }
 
   function shutdownManagedBackend() {
@@ -1137,7 +1268,7 @@ export function apply(ctx, config) {
       return cors
     }
 
-    const handleClientTokenRequest = async (req, res) => {
+    const createResponseHelpers = (req, res) => {
       const originHeader = String(getHeader(req, 'origin') || '').trim()
       const corsHeaders = buildCorsHeaders(originHeader)
 
@@ -1170,25 +1301,29 @@ export function apply(ctx, config) {
         return body
       }
 
+      return { originHeader, sendEmpty, sendJson }
+    }
+
+    const authorizeHostProxyRequest = async (req, originHeader, sendEmpty, sendJson, purposeText) => {
       const method = String(req?.method || 'POST').toUpperCase()
       if (method === 'OPTIONS') {
         if (!originHeader || originHeader.toLowerCase() === 'null' || !TRUSTED_CLIENT_ORIGIN_RE.test(originHeader)) {
-          return sendEmpty(403)
+          return { done: true, response: sendEmpty(403) }
         }
-        return sendEmpty(204)
+        return { done: true, response: sendEmpty(204) }
       }
       if (method !== 'POST') {
-        return sendJson(405, { success: false, error: 'Method Not Allowed' })
+        return { done: true, response: sendJson(405, { success: false, error: 'Method Not Allowed' }) }
       }
 
       // 优先校验插件标识头与 DSH Host 经 webserver/index-inject 注入的高熵握手密钥
       const pluginHeader = String(getHeader(req, 'x-dsh-plugin') || '').trim()
       if (pluginHeader !== 'dsh-plugin-scu-urp') {
-        return sendJson(403, { success: false, error: 'Forbidden: 缺少受信插件标识头' })
+        return { done: true, response: sendJson(403, { success: false, error: 'Forbidden: 缺少受信插件标识头' }) }
       }
       const providedSecret = String(getHeader(req, 'x-scu-host-secret') || '').trim()
       if (!verifyHostProxySecret(providedSecret)) {
-        return sendJson(403, { success: false, error: 'Forbidden: 缺少或无效的宿主握手凭证' })
+        return { done: true, response: sendJson(403, { success: false, error: 'Forbidden: 缺少或无效的宿主握手凭证' }) }
       }
 
       const payload = await readJsonBody(req)
@@ -1197,24 +1332,45 @@ export function apply(ctx, config) {
       let resolvedOrigin = ''
       if (originHeader) {
         if (originHeader.toLowerCase() === 'null' || !TRUSTED_CLIENT_ORIGIN_RE.test(originHeader)) {
-          return sendJson(403, { success: false, error: 'Forbidden: 仅允许受信客户端浏览器来源申请会话令牌' })
+          return { done: true, response: sendJson(403, { success: false, error: `Forbidden: 仅允许受信客户端浏览器来源${purposeText}` }) }
         }
         resolvedOrigin = originHeader
       } else {
         const bodyOrigin = String(payload?.origin || '').trim()
         if (!bodyOrigin || bodyOrigin.toLowerCase() === 'null' || !TRUSTED_CLIENT_ORIGIN_RE.test(bodyOrigin)) {
-          return sendJson(403, { success: false, error: 'Forbidden: 仅允许受信客户端浏览器来源申请会话令牌' })
+          return { done: true, response: sendJson(403, { success: false, error: `Forbidden: 仅允许受信客户端浏览器来源${purposeText}` }) }
         }
         resolvedOrigin = bodyOrigin
       }
 
-      const clientId = String(getHeader(req, 'x-client-id') || payload?.clientId || '').trim()
+      return { done: false, payload, resolvedOrigin }
+    }
+
+    const handleClientTokenRequest = async (req, res) => {
+      const { originHeader, sendEmpty, sendJson } = createResponseHelpers(req, res)
+      const authRes = await authorizeHostProxyRequest(req, originHeader, sendEmpty, sendJson, '申请会话令牌')
+      if (authRes.done) return authRes.response
+
+      const clientId = String(getHeader(req, 'x-client-id') || authRes.payload?.clientId || '').trim()
       const issued = await issueBoundClientToken({
         clientId,
-        origin: resolvedOrigin,
-        ttlSeconds: payload?.ttlSeconds,
+        origin: authRes.resolvedOrigin,
+        ttlSeconds: authRes.payload?.ttlSeconds,
       })
       return sendJson(issued.success ? 200 : 503, issued)
+    }
+
+    const handleRestartBackendRequest = async (req, res) => {
+      const { originHeader, sendEmpty, sendJson } = createResponseHelpers(req, res)
+      const authRes = await authorizeHostProxyRequest(req, originHeader, sendEmpty, sendJson, '重启本地服务')
+      if (authRes.done) return authRes.response
+
+      const result = await restartManagedBackend()
+      if (result.success) {
+        return sendJson(200, result)
+      }
+      const status = result.statusCode || 503
+      return sendJson(status, { success: false, error: result.error || '重启本地后端失败' })
     }
 
     // 0a. 注册 DSH 原生 index 注入：将宿主代理路径、端点与运行期握手密钥注入受信页面
@@ -1234,6 +1390,8 @@ export function apply(ctx, config) {
             value: {
               path: '/api/scu-urp/client-token',
               endpoint: hostOrigin ? `${hostOrigin}/api/scu-urp/client-token` : '/api/scu-urp/client-token',
+              restartPath: '/api/scu-urp/restart-backend',
+              restartEndpoint: hostOrigin ? `${hostOrigin}/api/scu-urp/restart-backend` : '/api/scu-urp/restart-backend',
               secret: hostProxySecret,
             },
           })
@@ -1241,10 +1399,17 @@ export function apply(ctx, config) {
       })
     }
 
-    // 0b. 使用 DSH 官方 exact 路由签名注册受控客户端令牌签发端点（auth: 'anonymous' 兼容 v0.3+ WebServer 准入策略，内部由 256-bit secret 鉴权）
+    // 0b. 使用 DSH 官方 exact 路由签名注册受控重启与客户端令牌签发端点（auth: 'anonymous' 兼容 v0.3+ WebServer 准入策略，内部由 256-bit secret 鉴权）
+    // 注意：先注册 restart-backend 再注册 client-token，兼容仅记录最后一次 register() 的历史单测
     try {
       const registerRoute = ctx.webServer?.register
       if (typeof registerRoute === 'function') {
+        ctx.effect(() => registerRoute.call(ctx.webServer, {
+          kind: 'exact',
+          path: '/api/scu-urp/restart-backend',
+          auth: 'anonymous',
+          handler: handleRestartBackendRequest,
+        }))
         ctx.effect(() => registerRoute.call(ctx.webServer, {
           kind: 'exact',
           path: '/api/scu-urp/client-token',
@@ -1253,7 +1418,7 @@ export function apply(ctx, config) {
         }))
       }
     } catch (e) {
-      console.warn('[SCU-URP] 注册 Host WebServer 令牌端点失败:', e?.message || e)
+      console.warn('[SCU-URP] 注册 Host WebServer 令牌/重启端点失败:', e?.message || e)
     }
   })
 

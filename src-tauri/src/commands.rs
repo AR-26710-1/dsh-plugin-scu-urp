@@ -8,6 +8,7 @@ use tauri::{AppHandle, State};
 
 use crate::backend::{
     find_repo_root, normalize_windows_path, BackendManager, ClientTokenResponse, DiscoveryContext,
+    RestartBackendResponse,
 };
 use crate::updater::{
     open_https_url_in_browser, AppQuittingFlag, DesktopUpdateProgress, DesktopUpdaterCheckResult,
@@ -216,6 +217,13 @@ pub async fn install_desktop_update(
     quitting: State<'_, AppQuittingFlag>,
 ) -> Result<(), String> {
     updater.download_and_install(&app, &backend, &quitting).await
+}
+
+#[tauri::command]
+pub async fn restart_backend(
+    backend: State<'_, Arc<BackendManager>>,
+) -> Result<RestartBackendResponse, String> {
+    backend.restart().await
 }
 
 #[tauri::command]

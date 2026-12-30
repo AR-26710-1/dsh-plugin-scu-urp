@@ -255,3 +255,68 @@ test('safeReadJson 容错处理 HTML 502/空响应/非法 JSON 及冷启动 auth
   assert.equal(tok, 'cli_from_grant')
   assert.equal(globalThis.window.__SCU_URP_BOOTSTRAP_GRANT__, undefined)
 })
+
+test('canRestartBackend / restartBackend 支持 DSH Host 代理信道与 Tauri IPC 并清空旧令牌缓存', async () => {
+  // 1. DSH Host 代理信道
+  const captured = []
+  const { api: dshApi } = await loadFreshApiModule({
+    hostAuth: {
+      path: '/api/scu-urp/client-token',
+      endpoint: 'http://127.0.0.1:3080/api/scu-urp/client-token',
+      restartPath: '/api/scu-urp/restart-backend',
+      restartEndpoint: 'http://127.0.0.1:3080/api/scu-urp/restart-backend',
+      secret: 'host_sec_restart_123',
+    },
+    fetchImpl: async (url, init) => {
+      captured.push({ url: String(url), headers: init?.headers || {}, body: init?.body || '' })
+      if (String(url).includes('/api/scu-urp/client-token')) {
+        return new Response(JSON.stringify({ success: true, token: `cli_tok_${captured.length}`, expiresIn: 1800 }), {
+          status: 200,
+        })
+      }
+      if (String(url).includes('/api/scu-urp/restart-backend')) {
+        return new Response(JSON.stringify({ success: true, previousPid: 111, pid: 222 }), {
+          status: 200,
+        })
+      }
+      return new Response('{}', { status: 200 })
+    },
+  })
+
+  assert.equal(dshApi.canRestartBackend(), true)
+  const tokBefore = await dshApi.getAuthToken(false)
+  assert.equal(tokBefore, 'cli_tok_1')
+
+  const resDsh = await dshApi.restartBackend()
+  assert.equal(resDsh.success, true)
+  assert.equal(resDsh.pid, 222)
+  const restartReq = captured.find((c) => c.url.includes('/api/scu-urp/restart-backend'))
+  assert.ok(restartReq)
+  assert.equal(restartReq.headers['X-SCU-Host-Secret'], 'host_sec_restart_123')
+  assert.equal(restartReq.headers['X-DSH-Plugin'], 'dsh-plugin-scu-urp')
+
+  // 重启后旧 cli_* 缓存应被清空，重新申请会再次命中 client-token 接口
+  const tokAfter = await dshApi.getAuthToken(false)
+  assert.equal(tokAfter, 'cli_tok_3')
+
+  // 2. Tauri IPC 模式
+  const { api: tauriApi, win: tauriWin } = await loadFreshApiModule({})
+  const tauriCalls = []
+  tauriWin.__TAURI_INTERNALS__ = {
+    async invoke(cmd) {
+      tauriCalls.push(cmd)
+      if (cmd === 'restart_backend') {
+        return { success: true, serviceUrl: 'http://127.0.0.1:48081', pid: 333, codeStale: false }
+      }
+      if (cmd === 'get_backend_config') {
+        return { serviceUrl: 'http://127.0.0.1:48081', mode: 'tauri' }
+      }
+      return null
+    },
+  }
+  assert.equal(tauriApi.canRestartBackend(), true)
+  const resTauri = await tauriApi.restartBackend()
+  assert.equal(resTauri.success, true)
+  assert.equal(resTauri.pid, 333)
+  assert.deepEqual(tauriCalls, ['restart_backend', 'get_backend_config'])
+})

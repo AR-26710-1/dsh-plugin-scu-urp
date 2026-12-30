@@ -35,6 +35,34 @@ SERVER_START_TIME = time.time()
 # 优雅关停协作事件：供 SSE 长连接等监听并在关停时毫秒级退出
 shutdown_event = threading.Event()
 
+# 受控 Uvicorn Server 实例引用：支持在无控制台 pythonw.exe 下毫秒级触发优雅退出
+_uvicorn_server_lock = threading.Lock()
+_uvicorn_server: Any = None
+
+
+def register_uvicorn_server(server: Any) -> None:
+    """注册当前进程运行的 uvicorn.Server 实例，供优雅关停直接置位 should_exit"""
+    global _uvicorn_server
+    with _uvicorn_server_lock:
+        _uvicorn_server = server
+
+
+def request_graceful_shutdown(reason: str = "") -> bool:
+    """
+    触发服务协作式优雅关停：
+    - 置位 shutdown_event（通知 SSE / 心跳 / 看门狗立即停止）
+    - 若已注册 uvicorn.Server，则直接设置 should_exit = True 并返回 True
+    """
+    shutdown_event.set()
+    with _uvicorn_server_lock:
+        srv = _uvicorn_server
+    if srv is not None:
+        if reason:
+            print(f"[SCU-URP] 收到优雅关闭请求 (reason={reason})，通知 Uvicorn 退出...")
+        srv.should_exit = True
+        return True
+    return False
+
 # Single-Flight 统一认证与会话状态切换锁（防并发登录雪崩触发竹云 IDaaS 锁定风控）
 auth_lock = threading.RLock()
 

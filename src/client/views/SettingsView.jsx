@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react'
 import {
   apiFetch,
+  canRestartBackend,
   checkDesktopUpdate,
   getDesktopUpdateProgress,
   getMcpConfig,
@@ -9,6 +10,7 @@ import {
   isTauriRuntime,
   openExternalUrl,
   resolveDesktopDownloadUrl,
+  restartBackend,
   safeReadJson,
 } from '../api.js'
 import {
@@ -168,6 +170,7 @@ export function SettingsView({
   const [savedCreds, setSavedCreds] = useState(null)
   const [fallbackStatus, setFallbackStatus] = useState(null)
   const [probing, setProbing] = useState(false)
+  const [restartingBackend, setRestartingBackend] = useState(false)
 
   const [qrCodeData, setQrCodeData] = useState(null)
   const [qrLoading, setQrLoading] = useState(false)
@@ -653,6 +656,40 @@ export function SettingsView({
       setProbing(false)
     }
   }
+
+  const handleRestartBackend = async () => {
+    if (restartingBackend) return
+    setRestartingBackend(true)
+    try {
+      const res = await restartBackend()
+      if (!res?.success) {
+        toast.error(res?.error || '重启本地服务失败')
+        return
+      }
+      await Promise.all([Promise.resolve(onRefreshStatus?.()), refreshLocalStatus()])
+      const nextPid = res?.pid || res?.health?.pid || '--'
+      toast.success(`本地服务已重启至最新代码 (PID ${nextPid})`)
+    } catch (err) {
+      toast.error(err?.message || '重启本地服务失败')
+    } finally {
+      setRestartingBackend(false)
+    }
+  }
+
+  const hostModeLabel =
+    serviceHealth?.hostMode === 'dsh'
+      ? 'DSH 托管'
+      : serviceHealth?.hostMode === 'tauri'
+        ? 'Tauri 托管'
+        : serviceHealth?.hostMode
+          ? '独立运行'
+          : ''
+  const isCodeStale = Boolean(serviceHealth?.codeStale)
+  const codeFpShort =
+    typeof serviceHealth?.codeFingerprint === 'string' && serviceHealth.codeFingerprint.trim()
+      ? serviceHealth.codeFingerprint.trim().slice(0, 7)
+      : ''
+  const restartSupported = canRestartBackend()
 
   // 动态解析教务 URP、宿舍电费与统一微服务的真实连接态
   const authType = effectiveStatus?.authType || savedCreds?.authType || ''
@@ -1458,7 +1495,7 @@ export function SettingsView({
           gap: 10,
         }}
       >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, color: 'var(--scu-text-sub)' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 12, color: 'var(--scu-text-sub)' }}>
           <span className={`scu-dot ${serviceHealth ? 'is-online' : ''}`} />
           <span style={{ fontWeight: 600, color: 'var(--scu-text)' }}>本地服务引擎</span>
           <span className="scu-num">
@@ -1466,10 +1503,37 @@ export function SettingsView({
               ? `在线 · PID ${serviceHealth.pid || '--'} · 运行 ${Math.round(serviceHealth.uptimeSeconds || 0)}s`
               : '未连接'}
           </span>
+          {serviceHealth && hostModeLabel && (
+            <span className="scu-badge">{hostModeLabel}</span>
+          )}
+          {serviceHealth && isCodeStale ? (
+            <span className="scu-badge scu-badge--amber">代码已更新，需重启生效</span>
+          ) : serviceHealth && codeFpShort ? (
+            <span className="scu-badge scu-badge--green scu-mono">代码最新 · {codeFpShort}</span>
+          ) : null}
         </div>
-        <button type="button" className="scu-btn scu-btn--sm" onClick={handleProbeStatus} disabled={probing}>
-          <RefreshIcon size={12} className={probing ? 'scu-spin' : ''} /> 探测连接
-        </button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          {restartSupported && (
+            <button
+              type="button"
+              className={`scu-btn scu-btn--sm ${isCodeStale ? 'scu-btn--primary' : ''}`}
+              onClick={handleRestartBackend}
+              disabled={restartingBackend || probing}
+              title={isCodeStale ? '检测到后端源码已更新，点击立即平滑重启生效' : '平滑重启本地 Python 后端服务'}
+            >
+              <RefreshIcon size={12} className={restartingBackend ? 'scu-spin' : ''} />
+              {restartingBackend ? '重启中...' : '重启后端'}
+            </button>
+          )}
+          <button
+            type="button"
+            className="scu-btn scu-btn--sm"
+            onClick={handleProbeStatus}
+            disabled={probing || restartingBackend}
+          >
+            <RefreshIcon size={12} className={probing ? 'scu-spin' : ''} /> 探测连接
+          </button>
+        </div>
       </div>
     </div>
   )

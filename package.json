@@ -63,6 +63,8 @@
     "watch:web": "node scripts/build-web.mjs --watch",
     "build:market-index": "node scripts/generate-market-index.mjs",
     "test:client": "node tests/client/run-client-tests.mjs",
+    "reload": "node scripts/reload.mjs",
+    "restart:server": "node scripts/restart-server.mjs",
     "start:server": "python server/app.py"
   },
   "license": "MIT",

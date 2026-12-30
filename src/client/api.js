@@ -232,9 +232,16 @@ function consumeHostAuthConfig() {
     const endpointVal = raw && typeof raw.endpoint === 'string' ? raw.endpoint.trim() : ''
     const secretVal = raw && typeof raw.secret === 'string' ? raw.secret.trim() : ''
     if (secretVal && (pathVal || endpointVal)) {
+      const rawRestartPath = raw && typeof raw.restartPath === 'string' ? raw.restartPath.trim() : ''
+      const rawRestartEndpoint = raw && typeof raw.restartEndpoint === 'string' ? raw.restartEndpoint.trim() : ''
+      const derivedRestartEndpoint = endpointVal.includes('/client-token')
+        ? endpointVal.replace('/client-token', '/restart-backend')
+        : ''
       cachedHostAuth = {
         path: pathVal || '/api/scu-urp/client-token',
         endpoint: endpointVal || pathVal,
+        restartPath: rawRestartPath || '/api/scu-urp/restart-backend',
+        restartEndpoint: rawRestartEndpoint || derivedRestartEndpoint || (rawRestartPath || '/api/scu-urp/restart-backend'),
         secret: secretVal,
       }
       try {
@@ -244,6 +251,84 @@ function consumeHostAuthConfig() {
     }
   } catch {}
   return null
+}
+
+/**
+ * 当前运行环境是否支持从 UI 直接重启本地后端（Tauri 桌面端 IPC 或 DSH Host 受控代理）
+ */
+export function canRestartBackend() {
+  return isTauriRuntime() || Boolean(consumeHostAuthConfig())
+}
+
+/**
+ * 经由受信任宿主渠道（Tauri IPC 或 DSH Host 代理）平滑重启本地 Python 后端
+ */
+export async function restartBackend() {
+  if (isTauriRuntime()) {
+    try {
+      const res = await invokeTauri('restart_backend')
+      clearAuthTokenCache()
+      await initBackendConfig(true).catch(() => null)
+      return { success: true, ...(res && typeof res === 'object' ? res : {}) }
+    } catch (e) {
+      return { success: false, error: e?.message || String(e || '重启本地服务失败') }
+    }
+  }
+
+  const hostAuth = consumeHostAuthConfig()
+  if (!hostAuth) {
+    return {
+      success: false,
+      error: '当前运行模式不支持页面内重启，请在终端运行 npm run restart:server',
+    }
+  }
+
+  const clientId = getClientId()
+  const origin = getCurrentOrigin()
+  const targets = []
+  if (hostAuth.restartPath && hostAuth.restartPath.startsWith('/') && origin) {
+    targets.push({ url: hostAuth.restartPath, sameOrigin: true })
+  }
+  if (hostAuth.restartEndpoint && !targets.some((t) => t.url === hostAuth.restartEndpoint)) {
+    targets.push({ url: hostAuth.restartEndpoint, sameOrigin: false })
+  }
+
+  let lastError = '重启本地服务失败'
+  for (const target of targets) {
+    const { signal, cleanup } = createTimeoutController(20000, null)
+    try {
+      const fetchInit = {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-DSH-Plugin': 'dsh-plugin-scu-urp',
+          'X-Client-Id': clientId,
+          'X-SCU-Host-Secret': hostAuth.secret,
+        },
+        body: JSON.stringify({ clientId, origin }),
+        signal,
+      }
+      if (target.sameOrigin) {
+        fetchInit.credentials = 'same-origin'
+      }
+      const res = await window.fetch(target.url, fetchInit)
+      const data = await safeReadJson(res, {})
+      if (res.ok && data?.success !== false) {
+        clearAuthTokenCache()
+        return { success: true, ...data }
+      }
+      lastError = data?.error || data?.detail || `重启失败 (HTTP ${res.status})`
+      // 明确的业务拒绝（如 403/409）直接返回，不盲目回退
+      if (res.status === 403 || res.status === 409) {
+        return { success: false, status: res.status, error: lastError }
+      }
+    } catch (e) {
+      lastError = e?.message || String(e || '重启请求失败')
+    } finally {
+      cleanup()
+    }
+  }
+  return { success: false, error: lastError }
 }
 
 function consumeBootstrapGrant() {

@@ -57,6 +57,7 @@ pub fn run() {
             commands::check_desktop_update,
             commands::get_desktop_update_progress,
             commands::install_desktop_update,
+            commands::restart_backend,
             commands::open_external_url,
         ])
         .setup(move |app| {

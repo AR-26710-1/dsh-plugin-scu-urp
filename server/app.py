@@ -38,6 +38,7 @@ except ImportError as exc:
     sys.exit(1)
 
 import auth_security
+import code_fingerprint
 import state
 from auth_hub import AuthAccountLockedError, AuthInvalidCredentialsError, AuthUpstreamError
 from auth_security import SecurityAuthMiddleware, TRUSTED_ORIGIN_REGEX
@@ -135,6 +136,106 @@ async def _heartbeat_loop():
                 print(f"[Heartbeat] 后台保活异常 (累计 {_heartbeat_error_count} 次): {sanitize_sensitive_text(exc)}")
 
 
+def get_parent_pid() -> Optional[int]:
+    """解析受信任宿主注入的 SCU_PARENT_PID（仅接受不同于自身 PID 的正整数）"""
+    raw = os.environ.get("SCU_PARENT_PID", "").strip()
+    if not raw:
+        return None
+    try:
+        pid = int(raw)
+    except ValueError:
+        return None
+    if pid <= 0 or pid == os.getpid():
+        return None
+    return pid
+
+
+def _schedule_exit_watchdog(delay_sec: float = 3.0) -> None:
+    """极端阻塞兜底：若优雅关停超时仍未退出进程，则强制退出释放端口"""
+    def _watchdog():
+        time.sleep(delay_sec)
+        os._exit(0)
+
+    threading.Thread(target=_watchdog, daemon=True, name="scu-exit-watchdog").start()
+
+
+def _trigger_parent_exit_shutdown(parent_pid: int) -> None:
+    print(f"[SCU-URP] 检测到父宿主进程 (PID {parent_pid}) 已退出，开始优雅关闭后端...")
+    has_server = state.request_graceful_shutdown("parent_exited")
+    if not has_server:
+        try:
+            signal.raise_signal(signal.SIGINT)
+        except Exception:
+            pass
+    _schedule_exit_watchdog(3.0)
+
+
+def _start_parent_watchdog(parent_pid: int) -> threading.Thread:
+    """
+    后台守护线程监听父宿主进程存活态：
+    - Windows: 使用内核句柄 OpenProcess(SYNCHRONIZE) + WaitForSingleObject，零轮询开销且免疫 PID 复用
+    - POSIX: 每 0.5s 检测 os.kill(parent_pid, 0)
+    """
+    def _watch_loop():
+        if os.name == "nt":
+            import ctypes
+
+            SYNCHRONIZE = 0x00100000
+            WAIT_OBJECT_0 = 0x00000000
+            WAIT_TIMEOUT = 0x00000102
+            ERROR_ACCESS_DENIED = 5
+            ERROR_INVALID_PARAMETER = 87
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+            kernel32.WaitForSingleObject.restype = ctypes.c_ulong
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.CloseHandle.restype = ctypes.c_int
+
+            handle = kernel32.OpenProcess(SYNCHRONIZE, False, parent_pid)
+            if not handle:
+                err = ctypes.get_last_error()
+                if err == ERROR_INVALID_PARAMETER:
+                    if not state.shutdown_event.is_set():
+                        _trigger_parent_exit_shutdown(parent_pid)
+                elif err == ERROR_ACCESS_DENIED:
+                    print(f"[SCU-URP] 无权监听父进程句柄 (PID {parent_pid}, err=5)，跳过看门狗以免误退")
+                else:
+                    print(f"[SCU-URP] 打开父进程句柄失败 (PID {parent_pid}, err={err})，跳过看门狗")
+                return
+
+            try:
+                while not state.shutdown_event.is_set():
+                    rc = kernel32.WaitForSingleObject(handle, 500)
+                    if rc == WAIT_OBJECT_0:
+                        if not state.shutdown_event.is_set():
+                            _trigger_parent_exit_shutdown(parent_pid)
+                        return
+                    if rc != WAIT_TIMEOUT:
+                        return
+            finally:
+                kernel32.CloseHandle(handle)
+        else:
+            while not state.shutdown_event.is_set():
+                time.sleep(0.5)
+                if state.shutdown_event.is_set():
+                    return
+                try:
+                    os.kill(parent_pid, 0)
+                except ProcessLookupError:
+                    if not state.shutdown_event.is_set():
+                        _trigger_parent_exit_shutdown(parent_pid)
+                    return
+                except PermissionError:
+                    continue
+
+    t = threading.Thread(target=_watch_loop, daemon=True, name="scu-parent-watchdog")
+    t.start()
+    return t
+
+
 def _write_runtime_files() -> tuple[Optional[str], Optional[str]]:
     pid_path: Optional[str] = None
     runtime_path: Optional[str] = None
@@ -151,6 +252,8 @@ def _write_runtime_files() -> tuple[Optional[str], Optional[str]]:
             "port": port,
             "pid": os.getpid(),
             "hostMode": os.environ.get("SCU_HOST_MODE", "standalone"),
+            "parentPid": get_parent_pid(),
+            "codeFingerprint": code_fingerprint.STARTUP_CODE_FINGERPRINT,
             "startedAt": state.SERVER_START_TIME,
         }
         runtime_path = str(get_data_root() / "runtime.json")
@@ -200,6 +303,9 @@ async def lifespan(_app: FastAPI):
     state.restore_credentials_memory_only()
 
     pid_path, runtime_path = _write_runtime_files()
+    parent_pid = get_parent_pid()
+    if parent_pid is not None:
+        _start_parent_watchdog(parent_pid)
     # 阶段 2：后台异步探活恢复的 Cookie 会话，不阻塞端口监听
     warmup_task = asyncio.create_task(asyncio.to_thread(state.verify_restored_sessions_background))
     heartbeat_task = asyncio.create_task(_heartbeat_loop())
@@ -354,4 +460,7 @@ def get_server_port() -> int:
 
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="127.0.0.1", port=get_server_port(), log_level="warning")
+    config = uvicorn.Config(app, host="127.0.0.1", port=get_server_port(), log_level="warning")
+    server = uvicorn.Server(config)
+    state.register_uvicorn_server(server)
+    server.run()

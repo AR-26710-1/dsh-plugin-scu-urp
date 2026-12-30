@@ -59,17 +59,39 @@ if not defined PY_CMD (
     exit /b 1
 )
 
+:: 解析是否传入 --restart / -r 参数
+set "DO_RESTART=0"
+for %%A in (%*) do (
+    if /I "%%~A"=="--restart" set "DO_RESTART=1"
+    if /I "%%~A"=="-r" set "DO_RESTART=1"
+)
+
 :: 通过绕过代理的 HTTP /api/health 探针检测端口状态（消灭裸 TCP RST 引发的 WinError 10054）
 %PY_CMD% -c "import json,os,sys,urllib.request; p=os.environ.get('SCU_PORT','48080'); op=urllib.request.build_opener(urllib.request.ProxyHandler({})); r=op.open(urllib.request.Request(f'http://127.0.0.1:{p}/api/health',headers={'Connection':'close'}),timeout=0.8); d=json.loads(r.read().decode('utf-8','replace')); sys.exit(0 if d.get('service')=='scu-urp-bridge' else 2)" >nul 2>nul
 set "PROBE_RC=!errorlevel!"
 if "!PROBE_RC!"=="0" (
-    echo.
-    echo [提示] 本地后端服务已在 http://127.0.0.1:%SCU_PORT% 运行中，无需重复启动。
-    echo 数据目录: %SCU_DATA_DIR%
-    echo 如需重启，请先关闭现有后台服务进程后再试。
-    echo.
-    pause
-    exit /b 0
+    if "!DO_RESTART!"=="1" (
+        echo [SCU-URP] 检测到已有运行中后端，正在尝试优雅停止并重启...
+        %PY_CMD% -c "import json,os,pathlib,sys,time,urllib.request; p=os.environ.get('SCU_PORT','48080'); base=f'http://127.0.0.1:{p}'; op=urllib.request.build_opener(urllib.request.ProxyHandler({})); h=json.loads(op.open(urllib.request.Request(base+'/api/health',headers={'Connection':'close'}),timeout=1.0).read().decode('utf-8','replace')); (print('[提示] 当前后端由 Tauri 桌面端托管，请在该桌面端设置页执行重启。'),sys.exit(2)) if h.get('hostMode')=='tauri' else None; dr=pathlib.Path(os.environ.get('SCU_DATA_DIR','.') or '.'); sec=(dr/'.auth_secret').read_text(encoding='utf-8').strip() if (dr/'.auth_secret').is_file() else ''; hdr={'X-Auth-Token':sec,'Authorization':'Bearer '+sec} if sec else {}; post=lambda:op.open(urllib.request.Request(base+'/api/system/shutdown',data=b'',method='POST',headers=hdr),timeout=1.5).read(); alive=lambda:op.open(urllib.request.Request(base+'/api/health',headers={'Connection':'close'}),timeout=0.5).read(); ns={'post':post,'alive':alive,'time':time,'ok':False}; exec('try: post()\nexcept Exception: pass\nfor _ in range(25):\n time.sleep(0.2)\n try: alive()\n except Exception: ok=True; break',ns); sys.exit(0 if ns['ok'] else 1)"
+        set "STOP_RC=!errorlevel!"
+        if "!STOP_RC!"=="2" (
+            pause
+            exit /b 0
+        )
+        if not "!STOP_RC!"=="0" (
+            echo [错误] 未能及时停止旧后端，请运行 npm run restart:server 后重试。
+            pause
+            exit /b 1
+        )
+    ) else (
+        echo.
+        echo [提示] 本地后端服务已在 http://127.0.0.1:%SCU_PORT% 运行中，无需重复启动。
+        echo 数据目录: %SCU_DATA_DIR%
+        echo 可运行 start.bat --restart 或 npm run restart:server 一键平滑重启。
+        echo.
+        pause
+        exit /b 0
+    )
 )
 
 echo [SCU-URP] 使用 Python: %PY_CMD%

@@ -12,6 +12,7 @@ from typing import Optional
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 from pydantic import BaseModel
 
+import code_fingerprint
 import state
 from auth_hub import (
     AuthAccountLockedError,
@@ -68,16 +69,32 @@ def _token_fingerprint() -> str:
     return hashlib.sha256(f"scu-fp:{tok}".encode("utf-8")).hexdigest()[:12]
 
 
+def _parse_parent_pid_env() -> Optional[int]:
+    raw = os.environ.get("SCU_PARENT_PID", "").strip()
+    if not raw:
+        return None
+    try:
+        pid = int(raw)
+    except ValueError:
+        return None
+    return pid if pid > 0 and pid != os.getpid() else None
+
+
 @router.get("/api/health")
 async def get_health():
-    """轻量健康检查端点 (免鉴权，纯事件循环直出，附带宿主模式与主密钥短指纹)"""
+    """轻量健康检查端点 (免鉴权，纯事件循环直出，附带宿主模式、主密钥短指纹、源码指纹与父进程 PID)"""
+    fp_status = code_fingerprint.get_code_fingerprint_status(ttl_sec=1.0)
     return {
         "status": "ok",
         "service": "scu-urp-bridge",
         "version": state.APP_VERSION,
         "pid": os.getpid(),
+        "parentPid": _parse_parent_pid_env(),
         "hostMode": os.environ.get("SCU_HOST_MODE", "standalone"),
         "tokenFingerprint": _token_fingerprint(),
+        "codeFingerprint": fp_status["codeFingerprint"],
+        "diskCodeFingerprint": fp_status["diskCodeFingerprint"],
+        "codeStale": fp_status["codeStale"],
         "startedAt": int(state.SERVER_START_TIME),
         "uptimeSeconds": round(time.time() - state.SERVER_START_TIME, 1),
     }
@@ -85,16 +102,18 @@ async def get_health():
 
 @router.post("/api/system/shutdown")
 def shutdown_service():
-    """受鉴权保护的服务优雅关闭端点（协作置位 shutdown_event + SIGINT 走 lifespan 清理 + 3s 看门狗兜底）"""
+    """受鉴权保护的服务优雅关闭端点（优先置位 uvicorn.Server.should_exit 毫秒级退出，SIGINT 与 2.5s 看门狗兜底）"""
     state.shutdown_event.set()
 
     def _graceful_exit():
-        time.sleep(0.15)
-        try:
-            signal.raise_signal(signal.SIGINT)
-        except Exception:
-            pass
-        time.sleep(3.0)
+        time.sleep(0.08)
+        has_server = state.request_graceful_shutdown("api_shutdown")
+        if not has_server:
+            try:
+                signal.raise_signal(signal.SIGINT)
+            except Exception:
+                pass
+        time.sleep(2.5)
         os._exit(0)
 
     threading.Thread(target=_graceful_exit, daemon=True, name="scu-graceful-shutdown").start()

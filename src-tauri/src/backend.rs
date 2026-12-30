@@ -553,10 +553,26 @@ struct ErrorDetail {
     detail: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RestartBackendResponse {
+    pub success: bool,
+    pub service_url: String,
+    pub pid: Option<u32>,
+    pub version: Option<String>,
+    pub code_fingerprint: Option<String>,
+    pub code_stale: bool,
+}
+
 #[derive(Debug, Deserialize)]
 struct HealthPayload {
     service: Option<String>,
     pid: Option<u64>,
+    version: Option<String>,
+    #[serde(rename = "codeFingerprint")]
+    code_fingerprint: Option<String>,
+    #[serde(rename = "codeStale")]
+    code_stale: Option<bool>,
 }
 
 struct ManagedProcess {
@@ -850,16 +866,58 @@ impl BackendManager {
                 .send()
                 .await;
 
-            // 等待后端在 0.2s 延迟后自行退出
-            let deadline = Instant::now() + Duration::from_millis(1500);
+            // 等待后端通过 uvicorn.should_exit 毫秒级退出（最长 2000ms）
+            let deadline = Instant::now() + Duration::from_millis(2000);
             while Instant::now() < deadline {
                 if !self.has_live_child() {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
         }
         self.terminate_child_sync();
+    }
+
+    /// 平滑重启受管 Python 后端并拉取最新健康状态与源码指纹。
+    pub async fn restart(&self) -> Result<RestartBackendResponse, String> {
+        self.shutdown().await;
+        self.ensure_running().await?;
+
+        let service_url = self.service_url();
+        let health_url = format!("{}/api/health", service_url.trim_end_matches('/'));
+        let health = self
+            .http
+            .get(&health_url)
+            .header("Connection", "close")
+            .timeout(Duration::from_millis(1500))
+            .send()
+            .await
+            .ok();
+
+        let payload = if let Some(resp) = health {
+            if resp.status().is_success() {
+                resp.json::<HealthPayload>().await.ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let pid = payload
+            .as_ref()
+            .and_then(|p| p.pid)
+            .and_then(|p| u32::try_from(p).ok())
+            .or_else(|| self.live_child_info().map(|(c, h)| h.unwrap_or(c)));
+
+        Ok(RestartBackendResponse {
+            success: true,
+            service_url,
+            pid,
+            version: payload.as_ref().and_then(|p| p.version.clone()),
+            code_fingerprint: payload.as_ref().and_then(|p| p.code_fingerprint.clone()),
+            code_stale: payload.and_then(|p| p.code_stale).unwrap_or(false),
+        })
     }
 
     /// 同步兜底终止与 Job Object 清理（用于进程退出钩子，并清理归属本实例的 `runtime.json` 避免残留陈旧端口）。
