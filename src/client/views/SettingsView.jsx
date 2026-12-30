@@ -1078,7 +1078,7 @@ export function SettingsView({
               {inTauri ? '桌面端版本与更新' : '插件版本与更新'}
             </span>
             <span className="scu-badge scu-num">
-              当前 v{updateInfo?.currentVersion || '2.0.5'}
+              当前 v{updateInfo?.currentVersion || '2.0.6'}
             </span>
             {updateInfo?.hasUpdate ? (
               <span className="scu-badge scu-badge--green scu-num">
