@@ -13,6 +13,7 @@
 import collections
 import datetime
 import functools
+import html as html_lib
 import json
 import logging
 import os
@@ -23,6 +24,7 @@ import threading
 import time
 from dataclasses import asdict, dataclass, field
 from enum import Enum
+from html.parser import HTMLParser
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
@@ -194,6 +196,154 @@ _RE_REDIS_KEY_1 = re.compile(r"redisKey\s*[:=]\s*['\"]([^'\"]+)['\"]", re.IGNORE
 _RE_REDIS_KEY_2 = re.compile(r"(?:id|name)=['\"]redisKey['\"][^>]*value=['\"]([^'\"]+)['\"]", re.IGNORECASE)
 _RE_REDIS_KEY_3 = re.compile(r"value=['\"]([^'\"]+)['\"][^>]*(?:id|name)=['\"]redisKey['\"]", re.IGNORECASE)
 _RE_SPLIT_DELIM = re.compile(r"[,;；/\n]|<br\s*/?>", re.IGNORECASE)
+
+_COURSE_PROPERTY_CODE_MAP: Dict[str, str] = {
+    "001": "必修",
+    "002": "选修",
+    "003": "任选",
+}
+_COURSE_PROPERTY_RAW_KEYS: Tuple[str, ...] = (
+    "kcsxmc",
+    "KCSXMC",
+    "coursePropertiesName",
+    "COURSEPROPERTIESNAME",
+    "kcsx",
+    "KCSX",
+    "kcxzmc",
+    "KCXZMC",
+    "xksxmc",
+    "XKSXMC",
+    "kcsxm",
+    "KCSXM",
+    "property",
+)
+_IGNORED_PROPERTY_VALUES = {"-", "--", "无", "null", "none", "n/a"}
+_IGNORED_CATEGORY_CODES = {"", "-1", "0"}
+_IGNORED_CATEGORY_LABELS = {"全部", "请选择", "--请选择--", "-请选择-", "不限"}
+
+
+def resolve_course_property(
+    raw: Optional[Dict[str, Any]],
+    course_category: str = "",
+    phase: str = "",
+) -> str:
+    """
+    忠实提取课程属性并做智能弱推断：
+    1. 优先读取教务原始属性字段（兼容常见字段名及 001/002/003 代码映射）
+    2. 缺失时若课程类别名含「必修 / 任选 / 公选 / 选修 / 限选」则弱推断
+    3. 仍缺失且属于 depart / school 选课阶段时弱推断为「任选」
+    4. 其余返回空字符串（前端筛选归入「未标注」）
+    """
+    if isinstance(raw, dict):
+        for key in _COURSE_PROPERTY_RAW_KEYS:
+            val = raw.get(key)
+            if val is None:
+                continue
+            s = str(val).strip()
+            if not s or s.lower() in _IGNORED_PROPERTY_VALUES:
+                continue
+            if s in _COURSE_PROPERTY_CODE_MAP:
+                return _COURSE_PROPERTY_CODE_MAP[s]
+            return s
+
+    cat = str(course_category or "").strip()
+    if cat:
+        if "必修" in cat:
+            return "必修"
+        if "任选" in cat or "公选" in cat:
+            return "任选"
+        if "选修" in cat or "限选" in cat:
+            return "选修"
+
+    ph = str(phase or "").strip().lower()
+    if ph in ("depart", "school"):
+        return "任选"
+    return ""
+
+
+class _KclbdmSelectParser(HTMLParser):
+    """解析选课页 HTML 中 id/name 为 kclbdm（兜底 kclbdm2）的 <select> 选项"""
+
+    def __init__(self, target_names: Tuple[str, ...]):
+        super().__init__(convert_charrefs=True)
+        self._target_names = {n.lower() for n in target_names}
+        self._in_select = False
+        self._in_option = False
+        self._current_select_key = ""
+        self._current_val = ""
+        self._current_text_parts: List[str] = []
+        self.options_by_key: Dict[str, List[Tuple[str, str]]] = {}
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        tag_low = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        if tag_low == "select":
+            sel_id = attr_map.get("id", "").strip().lower()
+            sel_name = attr_map.get("name", "").strip().lower()
+            matched = ""
+            if sel_id in self._target_names:
+                matched = sel_id
+            elif sel_name in self._target_names:
+                matched = sel_name
+            if matched:
+                self._in_select = True
+                self._current_select_key = matched
+                self.options_by_key.setdefault(matched, [])
+            else:
+                self._in_select = False
+                self._current_select_key = ""
+        elif tag_low == "option" and self._in_select:
+            self._in_option = True
+            self._current_val = attr_map.get("value", "").strip()
+            self._current_text_parts = []
+
+    def handle_data(self, data: str) -> None:
+        if self._in_select and self._in_option and data:
+            self._current_text_parts.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        tag_low = tag.lower()
+        if tag_low == "option" and self._in_option:
+            label = _RE_MULTI_WS.sub(" ", html_lib.unescape("".join(self._current_text_parts))).strip()
+            self.options_by_key.setdefault(self._current_select_key, []).append((self._current_val, label))
+            self._in_option = False
+            self._current_val = ""
+            self._current_text_parts = []
+        elif tag_low == "select" and self._in_select:
+            self._in_select = False
+            self._in_option = False
+            self._current_select_key = ""
+
+
+def parse_kclbdm_options_from_html(html: str) -> List[Dict[str, str]]:
+    """
+    从川大 URP 选课页 HTML 提取课程类别 (kclbdm，兜底 kclbdm2) 下拉选项。
+    跳过空值 / -1 / 0 与「全部 / 请选择」占位项，按 code 去重保序。
+    """
+    if not html or not isinstance(html, str):
+        return []
+    parser = _KclbdmSelectParser(("kclbdm", "kclbdm2"))
+    try:
+        parser.feed(html)
+        parser.close()
+    except Exception:
+        pass
+
+    raw_pairs = parser.options_by_key.get("kclbdm") or parser.options_by_key.get("kclbdm2") or []
+    result: List[Dict[str, str]] = []
+    seen_codes = set()
+    for code_raw, name_raw in raw_pairs:
+        code = str(code_raw or "").strip()
+        name = _RE_MULTI_WS.sub(" ", str(name_raw or "")).strip()
+        if code in _IGNORED_CATEGORY_CODES:
+            continue
+        if not name or name in _IGNORED_CATEGORY_LABELS:
+            continue
+        if code in seen_codes:
+            continue
+        seen_codes.add(code)
+        result.append({"code": code, "name": name})
+    return result
 
 
 def parse_class_weeks(bitmap: str) -> List[int]:
@@ -575,6 +725,8 @@ class CourseItem:
     credit: float = 0.0      # xf 学分
     campus: str = ""         # xq 校区
     course_category: str = ""# kclbmc 课程类别
+    course_category_code: str = ""  # kclbdm 课程类别代码
+    course_property: str = ""# kcsxmc/coursePropertiesName 课程属性（必修/选修/任选等）
     restriction: str = ""    # xkxzsm 选课限制说明
     schedules: List[Dict[str, Any]] = field(default_factory=list)
     raw: dict = field(default_factory=dict)
@@ -591,7 +743,7 @@ class CourseItem:
         return f"{self.course_id}_{self.seq_no}"
 
     @classmethod
-    def from_raw(cls, raw: dict) -> "CourseItem":
+    def from_raw(cls, raw: dict, phase: str = "") -> "CourseItem":
         # 兼容不同接口返回的字段大小写
         c_id = str(raw.get("kch") or raw.get("KCH") or raw.get("courseNum") or "").strip()
         c_seq = str(raw.get("kxh") or raw.get("KXH") or raw.get("classNum") or "").strip()
@@ -626,7 +778,9 @@ class CourseItem:
             or raw.get("KKXQH")
             or ""
         )
-        cat = str(raw.get("kclbmc") or raw.get("KCLBMC") or "").strip()
+        cat = str(raw.get("kclbmc") or raw.get("KCLBMC") or raw.get("kclbm") or raw.get("KCLBM") or "").strip()
+        cat_code = str(raw.get("kclbdm") or raw.get("KCLBDM") or "").strip()
+        course_prop = resolve_course_property(raw, course_category=cat, phase=phase)
         restriction = str(raw.get("xkxzsm") or raw.get("XKXZSM") or "").strip()
 
         schedules = parse_course_schedules(raw)
@@ -667,6 +821,8 @@ class CourseItem:
             credit=credit,
             campus=campus,
             course_category=cat,
+            course_category_code=cat_code,
+            course_property=course_prop,
             restriction=restriction,
             schedules=schedules,
             raw=raw,
@@ -796,6 +952,7 @@ class CourseGrabberManager:
         self._ocr = None
         self._select_page_warm_at: Dict[Tuple[int, str], float] = {}
         self._phase_index_warm_at: Dict[Tuple[int, str, str], float] = {}
+        self._category_cache: Dict[Tuple[int, str, str], Tuple[float, List[Dict[str, str]]]] = {}
 
         self._load_config()
         self._load_tasks()
@@ -1038,6 +1195,9 @@ class CourseGrabberManager:
                         credit_val = float(c_dict.get("credit") or 0.0)
                     except (ValueError, TypeError):
                         credit_val = 0.0
+                    cat_val = str(c_dict.get("course_category") or "")
+                    cat_code_val = str(c_dict.get("course_category_code") or raw_dict.get("kclbdm") or raw_dict.get("KCLBDM") or "").strip()
+                    prop_val = str(c_dict.get("course_property") or "").strip() or resolve_course_property(raw_dict, course_category=cat_val)
                     course = CourseItem(
                         course_id=str(c_dict.get("course_id") or ""),
                         seq_no=str(c_dict.get("seq_no") or ""),
@@ -1050,7 +1210,9 @@ class CourseGrabberManager:
                         schedule=str(c_dict.get("schedule") or "") or format_schedules_text(schedules_val),
                         credit=credit_val,
                         campus=summ_campus or _normalize_campus_name(fb_campus),
-                        course_category=str(c_dict.get("course_category") or ""),
+                        course_category=cat_val,
+                        course_category_code=cat_code_val,
+                        course_property=prop_val,
                         restriction=str(c_dict.get("restriction") or ""),
                         schedules=schedules_val,
                         raw=raw_dict,
@@ -1320,6 +1482,92 @@ class CourseGrabberManager:
                 logger.warning(f"自动抓取专业计划号异常({url}): {e}")
         return self.config.major_id or None
 
+    def _cache_categories_from_html(
+        self,
+        session: requests.Session,
+        phase: str,
+        html: str,
+    ) -> List[Dict[str, str]]:
+        """解析选课页 HTML 中的 kclbdm 下拉选项并在非空时写入按会话+阶段隔离的 TTL 缓存"""
+        options = parse_kclbdm_options_from_html(html)
+        if not options:
+            return []
+        base_key = _session_warm_key(session)
+        key = (base_key[0], base_key[1], str(phase or "free"))
+        if len(self._category_cache) > 32:
+            self._category_cache.clear()
+        self._category_cache[key] = (time.monotonic(), [dict(opt) for opt in options])
+        return options
+
+    def get_course_categories(
+        self,
+        session: requests.Session,
+        phase: str = "free",
+        major_id: str = "",
+        refresh: bool = False,
+        ttl_seconds: float = 300.0,
+    ) -> List[Dict[str, str]]:
+        """
+        动态从川大 URP 选课入口页提取指定选课阶段的官方课程类别 (kclbdm) 选项列表。
+        失败时返回空列表而不抛异常，避免阻断选课页面正常使用。
+        """
+        target_phase = phase if phase in PHASE_META else "free"
+        meta = PHASE_META[target_phase]
+        base_key = _session_warm_key(session)
+        cache_key = (base_key[0], base_key[1], target_phase)
+
+        if not refresh:
+            cached = self._category_cache.get(cache_key)
+            if cached and (time.monotonic() - cached[0]) <= ttl_seconds:
+                return [dict(opt) for opt in cached[1]]
+
+        fajhh = major_id.strip() or self.config.major_id or ""
+        if meta.get("needMajorId") and not fajhh:
+            detected = self.fetch_major_id(session, auto_save=True, phase=target_phase)
+            if detected:
+                fajhh = detected
+
+        main_html_options: List[Dict[str, str]] = []
+        if not self._is_session_warm(session, 60.0):
+            try:
+                main_resp = session.get(COURSE_SELECT_URL, headers=HTTP_HEADERS, timeout=(3.05, 10.0))
+                self._mark_session_warm(session)
+                if getattr(main_resp, "status_code", 200) == 200 and "login" not in (getattr(main_resp, "url", "") or ""):
+                    main_html_options = parse_kclbdm_options_from_html(getattr(main_resp, "text", "") or "")
+            except Exception as e:
+                logger.debug(f"预热选课主页读取类别失败: {e}")
+
+        index_url = meta.get("indexUrl") or ""
+        if index_url:
+            try:
+                idx_params = {"fajhh": fajhh} if (meta.get("needMajorId") and fajhh) else None
+                idx_resp = session.get(
+                    index_url,
+                    params=idx_params,
+                    headers={**HTTP_HEADERS, "Referer": COURSE_SELECT_URL},
+                    timeout=(3.05, 12.0),
+                )
+                self._mark_phase_warm(session, target_phase)
+                if getattr(idx_resp, "status_code", 200) == 200 and "login" not in (getattr(idx_resp, "url", "") or ""):
+                    idx_html = getattr(idx_resp, "text", "") or ""
+                    if not fajhh:
+                        detected_fajhh = self._extract_fajhh_from_html(idx_html)
+                        if detected_fajhh:
+                            self.config.major_id = detected_fajhh
+                            self.save_config()
+                    opts = self._cache_categories_from_html(session, target_phase, idx_html)
+                    if opts:
+                        return [dict(opt) for opt in opts]
+            except Exception as e:
+                logger.debug(f"拉取选课阶段({target_phase})课程类别失败: {e}")
+
+        if main_html_options:
+            if len(self._category_cache) > 32:
+                self._category_cache.clear()
+            self._category_cache[cache_key] = (time.monotonic(), [dict(opt) for opt in main_html_options])
+            return [dict(opt) for opt in main_html_options]
+        return []
+
     def search_courses(
         self,
         session: requests.Session,
@@ -1327,15 +1575,17 @@ class CourseGrabberManager:
         phase: str = "free",
         major_id: str = "",
         force_course_id: bool = False,
+        category_code: str = "",
     ) -> List[CourseItem]:
         """
-        按关键词、选课批次和专业号检索可用课程
+        按关键词、课程类别代码 (kclbdm)、选课批次和专业号检索可用课程
         支持纯数字及含字母的课程号 (kch，如 888007010A43) 精准检索、课程名称 (kcm) 模糊搜索，
-        以及在方案选课 / 系任选课 / 校任选课下留空浏览全部可选课程。
+        以及在方案选课 / 系任选课 / 校任选课（或自由选课已选定课程类别时）留空关键词直接检索。
         """
         clean_kw = (keyword or "").strip()
+        clean_cat_code = (category_code or "").strip()
         meta = PHASE_META.get(phase, PHASE_META["free"])
-        if not clean_kw and not meta.get("allowEmptySearch", False):
+        if not clean_kw and not clean_cat_code and not meta.get("allowEmptySearch", False):
             return []
 
         fajhh = major_id.strip() or self.config.major_id or ""
@@ -1352,7 +1602,7 @@ class CourseGrabberManager:
             "kch": compact_kw if is_course_code else "",
             "kcm": "" if (not clean_kw or is_course_code) else clean_kw,
             "skjs": "",
-            "kclbdm": "",
+            "kclbdm": clean_cat_code,
             "xq": "0",
             "jc": "0",
         }
@@ -1367,7 +1617,7 @@ class CourseGrabberManager:
             except Exception:
                 pass
 
-        # 非 free 阶段额外预热对应阶段入口页以初始化服务端上下文，并顺手补全 fajhh
+        # 非 free 阶段额外预热对应阶段入口页以初始化服务端上下文，并顺手补全 fajhh 与课程类别缓存
         if phase != "free" and meta.get("indexUrl") and not self._is_phase_warm(session, phase, 60.0):
             try:
                 idx_params = {"fajhh": fajhh} if fajhh else None
@@ -1378,8 +1628,11 @@ class CourseGrabberManager:
                     timeout=(3.05, 10.0),
                 )
                 self._mark_phase_warm(session, phase)
+                idx_html = getattr(idx_resp, "text", "") or ""
+                if idx_html:
+                    self._cache_categories_from_html(session, phase, idx_html)
                 if not fajhh:
-                    detected_fajhh = self._extract_fajhh_from_html(getattr(idx_resp, "text", "") or "")
+                    detected_fajhh = self._extract_fajhh_from_html(idx_html)
                     if detected_fajhh:
                         fajhh = detected_fajhh
                         payload["fajhh"] = fajhh
@@ -1444,7 +1697,14 @@ class CourseGrabberManager:
                             raw_list = candidate
                             break
 
-        raw_items = [CourseItem.from_raw(item) for item in raw_list if isinstance(item, dict)]
+        raw_items: List[CourseItem] = []
+        for item in raw_list:
+            if not isinstance(item, dict):
+                continue
+            c_obj = CourseItem.from_raw(item, phase=phase)
+            if clean_cat_code and not c_obj.course_category_code:
+                c_obj.course_category_code = clean_cat_code
+            raw_items.append(c_obj)
 
         # 对相同 kc_id（课程号+课序号+计划号）的多条原始记录合并排课与信息并去重
         merged_map: Dict[str, CourseItem] = {}
@@ -1472,6 +1732,10 @@ class CourseGrabberManager:
                     ex.restriction = c.restriction
                 if not ex.course_category and c.course_category:
                     ex.course_category = c.course_category
+                if not ex.course_category_code and c.course_category_code:
+                    ex.course_category_code = c.course_category_code
+                if not ex.course_property and c.course_property:
+                    ex.course_property = c.course_property
                 summ_campus, summ_classroom, _ = summarize_location_from_schedules(
                     combined_scheds,
                     fallback_campus=ex.campus or c.campus,

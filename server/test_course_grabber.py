@@ -30,6 +30,8 @@ from course_grabber import (
     PHASE_META,
     SELECT_CONTEXT_TTL_SECONDS,
     _looks_like_course_code,
+    parse_kclbdm_options_from_html,
+    resolve_course_property,
 )
 
 
@@ -1926,6 +1928,166 @@ class TestCourseGrabber(unittest.TestCase):
         self.assertFalse(res_stop.ok)
         self.assertEqual(post_calls_stop["n"], 0)
         self.assertLess(elapsed_stop, 0.45)
+
+    def test_24_course_property_and_category_filter_support(self):
+        # 1) resolve_course_property: 原始字段 > 代码映射 > 类别关键词弱推断 > 阶段弱推断 > 空
+        self.assertEqual(resolve_course_property({"kcsxmc": "必修"}, course_category="通识选修", phase="school"), "必修")
+        self.assertEqual(resolve_course_property({"coursePropertiesName": "限选"}), "限选")
+        self.assertEqual(resolve_course_property({"kcsxm": "001"}), "必修")
+        self.assertEqual(resolve_course_property({"KCSX": "002"}), "选修")
+        self.assertEqual(resolve_course_property({"kcsx": "003"}), "任选")
+        self.assertEqual(resolve_course_property({"kcsxmc": "-"}, course_category="公共必修课"), "必修")
+        self.assertEqual(resolve_course_property({}, course_category="中华文化(任选)"), "任选")
+        self.assertEqual(resolve_course_property({}, course_category="专业限选"), "选修")
+        self.assertEqual(resolve_course_property({}, course_category="中华文化", phase="school"), "任选")
+        self.assertEqual(resolve_course_property({}, course_category="中华文化", phase="depart"), "任选")
+        self.assertEqual(resolve_course_property({}, course_category="中华文化", phase="free"), "")
+        self.assertEqual(resolve_course_property({"kcsxmc": "null"}, phase="plan"), "")
+
+        # 2) parse_kclbdm_options_from_html: 过滤占位项、解实体转义、按 code 去重
+        sample_html = """
+        <html><body>
+          <select name="xq" id="xq"><option value="01">望江</option></select>
+          <select class="form-control" name="kclbdm" id="kclbdm">
+            <option value="">--请选择--</option>
+            <option value="0">全部</option>
+            <option value="-1">不限</option>
+            <option value="001">中华文化</option>
+            <option value="002">艺术 &amp; 审美</option>
+            <option value="001">重复项</option>
+          </select>
+        </body></html>
+        """
+        opts = parse_kclbdm_options_from_html(sample_html)
+        self.assertEqual(
+            opts,
+            [
+                {"code": "001", "name": "中华文化"},
+                {"code": "002", "name": "艺术 & 审美"},
+            ],
+        )
+
+        # 兜底 kclbdm2
+        fallback_html = '<select id="kclbdm2"><option value="10">通识核心</option></select>'
+        self.assertEqual(parse_kclbdm_options_from_html(fallback_html), [{"code": "10", "name": "通识核心"}])
+        self.assertEqual(parse_kclbdm_options_from_html(""), [])
+
+        # 3) get_course_categories 缓存命中、refresh 强制刷新与异常降级
+        get_hits = []
+
+        def on_get_cat(url, **kwargs):
+            get_hits.append(url)
+            return _DummyResp(text=sample_html)
+
+        def on_post_cat(url, data=None, **kwargs):
+            return _DummyResp(
+                json_data={
+                    "rwRxkZlList": [
+                        {
+                            "kch": "902001010",
+                            "kxh": "01",
+                            "kcm": "论语导读",
+                            "skjs": "周老师",
+                            "kclbmc": "中华文化",
+                            "kcsxmc": "任选",
+                            "bkskyl": 12,
+                            "bkskrl": 80,
+                            "zxjxjhh": "2026-2027-2-1",
+                        }
+                    ]
+                }
+            )
+
+        with tempfile.TemporaryDirectory(prefix="scu_cat_") as tmp_dir:
+            gm = CourseGrabberManager(tmp_dir)
+            sess = _DummySession(on_get_cat, on_post_cat)
+            cats1 = gm.get_course_categories(sess, phase="free")
+            cats2 = gm.get_course_categories(sess, phase="free")
+            self.assertEqual(cats1, opts)
+            self.assertEqual(cats2, opts)
+            free_idx_gets = [u for u in get_hits if "freeCourse/index" in u]
+            self.assertEqual(len(free_idx_gets), 1)
+
+            # refresh=True 跳过缓存重新拉取
+            gm.get_course_categories(sess, phase="free", refresh=True)
+            free_idx_gets_after = [u for u in get_hits if "freeCourse/index" in u]
+            self.assertEqual(len(free_idx_gets_after), 2)
+
+            # 异常场景优雅降级返回 []
+            def on_get_err(url, **kwargs):
+                raise RuntimeError("boom")
+
+            err_sess = _DummySession(on_get_err, on_post_cat)
+            self.assertEqual(gm.get_course_categories(err_sess, phase="free"), [])
+
+            # 4) free 阶段选定 category_code 时支持空关键词检索并透传 kclbdm，同时补全 course_property/course_category_code
+            posted = []
+
+            def on_post_record(url, data=None, **kwargs):
+                posted.append((url, dict(data or {})))
+                return on_post_cat(url, data=data, **kwargs)
+
+            sess2 = _DummySession(on_get_cat, on_post_record)
+            found = gm.search_courses(sess2, "", phase="free", category_code="001")
+            self.assertEqual(len(found), 1)
+            self.assertEqual(posted[0][1].get("kclbdm"), "001")
+            self.assertEqual(posted[0][1].get("kch"), "")
+            self.assertEqual(posted[0][1].get("kcm"), "")
+            self.assertEqual(found[0].course_property, "任选")
+            self.assertEqual(found[0].course_category, "中华文化")
+            self.assertEqual(found[0].course_category_code, "001")
+
+            # 5) FastAPI 路由校验 /api/grab/categories、/api/grab/search?categoryCode=001 与任务持久化字段
+            from fastapi import FastAPI
+            from fastapi.testclient import TestClient
+            import routers.grab as grab_router
+
+            app = FastAPI()
+            app.include_router(grab_router.router)
+            tc = TestClient(app)
+            dummy_client = _DummyUrpClient(sess2)
+
+            with mock.patch.object(grab_router, "grabber_manager", gm), \
+                 mock.patch.object(grab_router.state, "ensure_authenticated", return_value=None), \
+                 mock.patch.object(grab_router.state, "client", dummy_client):
+                r_cats = tc.get("/api/grab/categories?phase=free")
+                self.assertEqual(r_cats.status_code, 200)
+                self.assertEqual(r_cats.json()["count"], 2)
+                self.assertEqual(r_cats.json()["categories"][0], {"code": "001", "name": "中华文化"})
+
+                r_search = tc.get("/api/grab/search?phase=free&categoryCode=001")
+                self.assertEqual(r_search.status_code, 200)
+                s_body = r_search.json()
+                self.assertEqual(s_body["categoryCode"], "001")
+                self.assertEqual(s_body["count"], 1)
+                self.assertEqual(s_body["courses"][0]["courseProperty"], "任选")
+                self.assertEqual(s_body["courses"][0]["courseCategoryCode"], "001")
+
+                r_add = tc.post(
+                    "/api/grab/tasks",
+                    json={
+                        "courseId": "902001010",
+                        "seqNo": "01",
+                        "name": "论语导读",
+                        "courseCategory": "中华文化",
+                        "courseCategoryCode": "001",
+                        "courseProperty": "任选",
+                        "planId": "2026-2027-2-1",
+                    },
+                )
+                self.assertEqual(r_add.status_code, 200)
+
+                r_tasks = tc.get("/api/grab/tasks")
+                self.assertEqual(r_tasks.status_code, 200)
+                c_out = r_tasks.json()["tasks"][0]["course"]
+                self.assertEqual(c_out["courseProperty"], "任选")
+                self.assertEqual(c_out["courseCategoryCode"], "001")
+
+                # 重载确认历史任务反序列化保留字段
+                gm_reload = CourseGrabberManager(tmp_dir)
+                reloaded_course = gm_reload.tasks[0].course
+                self.assertEqual(reloaded_course.course_property, "任选")
+                self.assertEqual(reloaded_course.course_category_code, "001")
 
 
 if __name__ == "__main__":

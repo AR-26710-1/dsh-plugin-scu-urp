@@ -1877,4 +1877,139 @@ export const SCU_CSS_TEXT = `
   background: var(--scu-menu-bg);
   color: var(--scu-text);
 }
+
+/* 选课课程属性与课程类别混合筛选 */
+.scu-grab-cat-row {
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr);
+  gap: 8px;
+  align-items: center;
+}
+
+.scu-grab-cat-label {
+  font-size: 11.5px;
+  color: var(--dsw-alias-label-secondary, var(--scu-text-sub));
+  white-space: nowrap;
+}
+
+.scu-grab-cat-select {
+  height: 30px;
+  padding: 0 8px;
+  font-size: 12px;
+  min-width: 0;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.scu-grab-filter-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 7px 14px;
+  border-bottom: 1px solid var(--scu-border-subtle);
+  background: var(--scu-surface-sub);
+  flex-shrink: 0;
+  box-sizing: border-box;
+}
+
+.scu-grab-filter-chips {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  min-width: 0;
+  flex: 1 1 180px;
+}
+
+.scu-grab-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 999px;
+  corner-shape: round;
+  border: 1px solid var(--scu-border);
+  background: var(--scu-surface);
+  color: var(--scu-text-sub);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+
+.scu-grab-filter-chip:hover {
+  border-color: var(--scu-accent-border);
+  color: var(--scu-text);
+}
+
+.scu-grab-filter-chip.is-active {
+  border-color: var(--scu-accent-border);
+  background: var(--scu-accent-soft);
+  color: var(--scu-accent);
+  font-weight: 600;
+}
+
+.scu-grab-filter-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  max-width: 100%;
+}
+
+.scu-grab-filter-select {
+  height: 26px;
+  padding: 0 8px;
+  font-size: 11.5px;
+  max-width: 170px;
+  min-width: 116px;
+  box-sizing: border-box;
+}
+
+.scu-grab-cat-badge {
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.scu-badge--teal {
+  color: #0f766e;
+  background: color-mix(in srgb, #0d9488 12%, transparent);
+  border-color: color-mix(in srgb, #0d9488 28%, transparent);
+}
+
+.scu-root[data-scu-theme="dark"] .scu-badge--teal {
+  color: #5eead4;
+  background: color-mix(in srgb, #14b8a6 16%, transparent);
+  border-color: color-mix(in srgb, #14b8a6 34%, transparent);
+}
+
+@media (prefers-color-scheme: dark) {
+  .scu-root[data-scu-theme="auto"] .scu-badge--teal,
+  .scu-root:not([data-scu-theme]) .scu-badge--teal {
+    color: #5eead4;
+    background: color-mix(in srgb, #14b8a6 16%, transparent);
+    border-color: color-mix(in srgb, #14b8a6 34%, transparent);
+  }
+}
+
+@media (max-width: 600px) {
+  .scu-grab-cat-row {
+    grid-template-columns: 1fr;
+    gap: 4px;
+  }
+  .scu-grab-filter-right {
+    width: 100%;
+  }
+  .scu-grab-filter-select {
+    flex: 1;
+    max-width: none;
+  }
+}
 `

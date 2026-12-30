@@ -35,6 +35,8 @@ class GrabTaskAddRequest(BaseModel):
     credit: Optional[float] = 0.0
     campus: Optional[str] = ""
     courseCategory: Optional[str] = ""
+    courseCategoryCode: Optional[str] = ""
+    courseProperty: Optional[str] = ""
     restriction: Optional[str] = ""
     groupId: Optional[int] = None
     schedules: Optional[List[Dict[str, Any]]] = None
@@ -103,18 +105,62 @@ def get_major_id_api(refresh: bool = Query(default=False, description="是否重
     }
 
 
-@router.get("/api/grab/search")
-def search_courses_api(
-    keyword: str = Query(default="", description="课程名称或课程号（方案/系任/校任选课支持留空浏览全部课程）"),
+@router.get("/api/grab/categories")
+def get_grab_categories_api(
     phase: str = Query(default="free", description="选课阶段 (plan, depart, school, free)"),
     majorId: Optional[str] = Query(default=None, description="自定义方案计划号"),
+    refresh: bool = Query(default=False, description="是否忽略缓存重新抓取"),
 ):
-    """按关键词检索课程列表（方案/系任/校任选课支持留空浏览全部课程）"""
+    """获取指定选课阶段的官方课程类别 (kclbdm) 选项列表"""
+    state.ensure_authenticated()
+    target_phase = phase if phase in PHASE_META else "free"
+    try:
+        fajhh = majorId.strip() if majorId else (grabber_manager.config.major_id or "")
+        categories = grabber_manager.get_course_categories(
+            session=state.client.session,
+            phase=target_phase,
+            major_id=fajhh,
+            refresh=bool(refresh),
+        )
+        return {
+            "success": True,
+            "phase": target_phase,
+            "count": len(categories),
+            "categories": categories,
+        }
+    except HTTPException:
+        raise
+    except Exception:
+        return {
+            "success": True,
+            "phase": target_phase,
+            "count": 0,
+            "categories": [],
+        }
+
+
+@router.get("/api/grab/search")
+def search_courses_api(
+    keyword: str = Query(default="", description="课程名称或课程号（方案/系任/校任选课或选定课程类别后支持留空）"),
+    phase: str = Query(default="free", description="选课阶段 (plan, depart, school, free)"),
+    majorId: Optional[str] = Query(default=None, description="自定义方案计划号"),
+    categoryCode: str = Query(default="", description="课程类别代码 (kclbdm)"),
+    kclbdm: str = Query(default="", description="课程类别代码别名"),
+):
+    """按关键词与课程类别检索课程列表（方案/系任/校任选课或指定类别支持留空关键词浏览）"""
     state.ensure_authenticated()
     meta = PHASE_META.get(phase, PHASE_META["free"])
     clean_kw = (keyword or "").strip()
-    if not clean_kw and not meta.get("allowEmptySearch", False):
-        return {"success": True, "keyword": "", "phase": phase, "count": 0, "courses": []}
+    clean_cat = (categoryCode or kclbdm or "").strip()
+    if not clean_kw and not clean_cat and not meta.get("allowEmptySearch", False):
+        return {
+            "success": True,
+            "keyword": "",
+            "phase": phase,
+            "categoryCode": "",
+            "count": 0,
+            "courses": [],
+        }
     try:
         fajhh = majorId.strip() if majorId else (grabber_manager.config.major_id or "")
         courses = grabber_manager.search_courses(
@@ -122,6 +168,7 @@ def search_courses_api(
             keyword=clean_kw,
             phase=phase,
             major_id=fajhh,
+            category_code=clean_cat,
         )
         data = [
             {
@@ -139,6 +186,8 @@ def search_courses_api(
                 "credit": c.credit,
                 "campus": c.campus,
                 "courseCategory": c.course_category,
+                "courseCategoryCode": c.course_category_code,
+                "courseProperty": c.course_property,
                 "restriction": c.restriction,
                 "schedules": c.schedules,
                 "raw": c.raw,
@@ -149,6 +198,7 @@ def search_courses_api(
             "success": True,
             "keyword": clean_kw,
             "phase": phase,
+            "categoryCode": clean_cat,
             "count": len(data),
             "courses": data,
         }
@@ -214,6 +264,8 @@ def get_grab_tasks_api():
                     "credit": c.credit,
                     "campus": c.campus,
                     "courseCategory": c.course_category,
+                    "courseCategoryCode": c.course_category_code,
+                    "courseProperty": c.course_property,
                     "restriction": c.restriction,
                     "schedules": c.schedules,
                 },
@@ -244,6 +296,8 @@ def add_grab_task_api(req: GrabTaskAddRequest):
         credit=req.credit or 0.0,
         campus=req.campus or "",
         course_category=req.courseCategory or "",
+        course_category_code=(req.courseCategoryCode or "").strip(),
+        course_property=(req.courseProperty or "").strip(),
         restriction=req.restriction or "",
         schedules=schedules,
         raw=raw_dict,

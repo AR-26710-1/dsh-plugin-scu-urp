@@ -38,6 +38,15 @@ import {
   readAutoLoadPhasePref,
   writeAutoLoadPhasePref,
 } from '../grabPhases.js'
+import {
+  resolveCourseProperty,
+  resolveCourseCategory,
+  getCoursePropertyBadgeClass,
+  summarizeCourseFilterOptions,
+  filterSearchCourses,
+  togglePropertyFilterSelection,
+  normalizeServerCategories,
+} from '../grabFilters.js'
 
 const TASK_STATUS_META = {
   WAITING: { label: '待抢', badgeClass: 'scu-badge--blue' },
@@ -122,6 +131,13 @@ export function CourseGrabView({ onRequireLogin }) {
   const [searchResults, setSearchResults] = useState([])
   const [searchMsg, setSearchMsg] = useState('')
 
+  // 服务端课程类别 (kclbdm) 与前端本地双维筛选状态
+  const [serverCategories, setServerCategories] = useState([])
+  const [categoriesLoading, setCategoriesLoading] = useState(false)
+  const [selectedServerCategory, setSelectedServerCategory] = useState('')
+  const [selectedProperties, setSelectedProperties] = useState([])
+  const [selectedLocalCategory, setSelectedLocalCategory] = useState('')
+
   const [directCourseId, setDirectCourseId] = useState('')
   const [directSeqNo, setDirectSeqNo] = useState('')
 
@@ -173,6 +189,7 @@ export function CourseGrabView({ onRequireLogin }) {
   const prevSuccessCountRef = useRef(0)
   const selectedReqSeqRef = useRef(0)
   const searchReqSeqRef = useRef(0)
+  const categoryReqSeqRef = useRef(0)
   const reorderingRef = useRef(false)
   const queueInFlightRef = useRef(false)
   const queueBackoffRef = useRef(0)
@@ -180,6 +197,7 @@ export function CourseGrabView({ onRequireLogin }) {
   const selectedPhaseRef = useRef(selectedPhase)
   const phasesRef = useRef(phases)
   const keywordRef = useRef(keyword)
+  const selectedServerCategoryRef = useRef(selectedServerCategory)
   const autoLoadOnPhaseSwitchRef = useRef(autoLoadOnPhaseSwitch)
   const scheduleSourceRef = useRef(scheduleSource)
   const onRequireLoginRef = useRef(onRequireLogin)
@@ -201,6 +219,10 @@ export function CourseGrabView({ onRequireLogin }) {
   useEffect(() => {
     keywordRef.current = keyword
   }, [keyword])
+
+  useEffect(() => {
+    selectedServerCategoryRef.current = selectedServerCategory
+  }, [selectedServerCategory])
 
   useEffect(() => {
     autoLoadOnPhaseSwitchRef.current = autoLoadOnPhaseSwitch
@@ -307,64 +329,108 @@ export function CourseGrabView({ onRequireLogin }) {
     return okAny
   }, [fetchSelectedSchedule])
 
-  const runSearch = useCallback(async (phaseOverride, keywordOverride, { autoTriggered = false } = {}) => {
+  const fetchPhaseCategories = useCallback(async (phaseOverride) => {
     const ph = phaseOverride ?? selectedPhaseRef.current
-    const kw = String(keywordOverride ?? keywordRef.current ?? '').trim()
-    const phaseMeta = getGrabPhaseMeta(phasesRef.current, ph)
-    const allowEmpty = Boolean(phaseMeta?.allowEmptySearch)
-
-    if (!kw && !allowEmpty) {
-      if (!autoTriggered) {
-        toast.warning('自由选课请先输入课程名称或课程号')
-      }
-      return
-    }
-
-    const seq = ++searchReqSeqRef.current
-    setSearching(true)
-    setSearchMsg(autoTriggered ? `正在尝试获取${phaseMeta?.name || '该组别'}全部课程...` : '')
+    const seq = ++categoryReqSeqRef.current
+    setCategoriesLoading(true)
     try {
-      const resp = await apiFetch(`/api/grab/search?keyword=${encodeURIComponent(kw)}&phase=${encodeURIComponent(ph)}`)
-      if (seq !== searchReqSeqRef.current) return
-      if (resp.status === 401) {
-        if (autoTriggered) {
-          setSearchResults([])
-          setSearchMsg('请先登录教务系统后再浏览该组别课程')
-          return
-        }
-        return onRequireLoginRef.current?.()
+      const resp = await apiFetch(`/api/grab/categories?phase=${encodeURIComponent(ph)}`)
+      if (seq !== categoryReqSeqRef.current) return
+      if (!resp.ok) {
+        setServerCategories([])
+        return
       }
       const d = await safeReadJson(resp, {})
-      if (seq !== searchReqSeqRef.current) return
-      if (!resp.ok) throw new Error(d.detail || d.message || '检索课程失败')
-      const list = Array.isArray(d.courses) ? d.courses : []
-      setSearchResults(list)
-      setVisibleResultCount(80)
-      if (!list.length) {
-        if (!kw && !backendSupportsEmptySearchRef.current) {
-          setSearchMsg('检测到本地后端服务仍是旧版本（暂不支持留空浏览全部），请重启后台服务或重新打开应用后再试')
-        } else {
-          setSearchMsg(
-            kw
-              ? '未匹配到符合条件的课程，可尝试更换选课组别或关键词'
-              : `${phaseMeta?.name || '该组别'}下暂未获取到可选课程（可能当前非选课开放期或该组别暂无课程）`
-          )
-        }
-      } else {
-        setSearchMsg('')
-      }
-    } catch (e) {
-      if (seq === searchReqSeqRef.current) {
-        const msg = e?.message || '检索课程失败'
-        setSearchMsg(msg)
-        if (!autoTriggered) {
-          toast.error(msg)
-        }
+      if (seq !== categoryReqSeqRef.current) return
+      setServerCategories(normalizeServerCategories(d.categories))
+    } catch {
+      if (seq === categoryReqSeqRef.current) {
+        setServerCategories([])
       }
     } finally {
-      if (seq === searchReqSeqRef.current) setSearching(false)
+      if (seq === categoryReqSeqRef.current) {
+        setCategoriesLoading(false)
+      }
     }
-  }, [toast])
+  }, [])
+
+  const runSearch = useCallback(
+    async (phaseOverride, keywordOverride, { autoTriggered = false, categoryCodeOverride } = {}) => {
+      const ph = phaseOverride ?? selectedPhaseRef.current
+      const kw = String(keywordOverride ?? keywordRef.current ?? '').trim()
+      const catCode = String(categoryCodeOverride ?? selectedServerCategoryRef.current ?? '').trim()
+      const phaseMeta = getGrabPhaseMeta(phasesRef.current, ph)
+      const allowEmpty = Boolean(phaseMeta?.allowEmptySearch)
+
+      if (!kw && !catCode && !allowEmpty) {
+        if (!autoTriggered) {
+          toast.warning('自由选课请先输入课程名称或课程号，或选择课程类别')
+        }
+        return
+      }
+
+      const seq = ++searchReqSeqRef.current
+      setSearching(true)
+      setSearchMsg(
+        autoTriggered
+          ? (catCode
+              ? `正在获取选定课程类别下的${phaseMeta?.name || ''}课程...`
+              : `正在尝试获取${phaseMeta?.name || '该组别'}全部课程...`)
+          : ''
+      )
+      try {
+        const catQs = catCode ? `&categoryCode=${encodeURIComponent(catCode)}` : ''
+        const resp = await apiFetch(
+          `/api/grab/search?keyword=${encodeURIComponent(kw)}&phase=${encodeURIComponent(ph)}${catQs}`
+        )
+        if (seq !== searchReqSeqRef.current) return
+        if (resp.status === 401) {
+          if (autoTriggered) {
+            setSearchResults([])
+            setSelectedProperties([])
+            setSelectedLocalCategory('')
+            setSearchMsg('请先登录教务系统后再浏览该组别课程')
+            return
+          }
+          return onRequireLoginRef.current?.()
+        }
+        const d = await safeReadJson(resp, {})
+        if (seq !== searchReqSeqRef.current) return
+        if (!resp.ok) throw new Error(d.detail || d.message || '检索课程失败')
+        const list = Array.isArray(d.courses) ? d.courses : []
+        setSearchResults(list)
+        setSelectedProperties([])
+        setSelectedLocalCategory('')
+        setVisibleResultCount(80)
+        if (!list.length) {
+          if (!kw && !catCode && !backendSupportsEmptySearchRef.current) {
+            setSearchMsg('检测到本地后端服务仍是旧版本（暂不支持留空浏览全部），请重启后台服务或重新打开应用后再试')
+          } else if (catCode) {
+            setSearchMsg('当前选定课程类别下暂未获取到可选课程，可尝试切换类别或调整关键词')
+          } else {
+            setSearchMsg(
+              kw
+                ? '未匹配到符合条件的课程，可尝试更换选课组别或关键词'
+                : `${phaseMeta?.name || '该组别'}下暂未获取到可选课程（可能当前非选课开放期或该组别暂无课程）`
+            )
+          }
+        } else {
+          setSearchMsg('')
+        }
+      } catch (e) {
+        if (seq === searchReqSeqRef.current) {
+          const msg = e?.message || '检索课程失败'
+          setSearchMsg(msg)
+          if (!autoTriggered) {
+            toast.error(msg)
+          }
+        }
+      } finally {
+        if (seq === searchReqSeqRef.current) setSearching(false)
+      }
+    },
+    [toast]
+  )
 
   useEffect(() => {
     let cancelled = false
@@ -414,6 +480,7 @@ export function CourseGrabView({ onRequireLogin }) {
         }
       }
       const initSource = userChangedSourceRef.current ? scheduleSourceRef.current : 'auto'
+      fetchPhaseCategories(initPhase)
       await Promise.all([
         refreshQueueAndStatus(),
         fetchSelectedSchedule(initSource, initPhase, false),
@@ -651,10 +718,47 @@ export function CourseGrabView({ onRequireLogin }) {
   const currentPhaseMeta = useMemo(() => getGrabPhaseMeta(phases, selectedPhase), [phases, selectedPhase])
   const canBrowseAll = Boolean(currentPhaseMeta?.allowEmptySearch)
 
+  const filterOptions = useMemo(
+    () => summarizeCourseFilterOptions(searchResults, selectedPhase),
+    [searchResults, selectedPhase]
+  )
+  const filteredSearchResults = useMemo(
+    () =>
+      filterSearchCourses(searchResults, {
+        properties: selectedProperties,
+        category: selectedLocalCategory,
+        phase: selectedPhase,
+      }),
+    [searchResults, selectedProperties, selectedLocalCategory, selectedPhase]
+  )
+  const hasActiveLocalFilter = selectedProperties.length > 0 || Boolean(selectedLocalCategory)
+
+  const handleResetLocalFilters = () => {
+    setSelectedProperties([])
+    setSelectedLocalCategory('')
+    setVisibleResultCount(80)
+  }
+
+  const handleTogglePropertyFilter = (value) => {
+    setSelectedProperties((prev) => togglePropertyFilterSelection(prev, value))
+    setVisibleResultCount(80)
+  }
+
+  const handleLocalCategoryFilterChange = (value) => {
+    setSelectedLocalCategory(value)
+    setVisibleResultCount(80)
+  }
+
   const handlePhaseChange = (nextPhase) => {
     userChangedPhaseRef.current = true
     selectedPhaseRef.current = nextPhase
     setSelectedPhase(nextPhase)
+    selectedServerCategoryRef.current = ''
+    setSelectedServerCategory('')
+    setServerCategories([])
+    setSelectedProperties([])
+    setSelectedLocalCategory('')
+    fetchPhaseCategories(nextPhase)
     if (scheduleSourceRef.current !== 'schedule') {
       fetchSelectedSchedule(scheduleSourceRef.current, nextPhase, true)
     }
@@ -664,7 +768,7 @@ export function CourseGrabView({ onRequireLogin }) {
       setSearchResults([])
       setHoveredCourse(null)
       setVisibleResultCount(80)
-      runSearch(nextPhase, '', { autoTriggered: true })
+      runSearch(nextPhase, '', { autoTriggered: true, categoryCodeOverride: '' })
     } else {
       searchReqSeqRef.current += 1
       setSearching(false)
@@ -672,6 +776,30 @@ export function CourseGrabView({ onRequireLogin }) {
       setSearchMsg('')
       setHoveredCourse(null)
       setVisibleResultCount(80)
+    }
+  }
+
+  const handleServerCategoryChange = (nextCode) => {
+    const cleanCode = String(nextCode || '').trim()
+    selectedServerCategoryRef.current = cleanCode
+    setSelectedServerCategory(cleanCode)
+    setSelectedProperties([])
+    setSelectedLocalCategory('')
+    setHoveredCourse(null)
+    setVisibleResultCount(80)
+    if (cleanCode) {
+      runSearch(selectedPhaseRef.current, keywordRef.current, {
+        autoTriggered: false,
+        categoryCodeOverride: cleanCode,
+      })
+      return
+    }
+    // 切回「全部课程类别」：可留空浏览的阶段或关键词非空时自动刷新，自由选课空词时不发空请求
+    if (canPhaseBrowseAll(phasesRef.current, selectedPhaseRef.current) || keywordRef.current.trim()) {
+      runSearch(selectedPhaseRef.current, keywordRef.current, {
+        autoTriggered: true,
+        categoryCodeOverride: '',
+      })
     }
   }
 
@@ -712,7 +840,9 @@ export function CourseGrabView({ onRequireLogin }) {
           schedule: course.schedule || '',
           credit: course.credit || 0,
           campus: course.campus || '',
-          courseCategory: course.courseCategory || '',
+          courseCategory: resolveCourseCategory(course),
+          courseCategoryCode: course.courseCategoryCode || '',
+          courseProperty: resolveCourseProperty(course, selectedPhaseRef.current),
           restriction: course.restriction || '',
           schedules: course.schedules || [],
           raw: course.raw || {},
@@ -1040,8 +1170,32 @@ export function CourseGrabView({ onRequireLogin }) {
                 onClick={handleSearch}
                 disabled={searching}
               >
-                {searching ? '检索中...' : (canBrowseAll && !keyword.trim() ? '浏览全部' : '检索课程')}
+                {searching ? '检索中...' : (canBrowseAll && !keyword.trim() && !selectedServerCategory ? '浏览全部' : '检索课程')}
               </button>
+            </div>
+
+            <div className="scu-grab-cat-row">
+              <span className="scu-grab-cat-label">课程类别</span>
+              <select
+                className="scu-select scu-grab-cat-select"
+                value={selectedServerCategory}
+                onChange={(e) => handleServerCategoryChange(e.target.value)}
+                disabled={categoriesLoading && serverCategories.length === 0}
+                title={
+                  serverCategories.length > 0
+                    ? '选择教务官方课程类别直接按类别检索（切换立即触发）'
+                    : (categoriesLoading ? '正在从教务选课页读取课程类别...' : '当前选课页未返回可选类别列表（可能非开放期或旧后端未重启），仍可检索后使用结果筛选')
+                }
+              >
+                <option value="">
+                  {categoriesLoading && serverCategories.length === 0 ? '加载课程类别中...' : '全部课程类别'}
+                </option>
+                {serverCategories.map((cat) => (
+                  <option key={cat.code} value={cat.code}>
+                    {cat.name}
+                  </option>
+                ))}
+              </select>
             </div>
 
             <div
@@ -1073,7 +1227,7 @@ export function CourseGrabView({ onRequireLogin }) {
                 <span>切换组别自动获取全部课程</span>
               </label>
               <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-tertiary, var(--scu-text-sub))' }}>
-                {canBrowseAll ? '当前组别可留空直接浏览全部' : '自由选课需输入关键词检索'}
+                {canBrowseAll ? '当前组别可留空直接浏览全部' : '自由选课可输入关键词或选类别'}
               </span>
             </div>
 
@@ -1166,7 +1320,11 @@ export function CourseGrabView({ onRequireLogin }) {
             <div className="scu-grab-panel-head">
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, overflow: 'hidden' }}>
                 <span className="scu-section-title" style={{ margin: 0, flexShrink: 0 }}>检索结果</span>
-                <span className="scu-badge scu-num" style={{ flexShrink: 0 }}>{searchResults.length} 门</span>
+                <span className="scu-badge scu-num" style={{ flexShrink: 0 }}>
+                  {hasActiveLocalFilter
+                    ? `${filteredSearchResults.length}/${searchResults.length} 门`
+                    : `${searchResults.length} 门`}
+                </span>
                 <span className="scu-grab-clamp-1" style={{ fontSize: 11, color: 'var(--scu-text-sub)' }}>
                   悬停可在右侧课表预览冲突
                 </span>
@@ -1180,6 +1338,8 @@ export function CourseGrabView({ onRequireLogin }) {
                     setSearchResults([])
                     setSearchMsg('')
                     setHoveredCourse(null)
+                    setSelectedProperties([])
+                    setSelectedLocalCategory('')
                     setVisibleResultCount(80)
                   }}
                 >
@@ -1187,6 +1347,59 @@ export function CourseGrabView({ onRequireLogin }) {
                 </button>
               )}
             </div>
+
+            {searchResults.length > 0 && (
+              <div className="scu-grab-filter-bar" aria-label="课程属性与课程类别筛选">
+                <div className="scu-grab-filter-chips">
+                  <button
+                    type="button"
+                    className={`scu-grab-filter-chip${selectedProperties.length === 0 ? ' is-active' : ''}`}
+                    onClick={() => handleTogglePropertyFilter('')}
+                  >
+                    全部 <span className="scu-num">{searchResults.length}</span>
+                  </button>
+                  {filterOptions.propertyOptions.map((opt) => {
+                    const active = selectedProperties.includes(opt.value)
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        className={`scu-grab-filter-chip${active ? ' is-active' : ''}`}
+                        aria-pressed={active}
+                        onClick={() => handleTogglePropertyFilter(opt.value)}
+                      >
+                        {opt.label} <span className="scu-num">{opt.count}</span>
+                      </button>
+                    )
+                  })}
+                </div>
+                <div className="scu-grab-filter-right">
+                  <select
+                    className="scu-select scu-grab-filter-select"
+                    value={selectedLocalCategory}
+                    onChange={(e) => handleLocalCategoryFilterChange(e.target.value)}
+                    aria-label="按课程类别筛选结果"
+                  >
+                    <option value="">全部类别 ({searchResults.length})</option>
+                    {filterOptions.categoryOptions.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label} ({opt.count})
+                      </option>
+                    ))}
+                  </select>
+                  {hasActiveLocalFilter && (
+                    <button
+                      type="button"
+                      className="scu-btn scu-btn--ghost scu-btn--sm"
+                      style={{ height: 26, padding: '0 7px', fontSize: 11, flexShrink: 0 }}
+                      onClick={handleResetLocalFilters}
+                    >
+                      重置
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
 
             <div className="scu-grab-panel-body">
               {searchResults.length === 0 ? (
@@ -1207,12 +1420,37 @@ export function CourseGrabView({ onRequireLogin }) {
                   {searchMsg || (
                     canBrowseAll
                       ? `当前为「${currentPhaseMeta?.name || ''}」，可留空直接点击“浏览全部”（或勾选上方自动获取）查看该组别全部课程；悬停任意课程即可在右侧课表预览冲突。`
-                      : '输入课程名称或课程号并点击“检索课程”，结果将固定显示在此区域；悬停任意课程即可在右侧课表预览冲突。'
+                      : '输入课程名称/课程号，或选择上方「课程类别」直接检索；悬停任意课程即可在右侧课表预览冲突。'
                   )}
+                </div>
+              ) : filteredSearchResults.length === 0 ? (
+                <div
+                  style={{
+                    height: '100%',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: 10,
+                    textAlign: 'center',
+                    padding: '24px 18px',
+                    fontSize: 12,
+                    color: 'var(--scu-text-sub)',
+                    boxSizing: 'border-box',
+                  }}
+                >
+                  <span>当前属性/类别筛选条件下无匹配课程（共检索到 {searchResults.length} 门）</span>
+                  <button
+                    type="button"
+                    className="scu-btn scu-btn--sm"
+                    onClick={handleResetLocalFilters}
+                  >
+                    清除筛选
+                  </button>
                 </div>
               ) : (
                 <div className="scu-list">
-                  {searchResults.slice(0, visibleResultCount).map((c) => {
+                  {filteredSearchResults.slice(0, visibleResultCount).map((c) => {
                     const alreadyQueued = queuedKcIds.has(c.kcId)
                     const conflict = searchConflictMap.get(c.kcId)
                     const isHovered = hoveredCourse?.kcId === c.kcId || pinnedCourse?.kcId === c.kcId
@@ -1220,6 +1458,9 @@ export function CourseGrabView({ onRequireLogin }) {
                     const cCampus = getCourseCampus(c)
                     const campusMeta = getCampusBadgeMeta(cCampus, primaryCampus)
                     const fullLoc = getCourseFullLocation(c)
+                    const cProp = resolveCourseProperty(c, selectedPhase)
+                    const cPropBadgeClass = getCoursePropertyBadgeClass(cProp)
+                    const cCat = resolveCourseCategory(c)
                     const conflictTooltip = conflict?.hasConflict
                       ? conflict.conflicts
                           .map((x) => `与《${x.existingCourse?.name || '已选课'}》第${x.overlapStart}-${x.overlapEnd}节冲突`)
@@ -1239,6 +1480,22 @@ export function CourseGrabView({ onRequireLogin }) {
                             <span className="scu-num" style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-secondary, var(--scu-text-sub))' }}>
                               {c.displayId}
                             </span>
+                            {cProp && (
+                              <span
+                                className={`scu-badge ${cPropBadgeClass}`}
+                                title={`课程属性：${cProp}`}
+                              >
+                                {cProp}
+                              </span>
+                            )}
+                            {cCat && (
+                              <span
+                                className="scu-badge scu-grab-cat-badge"
+                                title={`课程类别：${cCat}`}
+                              >
+                                {cCat}
+                              </span>
+                            )}
                             {campusMeta && (
                               <span
                                 className={`scu-badge ${campusMeta.badgeClass}`}
@@ -1317,7 +1574,7 @@ export function CourseGrabView({ onRequireLogin }) {
                       </div>
                     )
                   })}
-                  {searchResults.length > visibleResultCount && (
+                  {filteredSearchResults.length > visibleResultCount && (
                     <div
                       style={{
                         display: 'flex',
@@ -1333,12 +1590,12 @@ export function CourseGrabView({ onRequireLogin }) {
                         className="scu-btn scu-btn--sm"
                         onClick={() => setVisibleResultCount((prev) => prev + 80)}
                       >
-                        加载更多 (+80)（剩余 {searchResults.length - visibleResultCount} 门）
+                        加载更多 (+80)（剩余 {filteredSearchResults.length - visibleResultCount} 门）
                       </button>
                       <button
                         type="button"
                         className="scu-btn scu-btn--ghost scu-btn--sm"
-                        onClick={() => setVisibleResultCount(searchResults.length)}
+                        onClick={() => setVisibleResultCount(filteredSearchResults.length)}
                       >
                         全部展开
                       </button>
@@ -1421,6 +1678,9 @@ export function CourseGrabView({ onRequireLogin }) {
                   const tCampus = getCourseCampus(t.course)
                   const tCampusMeta = getCampusBadgeMeta(tCampus, primaryCampus)
                   const tFullLoc = getCourseFullLocation(t.course)
+                  const tProp = resolveCourseProperty(t.course)
+                  const tPropBadgeClass = getCoursePropertyBadgeClass(tProp)
+                  const tCat = resolveCourseCategory(t.course)
                   const groupSelectTitle = isSelfSuccess
                     ? '已抢中课程不可修改选课组'
                     : isGroupLocked
@@ -1462,6 +1722,22 @@ export function CourseGrabView({ onRequireLogin }) {
                             <span className="scu-num" style={{ fontSize: 11, color: 'var(--dsw-alias-label-secondary, var(--scu-text-sub))' }}>
                               {t.course?.displayId}
                             </span>
+                            {tProp && (
+                              <span
+                                className={`scu-badge ${tPropBadgeClass}`}
+                                title={`课程属性：${tProp}`}
+                              >
+                                {tProp}
+                              </span>
+                            )}
+                            {tCat && (
+                              <span
+                                className="scu-badge scu-grab-cat-badge"
+                                title={`课程类别：${tCat}`}
+                              >
+                                {tCat}
+                              </span>
+                            )}
                             <select
                               className={`scu-group-pill scu-num${gid > 0 ? ` scu-group-pill--${toneIdx}` : ''}${isGroupLocked ? ' is-locked' : ''}`}
                               value={String(gid)}
