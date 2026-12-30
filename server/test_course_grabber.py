@@ -23,6 +23,7 @@ from course_grabber import (
     CourseItem,
     GrabOutcomeKind,
     GrabStatus,
+    PHASE_META,
     _looks_like_course_code,
 )
 
@@ -1378,6 +1379,216 @@ class TestCourseGrabber(unittest.TestCase):
             self.assertEqual(ts.error_category, "NETWORK_OR_TIMEOUT")
             self.assertIn("连续检索异常 3 次", ts.last_message)
             self.assertFalse(gm3.is_running)
+
+    def test_18_phase_official_names_and_non_free_search(self):
+        # 1) 校验官方阶段顺序、命名、dealType、listKey、needMajorId 与 allowEmptySearch
+        self.assertEqual(
+            [
+                (
+                    k,
+                    v["name"],
+                    v["dealType"],
+                    v["listKey"],
+                    v["needMajorId"],
+                    v["allowEmptySearch"],
+                )
+                for k, v in PHASE_META.items()
+            ],
+            [
+                ("plan", "方案选课", "2", "rwfalist", True, True),
+                ("depart", "系任选课", "4", "rwXirxkZlList", True, True),
+                ("school", "校任选课", "3", "rwXarxkZlList", True, True),
+                ("free", "自由选课", "5", "rwRxkZlList", False, False),
+            ],
+        )
+
+        # 2) FastAPI 路由端到端校验 GET /api/grab/phases 与免关键词 GET /api/grab/search
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        import routers.grab as grab_router
+
+        app = FastAPI()
+        app.include_router(grab_router.router)
+        tc = TestClient(app)
+
+        with tempfile.TemporaryDirectory(prefix="scu_phases_") as ptmp:
+            pgm = CourseGrabberManager(ptmp)
+            with mock.patch.object(grab_router, "grabber_manager", pgm):
+                resp = tc.get("/api/grab/phases")
+                self.assertEqual(resp.status_code, 200)
+                body = resp.json()
+                self.assertEqual(body["currentPhase"], "free")
+                self.assertEqual(
+                    [(p["id"], p["name"], p["allowEmptySearch"]) for p in body["phases"]],
+                    [
+                        ("plan", "方案选课", True),
+                        ("depart", "系任选课", True),
+                        ("school", "校任选课", True),
+                        ("free", "自由选课", False),
+                    ],
+                )
+
+            # 3) depart 阶段缺 major_id 时自动探测 fajhh，并携带 Referer 与 fajhh 请求 departCourse/courseList
+            captured_posts = []
+
+            def on_get(url, **kwargs):
+                return _DummyResp(text="<html></html>")
+
+            def on_post(url, data=None, headers=None, **kwargs):
+                captured_posts.append((url, dict(data or {}), dict(headers or {})))
+                if "departCourse/courseList" in url:
+                    return _DummyResp(json_data={
+                        "rwXirxkZlList": [
+                            {
+                                "kch": "202201010",
+                                "kxh": "01",
+                                "kcm": "量子光学",
+                                "skjs": "张老师",
+                                "bkskyl": 5,
+                                "bkskrl": 60,
+                                "zxjxjhh": "2026-2027-2-1",
+                            },
+                            {
+                                "kch": "202201020",
+                                "kxh": "01",
+                                "kcm": "固体物理",
+                                "skjs": "赵老师",
+                                "bkskyl": 3,
+                                "bkskrl": 50,
+                                "zxjxjhh": "2026-2027-2-1",
+                            },
+                        ]
+                    })
+                if "schoolCourse/courseList" in url:
+                    return _DummyResp(json_data={
+                        "rwXarxkZlList": [{
+                            "kch": "901002010",
+                            "kxh": "02",
+                            "kcm": "普通心理学",
+                            "skjs": "李老师",
+                            "bkskyl": 10,
+                            "bkskrl": 120,
+                            "zxjxjhh": "2026-2027-2-1",
+                        }]
+                    })
+                if "planCourse/courseList" in url:
+                    return _DummyResp(json_data={
+                        "rwfalist": [{
+                            "kch": "202103010",
+                            "kxh": "01",
+                            "kcm": "理论力学",
+                            "skjs": "王老师",
+                            "bkskyl": 2,
+                            "bkskrl": 80,
+                            "zxjxjhh": "2026-2027-2-1",
+                        }]
+                    })
+                return _DummyResp(json_data={})
+
+            sess = _DummySession(on_get, on_post)
+            pgm.config.major_id = ""
+            with mock.patch.object(pgm, "fetch_major_id", return_value="9182") as m_fetch:
+                depart_hits = pgm.search_courses(sess, "量子", phase="depart")
+                m_fetch.assert_called_once()
+                self.assertEqual(m_fetch.call_args.kwargs.get("phase"), "depart")
+            self.assertEqual(len(depart_hits), 1)
+            self.assertEqual(depart_hits[0].name, "量子光学")
+            dep_url, dep_data, dep_headers = captured_posts[0]
+            self.assertIn("departCourse/courseList", dep_url)
+            self.assertEqual(dep_data.get("fajhh"), "9182")
+            self.assertIn("departCourse/index", dep_headers.get("Referer", ""))
+
+            # 4) school 阶段携带 fajhh 并解析 rwXarxkZlList（若无 fajhh 也能优雅降级）
+            pgm.config.major_id = "9182"
+            school_hits = pgm.search_courses(sess, "心理学", phase="school")
+            self.assertEqual(len(school_hits), 1)
+            self.assertEqual(school_hits[0].name, "普通心理学")
+            sch_url, sch_data, sch_headers = captured_posts[1]
+            self.assertIn("schoolCourse/courseList", sch_url)
+            self.assertEqual(sch_data.get("fajhh"), "9182")
+            self.assertIn("schoolCourse/index", sch_headers.get("Referer", ""))
+
+            pgm.config.major_id = ""
+            with mock.patch.object(pgm, "fetch_major_id", return_value=None):
+                school_fallback_hits = pgm.search_courses(sess, "", phase="school")
+            self.assertEqual(len(school_fallback_hits), 1)
+            self.assertNotIn("fajhh", captured_posts[2][1])
+            self.assertEqual(captured_posts[2][1].get("kch"), "")
+            self.assertEqual(captured_posts[2][1].get("kcm"), "")
+
+            # 5) plan / depart 空关键词可拉取全部课程，且 kch/kcm 为空、携带 fajhh
+            pgm.config.major_id = "9182"
+            plan_all = pgm.search_courses(sess, "", phase="plan")
+            self.assertEqual([c.name for c in plan_all], ["理论力学"])
+            self.assertIn("planCourse/courseList", captured_posts[3][0])
+            self.assertEqual(captured_posts[3][1].get("kch"), "")
+            self.assertEqual(captured_posts[3][1].get("kcm"), "")
+            self.assertEqual(captured_posts[3][1].get("fajhh"), "9182")
+            self.assertIn("planCourse/index", captured_posts[3][2].get("Referer", ""))
+
+            depart_all = pgm.search_courses(sess, "   ", phase="depart")
+            self.assertEqual([c.name for c in depart_all], ["量子光学", "固体物理"])
+            self.assertEqual(captured_posts[4][1].get("kch"), "")
+            self.assertEqual(captured_posts[4][1].get("kcm"), "")
+            self.assertEqual(captured_posts[4][1].get("fajhh"), "9182")
+
+            # 6) free 阶段空关键词直接返回空列表且不发送网络请求
+            before_cnt = len(captured_posts)
+            self.assertEqual(pgm.search_courses(sess, "", phase="free"), [])
+            self.assertEqual(len(captured_posts), before_cnt)
+
+            # 7) FastAPI 路由校验省略/空 keyword 行为
+            dummy_client = _DummyUrpClient(sess)
+            with mock.patch.object(grab_router, "grabber_manager", pgm), \
+                 mock.patch.object(grab_router.state, "ensure_authenticated", return_value=None), \
+                 mock.patch.object(grab_router.state, "client", dummy_client):
+                r_plan = tc.get("/api/grab/search?phase=plan")
+                self.assertEqual(r_plan.status_code, 200)
+                self.assertEqual(r_plan.json()["count"], 1)
+                self.assertEqual(r_plan.json()["courses"][0]["name"], "理论力学")
+
+                r_depart = tc.get("/api/grab/search?keyword=&phase=depart")
+                self.assertEqual(r_depart.status_code, 200)
+                self.assertEqual(r_depart.json()["count"], 2)
+
+                r_free = tc.get("/api/grab/search?keyword=&phase=free")
+                self.assertEqual(r_free.status_code, 200)
+                self.assertEqual(r_free.json()["count"], 0)
+                self.assertEqual(r_free.json()["courses"], [])
+
+            # 8) 非 free 阶段预热对应 indexUrl（60s 内同一阶段仅一次）且兜底键扫描排除 yxkclist
+            warm_gets = []
+
+            def on_get_warm(url, params=None, **kwargs):
+                warm_gets.append((url, dict(params or {})))
+                return _DummyResp(text="<html></html>")
+
+            def on_post_custom(url, data=None, headers=None, **kwargs):
+                if "departCourse/courseList" in url:
+                    return _DummyResp(json_data={
+                        "yxkclist": [{"kch": "999999999", "kcm": "已选课程不应混入"}],
+                        "rwCustomXkList": [{
+                            "kch": "202309010",
+                            "kxh": "01",
+                            "kcm": "统计物理",
+                            "skjs": "陈老师",
+                            "bkskyl": 4,
+                            "bkskrl": 40,
+                            "zxjxjhh": "2026-2027-2-1",
+                        }],
+                    })
+                return _DummyResp(json_data={})
+
+            gm_warm = CourseGrabberManager(ptmp)
+            gm_warm.config.major_id = "9182"
+            sess_warm = _DummySession(on_get_warm, on_post_custom)
+            hits1 = gm_warm.search_courses(sess_warm, "", phase="depart")
+            hits2 = gm_warm.search_courses(sess_warm, "", phase="depart")
+            self.assertEqual([c.name for c in hits1], ["统计物理"])
+            self.assertEqual([c.name for c in hits2], ["统计物理"])
+            depart_index_gets = [g for g in warm_gets if "departCourse/index" in g[0]]
+            self.assertEqual(len(depart_index_gets), 1)
+            self.assertEqual(depart_index_gets[0][1].get("fajhh"), "9182")
 
 
 if __name__ == "__main__":

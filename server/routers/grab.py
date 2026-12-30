@@ -105,19 +105,21 @@ def get_major_id_api(refresh: bool = Query(default=False, description="是否重
 
 @router.get("/api/grab/search")
 def search_courses_api(
-    keyword: str = Query(..., description="课程名称或课程号"),
-    phase: str = Query(default="free", description="选课阶段 (free, plan, depart, school)"),
+    keyword: str = Query(default="", description="课程名称或课程号（方案/系任/校任选课支持留空浏览全部课程）"),
+    phase: str = Query(default="free", description="选课阶段 (plan, depart, school, free)"),
     majorId: Optional[str] = Query(default=None, description="自定义方案计划号"),
 ):
-    """按关键词检索课程列表（含课余量、教师、排课时间、校区、容量等）"""
+    """按关键词检索课程列表（方案/系任/校任选课支持留空浏览全部课程）"""
     state.ensure_authenticated()
-    if not keyword.strip():
-        return {"courses": [], "count": 0}
+    meta = PHASE_META.get(phase, PHASE_META["free"])
+    clean_kw = (keyword or "").strip()
+    if not clean_kw and not meta.get("allowEmptySearch", False):
+        return {"success": True, "keyword": "", "phase": phase, "count": 0, "courses": []}
     try:
         fajhh = majorId.strip() if majorId else (grabber_manager.config.major_id or "")
         courses = grabber_manager.search_courses(
             session=state.client.session,
-            keyword=keyword,
+            keyword=clean_kw,
             phase=phase,
             major_id=fajhh,
         )
@@ -145,7 +147,7 @@ def search_courses_api(
         ]
         return {
             "success": True,
-            "keyword": keyword,
+            "keyword": clean_kw,
             "phase": phase,
             "count": len(data),
             "courses": data,

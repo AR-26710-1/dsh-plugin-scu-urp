@@ -1472,7 +1472,7 @@ export const SCU_CSS_TEXT = `
 
 .scu-grab-search-row {
   display: grid;
-  grid-template-columns: 148px minmax(0, 1fr) 88px;
+  grid-template-columns: 116px minmax(0, 1fr) 88px;
   gap: 8px;
   align-items: center;
 }

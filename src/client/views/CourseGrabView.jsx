@@ -30,6 +30,14 @@ import {
   getGroupToneIndex,
   summarizeGrabGroups,
 } from '../grabGroups.js'
+import {
+  OFFICIAL_GRAB_PHASES,
+  normalizeGrabPhases,
+  getGrabPhaseMeta,
+  canPhaseBrowseAll,
+  readAutoLoadPhasePref,
+  writeAutoLoadPhasePref,
+} from '../grabPhases.js'
 
 const TASK_STATUS_META = {
   WAITING: { label: '待抢', badgeClass: 'scu-badge--blue' },
@@ -101,14 +109,11 @@ function parseScheduledTarget(raw) {
 export function CourseGrabView({ onRequireLogin }) {
   const { toast } = useToast()
 
-  const [phases, setPhases] = useState([
-    { id: 'free', name: '自由选课(补退选)' },
-    { id: 'plan', name: '培养方案选课' },
-    { id: 'depart', name: '院系课程' },
-    { id: 'school', name: '校级公选课' },
-  ])
+  const [phases, setPhases] = useState(OFFICIAL_GRAB_PHASES)
   const [selectedPhase, setSelectedPhase] = useState('free')
   const [keyword, setKeyword] = useState('')
+  const [autoLoadOnPhaseSwitch, setAutoLoadOnPhaseSwitch] = useState(() => readAutoLoadPhasePref())
+  const [visibleResultCount, setVisibleResultCount] = useState(80)
   const [searching, setSearching] = useState(false)
   const [searchResults, setSearchResults] = useState([])
   const [searchMsg, setSearchMsg] = useState('')
@@ -168,6 +173,39 @@ export function CourseGrabView({ onRequireLogin }) {
   const queueInFlightRef = useRef(false)
   const queueBackoffRef = useRef(0)
 
+  const selectedPhaseRef = useRef(selectedPhase)
+  const phasesRef = useRef(phases)
+  const keywordRef = useRef(keyword)
+  const autoLoadOnPhaseSwitchRef = useRef(autoLoadOnPhaseSwitch)
+  const scheduleSourceRef = useRef(scheduleSource)
+  const onRequireLoginRef = useRef(onRequireLogin)
+  const userChangedPhaseRef = useRef(false)
+  const userChangedSourceRef = useRef(false)
+  const phaseSyncSeqRef = useRef(0)
+  const backendSupportsEmptySearchRef = useRef(true)
+
+  onRequireLoginRef.current = onRequireLogin
+
+  useEffect(() => {
+    selectedPhaseRef.current = selectedPhase
+  }, [selectedPhase])
+
+  useEffect(() => {
+    phasesRef.current = phases
+  }, [phases])
+
+  useEffect(() => {
+    keywordRef.current = keyword
+  }, [keyword])
+
+  useEffect(() => {
+    autoLoadOnPhaseSwitchRef.current = autoLoadOnPhaseSwitch
+  }, [autoLoadOnPhaseSwitch])
+
+  useEffect(() => {
+    scheduleSourceRef.current = scheduleSource
+  }, [scheduleSource])
+
   useEffect(() => {
     isRunningRef.current = isRunning
   }, [isRunning])
@@ -179,8 +217,8 @@ export function CourseGrabView({ onRequireLogin }) {
   const fetchSelectedSchedule = useCallback(
     async (sourceOverride, phaseOverride, silent = false) => {
       const seq = ++selectedReqSeqRef.current
-      const src = sourceOverride || scheduleSource
-      const ph = phaseOverride || selectedPhase
+      const src = sourceOverride ?? scheduleSourceRef.current
+      const ph = phaseOverride ?? selectedPhaseRef.current
       if (!silent) setSelectedLoading(true)
       setSelectedError('')
       try {
@@ -188,7 +226,7 @@ export function CourseGrabView({ onRequireLogin }) {
           `/api/grab/selected?phase=${encodeURIComponent(ph)}&source=${encodeURIComponent(src)}`
         )
         if (seq !== selectedReqSeqRef.current) return
-        if (resp.status === 401) return onRequireLogin()
+        if (resp.status === 401) return onRequireLoginRef.current?.()
         const d = await safeReadJson(resp, {})
         if (seq !== selectedReqSeqRef.current) return
         if (!resp.ok) throw new Error(d.detail || d.message || '获取选课结果失败')
@@ -206,7 +244,7 @@ export function CourseGrabView({ onRequireLogin }) {
         if (!silent && seq === selectedReqSeqRef.current) setSelectedLoading(false)
       }
     },
-    [scheduleSource, selectedPhase, onRequireLogin]
+    []
   )
 
   const refreshQueueAndStatus = useCallback(async () => {
@@ -265,6 +303,65 @@ export function CourseGrabView({ onRequireLogin }) {
     return okAny
   }, [fetchSelectedSchedule])
 
+  const runSearch = useCallback(async (phaseOverride, keywordOverride, { autoTriggered = false } = {}) => {
+    const ph = phaseOverride ?? selectedPhaseRef.current
+    const kw = String(keywordOverride ?? keywordRef.current ?? '').trim()
+    const phaseMeta = getGrabPhaseMeta(phasesRef.current, ph)
+    const allowEmpty = Boolean(phaseMeta?.allowEmptySearch)
+
+    if (!kw && !allowEmpty) {
+      if (!autoTriggered) {
+        toast.warning('自由选课请先输入课程名称或课程号')
+      }
+      return
+    }
+
+    const seq = ++searchReqSeqRef.current
+    setSearching(true)
+    setSearchMsg(autoTriggered ? `正在尝试获取${phaseMeta?.name || '该组别'}全部课程...` : '')
+    try {
+      const resp = await apiFetch(`/api/grab/search?keyword=${encodeURIComponent(kw)}&phase=${encodeURIComponent(ph)}`)
+      if (seq !== searchReqSeqRef.current) return
+      if (resp.status === 401) {
+        if (autoTriggered) {
+          setSearchResults([])
+          setSearchMsg('请先登录教务系统后再浏览该组别课程')
+          return
+        }
+        return onRequireLoginRef.current?.()
+      }
+      const d = await safeReadJson(resp, {})
+      if (seq !== searchReqSeqRef.current) return
+      if (!resp.ok) throw new Error(d.detail || d.message || '检索课程失败')
+      const list = Array.isArray(d.courses) ? d.courses : []
+      setSearchResults(list)
+      setVisibleResultCount(80)
+      if (!list.length) {
+        if (!kw && !backendSupportsEmptySearchRef.current) {
+          setSearchMsg('检测到本地后端服务仍是旧版本（暂不支持留空浏览全部），请重启后台服务或重新打开应用后再试')
+        } else {
+          setSearchMsg(
+            kw
+              ? '未匹配到符合条件的课程，可尝试更换选课组别或关键词'
+              : `${phaseMeta?.name || '该组别'}下暂未获取到可选课程（可能当前非选课开放期或该组别暂无课程）`
+          )
+        }
+      } else {
+        setSearchMsg('')
+      }
+    } catch (e) {
+      if (seq === searchReqSeqRef.current) {
+        const msg = e?.message || '检索课程失败'
+        setSearchMsg(msg)
+        if (!autoTriggered) {
+          toast.error(msg)
+        }
+      }
+    } finally {
+      if (seq === searchReqSeqRef.current) setSearching(false)
+    }
+  }, [toast])
+
   useEffect(() => {
     let cancelled = false
     async function init() {
@@ -274,14 +371,14 @@ export function CourseGrabView({ onRequireLogin }) {
         apiFetch('/api/grab/scheduled').catch(() => null),
       ])
       if (cancelled) return
-      let initPhase = 'free'
+      const initPhase = selectedPhaseRef.current || 'free'
       if (pResp?.ok) {
         const pd = await safeReadJson(pResp, {})
-        if (Array.isArray(pd.phases) && pd.phases.length) setPhases(pd.phases)
-        if (pd.currentPhase || pd.current_phase) {
-          initPhase = pd.currentPhase || pd.current_phase
-          setSelectedPhase(initPhase)
-        }
+        backendSupportsEmptySearchRef.current = Array.isArray(pd.phases)
+          && pd.phases.some((p) => p && Object.prototype.hasOwnProperty.call(p, 'allowEmptySearch'))
+        const normalized = normalizeGrabPhases(pd.phases)
+        phasesRef.current = normalized
+        setPhases(normalized)
       }
       let loadedMajorId = ''
       if (cResp?.ok) {
@@ -312,14 +409,23 @@ export function CourseGrabView({ onRequireLogin }) {
           if (sd.scheduledTime) setScheduledTime(sd.scheduledTime)
         }
       }
+      const initSource = userChangedSourceRef.current ? scheduleSourceRef.current : 'auto'
       await Promise.all([
         refreshQueueAndStatus(),
-        fetchSelectedSchedule('auto', initPhase, false),
+        fetchSelectedSchedule(initSource, initPhase, false),
       ])
+      if (
+        !cancelled
+        && canPhaseBrowseAll(phasesRef.current, initPhase)
+        && autoLoadOnPhaseSwitchRef.current
+        && !keywordRef.current.trim()
+      ) {
+        runSearch(initPhase, '', { autoTriggered: true })
+      }
     }
     init()
     return () => { cancelled = true }
-  }, [refreshQueueAndStatus]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
   // 优先使用短时效 SSE Ticket 建立日志流；异常时指数退避降级轮询并定期自动尝试回升 SSE
   useEffect(() => {
@@ -538,45 +644,51 @@ export function CourseGrabView({ onRequireLogin }) {
     return map
   }, [searchResults, selectedData])
 
+  const currentPhaseMeta = useMemo(() => getGrabPhaseMeta(phases, selectedPhase), [phases, selectedPhase])
+  const canBrowseAll = Boolean(currentPhaseMeta?.allowEmptySearch)
+
   const handlePhaseChange = (nextPhase) => {
+    userChangedPhaseRef.current = true
+    selectedPhaseRef.current = nextPhase
     setSelectedPhase(nextPhase)
-    if (scheduleSource !== 'schedule') {
-      fetchSelectedSchedule(scheduleSource, nextPhase, true)
+    if (scheduleSourceRef.current !== 'schedule') {
+      fetchSelectedSchedule(scheduleSourceRef.current, nextPhase, true)
+    }
+    if (canPhaseBrowseAll(phasesRef.current, nextPhase) && autoLoadOnPhaseSwitchRef.current) {
+      keywordRef.current = ''
+      setKeyword('')
+      setSearchResults([])
+      setHoveredCourse(null)
+      setVisibleResultCount(80)
+      runSearch(nextPhase, '', { autoTriggered: true })
+    } else {
+      searchReqSeqRef.current += 1
+      setSearching(false)
+      setSearchResults([])
+      setSearchMsg('')
+      setHoveredCourse(null)
+      setVisibleResultCount(80)
+    }
+  }
+
+  const handleToggleAutoLoad = (checked) => {
+    autoLoadOnPhaseSwitchRef.current = checked
+    setAutoLoadOnPhaseSwitch(checked)
+    writeAutoLoadPhasePref(checked)
+    if (checked && canPhaseBrowseAll(phasesRef.current, selectedPhaseRef.current) && searchResults.length === 0 && !searching) {
+      runSearch(selectedPhaseRef.current, keywordRef.current, { autoTriggered: true })
     }
   }
 
   const handleChangeDataSource = (nextSource) => {
+    userChangedSourceRef.current = true
+    scheduleSourceRef.current = nextSource
     setScheduleSource(nextSource)
-    fetchSelectedSchedule(nextSource, selectedPhase, false)
+    fetchSelectedSchedule(nextSource, selectedPhaseRef.current, false)
   }
 
-  const handleSearch = async () => {
-    const kw = keyword.trim()
-    if (!kw) {
-      toast.warning('请输入课程名称或课程号')
-      return
-    }
-    const seq = ++searchReqSeqRef.current
-    setSearching(true)
-    setSearchMsg('')
-    try {
-      const resp = await apiFetch(`/api/grab/search?keyword=${encodeURIComponent(kw)}&phase=${encodeURIComponent(selectedPhase)}`)
-      if (seq !== searchReqSeqRef.current) return
-      if (resp.status === 401) return onRequireLogin()
-      const d = await safeReadJson(resp, {})
-      if (seq !== searchReqSeqRef.current) return
-      if (!resp.ok) throw new Error(d.detail || d.message || '检索课程失败')
-      const list = Array.isArray(d.courses) ? d.courses : []
-      setSearchResults(list)
-      if (!list.length) setSearchMsg('未匹配到符合条件的课程，可尝试更换选课批次或关键词')
-    } catch (e) {
-      if (seq === searchReqSeqRef.current) {
-        setSearchMsg(e.message)
-        toast.error(e.message || '检索课程失败')
-      }
-    } finally {
-      if (seq === searchReqSeqRef.current) setSearching(false)
-    }
+  const handleSearch = () => {
+    runSearch(selectedPhaseRef.current, keywordRef.current, { autoTriggered: false })
   }
 
   const handleAddTask = async (course) => {
@@ -728,7 +840,7 @@ export function CourseGrabView({ onRequireLogin }) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          phase: selectedPhase,
+          phase: selectedPhaseRef.current,
           sleepTime,
           sleepJitter,
           maxFailures,
@@ -775,6 +887,17 @@ export function CourseGrabView({ onRequireLogin }) {
     }
     setActionLoading(true)
     try {
+      await apiFetch('/api/grab/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          phase: selectedPhaseRef.current,
+          sleepTime,
+          sleepJitter,
+          maxFailures,
+          ignoreSeatsLimit,
+        }),
+      })
       const resp = await apiFetch('/api/grab/scheduled', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -897,9 +1020,12 @@ export function CourseGrabView({ onRequireLogin }) {
                 <input
                   className="scu-input"
                   style={{ paddingLeft: 32, width: '100%' }}
-                  placeholder="输入课程名称或课程号检索..."
+                  placeholder={canBrowseAll ? `留空浏览全部${currentPhaseMeta?.name || ''}，或输入课名/课号筛选...` : '输入课程名称或课程号检索...'}
                   value={keyword}
-                  onChange={(e) => setKeyword(e.target.value)}
+                  onChange={(e) => {
+                    keywordRef.current = e.target.value
+                    setKeyword(e.target.value)
+                  }}
                   onKeyDown={(e) => { if (e.key === 'Enter') handleSearch() }}
                 />
               </div>
@@ -910,8 +1036,41 @@ export function CourseGrabView({ onRequireLogin }) {
                 onClick={handleSearch}
                 disabled={searching}
               >
-                {searching ? '检索中...' : '检索课程'}
+                {searching ? '检索中...' : (canBrowseAll && !keyword.trim() ? '浏览全部' : '检索课程')}
               </button>
+            </div>
+
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+                flexWrap: 'wrap',
+                fontSize: 11.5,
+                color: 'var(--dsw-alias-label-secondary, var(--scu-text-sub))',
+              }}
+            >
+              <label
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  cursor: 'pointer',
+                  userSelect: 'none',
+                }}
+                title="开启后，切换到「方案选课 / 系任选课 / 校任选课」时会自动清空关键词并尝试获取该组别下的全部课程"
+              >
+                <input
+                  type="checkbox"
+                  checked={autoLoadOnPhaseSwitch}
+                  onChange={(e) => handleToggleAutoLoad(e.target.checked)}
+                />
+                <span>切换组别自动获取全部课程</span>
+              </label>
+              <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-tertiary, var(--scu-text-sub))' }}>
+                {canBrowseAll ? '当前组别可留空直接浏览全部' : '自由选课需输入关键词检索'}
+              </span>
             </div>
 
             <div className="scu-grab-subtools">
@@ -1017,6 +1176,7 @@ export function CourseGrabView({ onRequireLogin }) {
                     setSearchResults([])
                     setSearchMsg('')
                     setHoveredCourse(null)
+                    setVisibleResultCount(80)
                   }}
                 >
                   <XIcon size={12} /> 清空结果
@@ -1040,11 +1200,15 @@ export function CourseGrabView({ onRequireLogin }) {
                     lineHeight: 1.6,
                   }}
                 >
-                  {searchMsg || '输入课程名称或课程号并点击“检索课程”，结果将固定显示在此区域；悬停任意课程即可在右侧课表预览冲突。'}
+                  {searchMsg || (
+                    canBrowseAll
+                      ? `当前为「${currentPhaseMeta?.name || ''}」，可留空直接点击“浏览全部”（或勾选上方自动获取）查看该组别全部课程；悬停任意课程即可在右侧课表预览冲突。`
+                      : '输入课程名称或课程号并点击“检索课程”，结果将固定显示在此区域；悬停任意课程即可在右侧课表预览冲突。'
+                  )}
                 </div>
               ) : (
                 <div className="scu-list">
-                  {searchResults.map((c) => {
+                  {searchResults.slice(0, visibleResultCount).map((c) => {
                     const alreadyQueued = queuedKcIds.has(c.kcId)
                     const conflict = searchConflictMap.get(c.kcId)
                     const isHovered = hoveredCourse?.kcId === c.kcId || pinnedCourse?.kcId === c.kcId
@@ -1149,6 +1313,33 @@ export function CourseGrabView({ onRequireLogin }) {
                       </div>
                     )
                   })}
+                  {searchResults.length > visibleResultCount && (
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: 8,
+                        padding: '10px 12px',
+                        borderTop: '1px solid var(--scu-border-subtle)',
+                      }}
+                    >
+                      <button
+                        type="button"
+                        className="scu-btn scu-btn--sm"
+                        onClick={() => setVisibleResultCount((prev) => prev + 80)}
+                      >
+                        加载更多 (+80)（剩余 {searchResults.length - visibleResultCount} 门）
+                      </button>
+                      <button
+                        type="button"
+                        className="scu-btn scu-btn--ghost scu-btn--sm"
+                        onClick={() => setVisibleResultCount(searchResults.length)}
+                      >
+                        全部展开
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
             </div>

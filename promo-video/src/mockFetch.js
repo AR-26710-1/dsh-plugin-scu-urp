@@ -277,10 +277,10 @@ export function installMockFetch() {
       return jsonResp({
         currentPhase: 'free',
         phases: [
-          { id: 'free', name: '自由选课(补退选)' },
-          { id: 'plan', name: '培养方案选课' },
-          { id: 'depart', name: '院系课程' },
-          { id: 'school', name: '校级公选课' },
+          { id: 'plan', name: '方案选课', allowEmptySearch: true },
+          { id: 'depart', name: '系任选课', allowEmptySearch: true },
+          { id: 'school', name: '校任选课', allowEmptySearch: true },
+          { id: 'free', name: '自由选课', allowEmptySearch: false },
         ],
       })
     }

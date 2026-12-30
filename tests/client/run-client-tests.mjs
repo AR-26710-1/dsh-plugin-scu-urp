@@ -54,6 +54,11 @@ try {
       entryPoints: [path.join(repoRoot, 'src', 'client', 'grabGroups.js')],
       outfile: path.join(tmpDir, 'grabGroups.mjs'),
     }),
+    esbuild.build({
+      ...common,
+      entryPoints: [path.join(repoRoot, 'src', 'client', 'grabPhases.js')],
+      outfile: path.join(tmpDir, 'grabPhases.mjs'),
+    }),
   ])
 
   const testFiles = fs

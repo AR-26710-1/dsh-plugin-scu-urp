@@ -1,7 +1,7 @@
 """
 四川大学教务系统 (URP) 课程检索与智能抢课后端核心引擎
 整合自 SCU-CourseGrabber 核心业务逻辑，为 DeepSeek Harness 插件提供：
-- 全阶段选课支持 (培养方案选课 / 校级公选 / 院系选课 / 自由选课)
+- 全阶段选课支持 (方案选课 / 系任选课 / 校任选课 / 自由选课)
 - 动态安全 Token 提取与 ddddocr 本地验证码识别
 - 课程名 Unicode 十进制逗号拼接编码
 - 提交结果二次核实防误报机制 (verify_enrollment)
@@ -80,41 +80,45 @@ HTTP_HEADERS = {
 }
 
 PHASE_META = {
-    "free": {
-        "id": "free",
-        "name": "自由选课(补退选)",
-        "dealType": "5",
-        "indexUrl": f"{BASE_URL}/student/courseSelect/freeCourse/index",
-        "url": FREE_COURSE_SELECT_URL,
-        "listKey": "rwRxkZlList",
-        "needMajorId": False,
-    },
     "plan": {
         "id": "plan",
-        "name": "培养方案选课",
+        "name": "方案选课",
         "dealType": "2",
         "indexUrl": f"{BASE_URL}/student/courseSelect/planCourse/index",
         "url": PLAN_COURSE_SELECT_URL,
         "listKey": "rwfalist",
         "needMajorId": True,
+        "allowEmptySearch": True,
     },
     "depart": {
         "id": "depart",
-        "name": "院系课程",
+        "name": "系任选课",
         "dealType": "4",
         "indexUrl": f"{BASE_URL}/student/courseSelect/departCourse/index",
         "url": DEPART_COURSE_SELECT_URL,
         "listKey": "rwXirxkZlList",
         "needMajorId": True,
+        "allowEmptySearch": True,
     },
     "school": {
         "id": "school",
-        "name": "校级公选课",
+        "name": "校任选课",
         "dealType": "3",
         "indexUrl": f"{BASE_URL}/student/courseSelect/schoolCourse/index",
         "url": SCHOOL_COURSE_SELECT_URL,
         "listKey": "rwXarxkZlList",
+        "needMajorId": True,
+        "allowEmptySearch": True,
+    },
+    "free": {
+        "id": "free",
+        "name": "自由选课",
+        "dealType": "5",
+        "indexUrl": f"{BASE_URL}/student/courseSelect/freeCourse/index",
+        "url": FREE_COURSE_SELECT_URL,
+        "listKey": "rwRxkZlList",
         "needMajorId": False,
+        "allowEmptySearch": False,
     },
 }
 
@@ -774,6 +778,7 @@ class CourseGrabberManager:
         # OCR 引擎实例缓存与选课入口预热记录（键绑定 session id + JSESSIONID，重登后自动失效）
         self._ocr = None
         self._select_page_warm_at: Dict[Tuple[int, str], float] = {}
+        self._phase_index_warm_at: Dict[Tuple[int, str, str], float] = {}
 
         self._load_config()
         self._load_tasks()
@@ -1160,6 +1165,18 @@ class CourseGrabberManager:
         key = _session_warm_key(session)
         return (time.monotonic() - self._select_page_warm_at.get(key, 0.0)) <= ttl_seconds
 
+    def _mark_phase_warm(self, session: requests.Session, phase: str) -> None:
+        base_key = _session_warm_key(session)
+        key = (base_key[0], base_key[1], str(phase or ""))
+        if len(self._phase_index_warm_at) > 32:
+            self._phase_index_warm_at.clear()
+        self._phase_index_warm_at[key] = time.monotonic()
+
+    def _is_phase_warm(self, session: requests.Session, phase: str, ttl_seconds: float = 60.0) -> bool:
+        base_key = _session_warm_key(session)
+        key = (base_key[0], base_key[1], str(phase or ""))
+        return (time.monotonic() - self._phase_index_warm_at.get(key, 0.0)) <= ttl_seconds
+
     def extract_token_from_page(self, session: requests.Session, phase: str = "") -> str:
         """从选课主页（或指定阶段页）抓取 32 位动态 security tokenValue"""
         if phase and phase in PHASE_META:
@@ -1296,22 +1313,27 @@ class CourseGrabberManager:
     ) -> List[CourseItem]:
         """
         按关键词、选课批次和专业号检索可用课程
-        支持纯数字及含字母的课程号 (kch，如 888007010A43) 精准检索，以及课程名称 (kcm) 模糊搜索
+        支持纯数字及含字母的课程号 (kch，如 888007010A43) 精准检索、课程名称 (kcm) 模糊搜索，
+        以及在方案选课 / 系任选课 / 校任选课下留空浏览全部可选课程。
         """
-        clean_kw = keyword.strip()
-        if not clean_kw:
+        clean_kw = (keyword or "").strip()
+        meta = PHASE_META.get(phase, PHASE_META["free"])
+        if not clean_kw and not meta.get("allowEmptySearch", False):
             return []
 
-        meta = PHASE_META.get(phase, PHASE_META["free"])
         fajhh = major_id.strip() or self.config.major_id or ""
+        if meta["needMajorId"] and not fajhh:
+            detected = self.fetch_major_id(session, auto_save=True, phase=phase)
+            if detected:
+                fajhh = detected
         compact_kw = clean_kw.replace(" ", "")
-        is_course_code = bool(force_course_id) or _looks_like_course_code(clean_kw)
+        is_course_code = bool(clean_kw) and (bool(force_course_id) or _looks_like_course_code(clean_kw))
 
         # 构造查询载荷
         payload = {
             "kkxsh": "",
             "kch": compact_kw if is_course_code else "",
-            "kcm": "" if is_course_code else clean_kw,
+            "kcm": "" if (not clean_kw or is_course_code) else clean_kw,
             "skjs": "",
             "kclbdm": "",
             "xq": "0",
@@ -1328,8 +1350,31 @@ class CourseGrabberManager:
             except Exception:
                 pass
 
+        # 非 free 阶段额外预热对应阶段入口页以初始化服务端上下文，并顺手补全 fajhh
+        if phase != "free" and meta.get("indexUrl") and not self._is_phase_warm(session, phase, 60.0):
+            try:
+                idx_params = {"fajhh": fajhh} if fajhh else None
+                idx_resp = session.get(
+                    meta["indexUrl"],
+                    params=idx_params,
+                    headers={**HTTP_HEADERS, "Referer": COURSE_SELECT_URL},
+                    timeout=(3.05, 10.0),
+                )
+                self._mark_phase_warm(session, phase)
+                if not fajhh:
+                    detected_fajhh = self._extract_fajhh_from_html(getattr(idx_resp, "text", "") or "")
+                    if detected_fajhh:
+                        fajhh = detected_fajhh
+                        payload["fajhh"] = fajhh
+                        if detected_fajhh != self.config.major_id:
+                            self.config.major_id = detected_fajhh
+                            self.save_config()
+            except Exception:
+                pass
+
+        req_headers = {**HTTP_HEADERS, "Referer": meta.get("indexUrl") or COURSE_SELECT_URL}
         try:
-            resp = session.post(meta["url"], data=payload, headers=HTTP_HEADERS, timeout=(3.05, 15.0))
+            resp = session.post(meta["url"], data=payload, headers=req_headers, timeout=(3.05, 15.0))
         except Exception as e:
             raise RuntimeError(f"请求课程列表网络异常: {e}")
 
@@ -1347,16 +1392,40 @@ class CourseGrabberManager:
         except Exception:
             raise RuntimeError("课程列表响应格式异常，非合法的 JSON 数据")
 
-        list_key = meta["listKey"]
-        raw_list = data.get(list_key, []) if isinstance(data, dict) else []
-        if isinstance(raw_list, str):
-            try:
-                raw_list = json.loads(raw_list)
-            except Exception:
-                raw_list = []
+        def _extract_list(val: Any) -> List[Any]:
+            if isinstance(val, str):
+                stripped = val.strip()
+                if not stripped:
+                    return []
+                try:
+                    val = json.loads(stripped)
+                except Exception:
+                    return []
+            return val if isinstance(val, list) else []
 
-        if not isinstance(raw_list, list):
-            raw_list = []
+        list_key = meta["listKey"]
+        raw_list: List[Any] = []
+        if isinstance(data, dict):
+            raw_list = _extract_list(data.get(list_key))
+            if not raw_list:
+                for fallback_key in ("rwfalist", "rwXirxkZlList", "rwXarxkZlList", "rwRxkZlList"):
+                    if fallback_key == list_key:
+                        continue
+                    candidate = _extract_list(data.get(fallback_key))
+                    if candidate:
+                        raw_list = candidate
+                        break
+            if not raw_list:
+                ignored_keys = {"yxkclist", "kchlist", "kylmap"}
+                for k, v in data.items():
+                    if str(k).strip().lower() in ignored_keys:
+                        continue
+                    candidate = _extract_list(v)
+                    if candidate and isinstance(candidate[0], dict):
+                        first = candidate[0]
+                        if any(fk in first for fk in ("kch", "KCH", "kcm", "KCM", "courseNum")):
+                            raw_list = candidate
+                            break
 
         raw_items = [CourseItem.from_raw(item) for item in raw_list if isinstance(item, dict)]
 
@@ -1404,7 +1473,7 @@ class CourseGrabberManager:
                     ex.credit = c.credit
 
         # 如果是按关键词模糊搜，且接口返回全量时做本地双重过滤
-        if not is_course_code:
+        if clean_kw and not is_course_code:
             kw_low = clean_kw.lower()
             results = [
                 c for c in results
