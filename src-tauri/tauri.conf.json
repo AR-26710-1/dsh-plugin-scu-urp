@@ -21,7 +21,8 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self' tauri: http://tauri.localhost https://tauri.localhost; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://open.weixin.qq.com https://mp.weixin.qq.com https://imgwfw.scu.edu.cn; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost tauri: http://tauri.localhost https://tauri.localhost http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+      "csp": "default-src 'self' tauri: http://tauri.localhost https://tauri.localhost; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://open.weixin.qq.com https://mp.weixin.qq.com https://imgwfw.scu.edu.cn; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost tauri: http://tauri.localhost https://tauri.localhost http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+      "dangerousDisableAssetCspModification": ["style-src"]
     }
   },
   "bundle": {

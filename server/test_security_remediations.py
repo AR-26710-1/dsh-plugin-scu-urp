@@ -9,8 +9,11 @@ Issue #606 安全整改专项自动化回归测试脚本（已全面隔离凭据
 6. /api/login 与 /api/auth/login 的 use_saved 后台委托登录参数支持
 7. CORS 预检严格收紧（仅放行受信任本地/Webview 来源，且 allow_credentials=False）
 8. 全局异常敏感片段脱敏（token=/password=/secret=/ticket=/Bearer/cli_/tkt_ 及主密钥明文）
+9. Tauri 桌面端 CSP 与静态样式外链回归校验（防 style-src nonce 覆盖 'unsafe-inline' 导致全站样式失效）
 """
+import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -335,6 +338,68 @@ class TestSecurityRemediations(unittest.TestCase):
         self.assertNotIn("MySecretPass123", detail_503)
         self.assertNotIn("abc987", detail_503)
         self.assertNotIn("tkt_1234567890abcdef1234", detail_503)
+
+    def test_09_tauri_csp_and_dist_web_external_base_css(self):
+        """测试 9: Tauri CSP 配置防 style-src 自动 nonce 破坏全站样式，且 dist-web/index.html 零内联 <style>"""
+        repo_root = SERVER_DIR.parent
+        tauri_conf_path = repo_root / "src-tauri" / "tauri.conf.json"
+        self.assertTrue(tauri_conf_path.is_file(), f"缺少 Tauri 配置文件: {tauri_conf_path}")
+
+        tauri_conf = json.loads(tauri_conf_path.read_text(encoding="utf-8"))
+        security = tauri_conf.get("app", {}).get("security", {})
+        csp = security.get("csp", "")
+        self.assertIsInstance(csp, str)
+
+        # 按指令拆分 CSP，避免不同指令之间误匹配
+        directives = {}
+        for part in csp.split(";"):
+            part = part.strip()
+            if not part:
+                continue
+            tokens = part.split()
+            directives[tokens[0].lower()] = tokens[1:]
+
+        # a) 校验 script-src 严格保持 'self'（不含 'unsafe-inline' / 'unsafe-eval'），style-src 含 'self' 'unsafe-inline'
+        self.assertIn("script-src", directives, "CSP 必须显式配置 script-src")
+        script_src = directives["script-src"]
+        self.assertIn("'self'", script_src)
+        self.assertNotIn("'unsafe-inline'", script_src)
+        self.assertNotIn("'unsafe-eval'", script_src)
+        self.assertIn("script-src 'self'", csp)
+
+        self.assertIn("style-src", directives, "CSP 必须显式配置 style-src")
+        style_src = directives["style-src"]
+        self.assertIn("'self'", style_src)
+        self.assertIn("'unsafe-inline'", style_src)
+        self.assertIn("style-src 'self' 'unsafe-inline'", csp)
+
+        # b) 校验 dangerousDisableAssetCspModification 仅豁免 style-src，绝不豁免 script-src
+        disabled_csp_mod = security.get("dangerousDisableAssetCspModification")
+        self.assertIsInstance(
+            disabled_csp_mod,
+            list,
+            "app.security.dangerousDisableAssetCspModification 必须为列表",
+        )
+        self.assertIn("style-src", disabled_csp_mod)
+        self.assertNotIn("script-src", disabled_csp_mod)
+
+        # c) 校验 dist-web/index.html 不含内联 <style 标签，正确外链 ./base.css 与 ./app.js，且 base.css 非空
+        dist_web_dir = repo_root / "dist-web"
+        index_html_path = dist_web_dir / "index.html"
+        base_css_path = dist_web_dir / "base.css"
+
+        self.assertTrue(index_html_path.is_file(), f"缺少构建产物: {index_html_path}")
+        index_html = index_html_path.read_text(encoding="utf-8")
+        self.assertIsNone(
+            re.search(r"<style\b", index_html, re.IGNORECASE),
+            "dist-web/index.html 不得包含内联 <style> 标签（会触发 Tauri style-src nonce 注入）",
+        )
+        self.assertIn("./base.css", index_html)
+        self.assertIn("./app.js", index_html)
+
+        self.assertTrue(base_css_path.is_file(), f"缺少外链基础样式文件: {base_css_path}")
+        base_css = base_css_path.read_text(encoding="utf-8").strip()
+        self.assertTrue(len(base_css) > 0, "dist-web/base.css 必须非空")
 
 
 if __name__ == "__main__":

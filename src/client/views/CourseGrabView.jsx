@@ -48,6 +48,7 @@ const TASK_STATUS_META = {
 }
 
 const ERROR_CATEGORY_LABELS = {
+  ACCOUNT_SUBMIT_LIMITED: '账号已被限制提交选课',
   TIME_CONFLICT: '时间冲突',
   RESTRICTION_MISMATCH: '选课限制不符',
   ALREADY_ENROLLED: '已选/已修',
@@ -68,6 +69,9 @@ const LOG_LEVEL_COLOR = {
 
 function getTaskStatusMeta(task) {
   const key = String(task?.status || '').toUpperCase()
+  if (key === 'FAILED' && task?.errorCategory === 'ACCOUNT_SUBMIT_LIMITED') {
+    return { label: '账号限流急停', badgeClass: 'scu-badge--red' }
+  }
   if (key === 'CANCELLED' && task?.groupCompleted) {
     return { label: '同组已中', badgeClass: 'scu-badge--green' }
   }
@@ -1481,8 +1485,12 @@ export function CourseGrabView({ onRequireLogin }) {
                               </span>
                             )}
                             <span className={`scu-badge ${statusMeta.badgeClass}`}>{statusMeta.label}</span>
-                            {t.autoCancelled && catLabel && (
-                              <span className="scu-badge scu-badge--amber">{catLabel}</span>
+                            {(t.autoCancelled || t.errorCategory === 'ACCOUNT_SUBMIT_LIMITED') && catLabel && (
+                              <span
+                                className={`scu-badge ${t.errorCategory === 'ACCOUNT_SUBMIT_LIMITED' ? 'scu-badge--red' : 'scu-badge--amber'}`}
+                              >
+                                {catLabel}
+                              </span>
                             )}
                           </div>
                           {(t.course?.schedule || tFullLoc) && (
@@ -1502,7 +1510,7 @@ export function CourseGrabView({ onRequireLogin }) {
                             className="scu-num"
                             style={{
                               fontSize: 11,
-                              color: t.autoCancelled
+                              color: (t.autoCancelled || t.errorCategory === 'ACCOUNT_SUBMIT_LIMITED')
                                 ? 'var(--dsw-alias-state-error-primary, var(--scu-red))'
                                 : t.groupCompleted
                                   ? 'var(--dsw-alias-state-success-primary, var(--scu-green))'
@@ -1657,9 +1665,23 @@ export function CourseGrabView({ onRequireLogin }) {
 
       <Modal open={showSettings} onClose={() => setShowSettings(false)} title="抢课并发与策略参数">
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div
+            style={{
+              padding: '9px 12px',
+              borderRadius: 'var(--scu-radius-md)',
+              border: '1px solid var(--scu-border-subtle)',
+              background: 'var(--scu-surface-sub)',
+              fontSize: 12,
+              lineHeight: 1.5,
+              color: 'var(--dsw-alias-label-secondary, var(--scu-text-sub))',
+            }}
+          >
+            <strong style={{ color: 'var(--dsw-alias-label-primary, var(--scu-text))' }}>防风控保护已默认启用：</strong>
+            系统已内置验证码拟人停顿、连错指数退避、上下文复用与「限制提交选课」全局急停保护，不建议将轮询基础间隔设为低于 1.5s。
+          </div>
           <div>
             <label style={{ display: 'block', fontSize: 12, marginBottom: 6, color: 'var(--dsw-alias-label-secondary, var(--scu-text-sub))' }}>
-              轮询基础间隔（秒，建议 ≥ 1.0 以避免触发教务限流）
+              轮询基础间隔（秒，不建议低于 1.5s 以避免触发教务限流）
             </label>
             <input
               type="number"

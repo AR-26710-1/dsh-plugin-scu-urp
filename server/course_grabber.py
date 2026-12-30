@@ -150,6 +150,7 @@ class GrabOutcomeKind(str, Enum):
 
 
 ERROR_CATEGORY_LABELS: Dict[str, str] = {
+    "ACCOUNT_SUBMIT_LIMITED": "账号已被限制提交选课",
     "TIME_CONFLICT": "上课时间冲突",
     "RESTRICTION_MISMATCH": "选课限制不符",
     "ALREADY_ENROLLED": "课程已选/已修",
@@ -159,6 +160,19 @@ ERROR_CATEGORY_LABELS: Dict[str, str] = {
     "CAPTCHA_OR_TOKEN": "验证码或Token校验异常",
     "NETWORK_OR_TIMEOUT": "网络或排队异常",
 }
+
+ACCOUNT_SUBMIT_LIMITED_KEYWORDS: Tuple[str, ...] = (
+    "限制提交选课",
+    "已被限制",
+    "提交过于频繁",
+    "操作过于频繁",
+    "选课过于频繁",
+    "频繁提交",
+    "限制选课",
+)
+
+CAPTCHA_SUBMIT_DELAY_RANGE: Tuple[float, float] = (0.65, 1.15)
+SELECT_CONTEXT_TTL_SECONDS: float = 45.0
 
 _DAY_CHAR_MAP: Dict[str, int] = {
     "一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "日": 7, "天": 7,
@@ -744,6 +758,9 @@ def _session_warm_key(session: Any) -> Tuple[int, str]:
 
 class CourseGrabberManager:
     """选课与智能抢课业务管理器（单例）"""
+
+    CAPTCHA_SUBMIT_DELAY_RANGE: Tuple[float, float] = CAPTCHA_SUBMIT_DELAY_RANGE
+    SELECT_CONTEXT_TTL_SECONDS: float = SELECT_CONTEXT_TTL_SECONDS
 
     def __init__(self, data_dir: str):
         self.data_dir = data_dir
@@ -1624,6 +1641,10 @@ class CourseGrabberManager:
 
         low = msg.lower()
 
+        # 0. 账号级提交限制（最高优先级：触发整个抢课引擎全局急停，绝不误归为单课异常）
+        if any(k in msg for k in ACCOUNT_SUBMIT_LIMITED_KEYWORDS):
+            return GrabOutcomeKind.FATAL_STOP, "ACCOUNT_SUBMIT_LIMITED"
+
         # 1. 硬性不可重试校验错误（优先判冲突与限制）
         if (
             "时间冲突" in msg
@@ -2160,6 +2181,28 @@ class CourseGrabberManager:
             f"提交选课参数: phase={phase}, dealType={deal_type}, kcIds={course.kc_id}, fajhh={fajhh or '<empty>'}, sj={sj_val}",
         )
 
+        # 2.5 验证码识别成功后加入拟人短停顿（0.65s ~ 1.15s），避免本地秒级 OCR 触发教务提交风控
+        stop_ev = stop_event or self._active_stop_event
+        if stop_ev.is_set():
+            return GrabAttemptResult(
+                ok=False,
+                message="提交前收到停止信号，已中止本次选课提交",
+                outcome=GrabOutcomeKind.RETRYABLE,
+                error_category="NETWORK_OR_TIMEOUT",
+            )
+        delay_lo, delay_hi = self.CAPTCHA_SUBMIT_DELAY_RANGE
+        if delay_hi > 0 and not _is_sleep_mocked():
+            low_s = max(0.0, float(delay_lo))
+            high_s = max(low_s, float(delay_hi))
+            human_delay = random.uniform(low_s, high_s)
+            if human_delay > 0 and _interruptible_wait(stop_ev, human_delay):
+                return GrabAttemptResult(
+                    ok=False,
+                    message="提交前收到停止信号，已中止本次选课提交",
+                    outcome=GrabOutcomeKind.RETRYABLE,
+                    error_category="NETWORK_OR_TIMEOUT",
+                )
+
         # 3. 提交选课请求
         try:
             submit_resp = session.post(COURSE_SUBMIT_URL, data=post_data, headers=req_headers, timeout=12)
@@ -2198,6 +2241,8 @@ class CourseGrabberManager:
                 accepted_into_queue = True
 
         def _attach_fajhh_hint(msg_text: str, err_cat_val: str) -> str:
+            if err_cat_val == "ACCOUNT_SUBMIT_LIMITED":
+                return msg_text
             if err_cat_val == "COURSE_ABNORMAL" and not fajhh:
                 return f"{msg_text}（提示：当前方案计划号 fajhh 为空，请点击「频率与策略参数」自动探测或确认选课批次）"
             return msg_text
@@ -2277,8 +2322,19 @@ class CourseGrabberManager:
                 new_token=new_token,
             )
 
-        # 6. 提交接口直接返回同步提示（如验证码错误、Token 失效或直接拒绝）
+        # 6. 提交接口直接返回同步提示（如账号限流、验证码错误、Token 失效或直接拒绝）
         direct_msg = parsed_result_str or resp_text
+        outcome, err_cat = self.classify_grab_message(direct_msg)
+        if err_cat == "ACCOUNT_SUBMIT_LIMITED":
+            return GrabAttemptResult(
+                ok=False,
+                message=direct_msg[:180],
+                outcome=GrabOutcomeKind.FATAL_STOP,
+                error_category="ACCOUNT_SUBMIT_LIMITED",
+                raw_result=direct_msg,
+                new_token=new_token,
+            )
+
         if "错误" in direct_msg and "验证码" not in direct_msg and "冲突" not in direct_msg and "限制" not in direct_msg:
             return GrabAttemptResult(
                 ok=False,
@@ -2289,7 +2345,6 @@ class CourseGrabberManager:
                 new_token=new_token,
             )
 
-        outcome, err_cat = self.classify_grab_message(direct_msg)
         if outcome == GrabOutcomeKind.SUCCESS:
             verified, status_msg = self._verify_enrollment_detail(session, course, phase=phase)
             if verified:
@@ -2702,6 +2757,12 @@ class CourseGrabberManager:
         delay = base + random.uniform(-jitter, jitter)
         return max(0.1, delay)
 
+    @staticmethod
+    def compute_captcha_backoff(base_interval: float, consecutive_failures: int) -> float:
+        """计算连续 CAPTCHA_OR_TOKEN 异常的指数退避等待时长（3s -> 6s -> 12s -> 15s 封顶）"""
+        backoff = min(15.0, 3.0 * (2 ** max(0, int(consecutive_failures) - 1)))
+        return max(float(base_interval), backoff)
+
     def start_engine(self, urp_client) -> Tuple[bool, str]:
         """启动后台抢课守护线程（独立运行期 Event + run_gen 代次隔离，根除快速启停双线程互踩）"""
         with self._lock:
@@ -2924,74 +2985,91 @@ class CourseGrabberManager:
 
             consecutive_context_failures = 0
             search_fail_counts: Dict[str, int] = {}
+            cached_token = ""
+            cached_sj = "0_0"
+            cached_referer = ""
+            cached_phase = ""
+            ctx_refreshed_at = 0.0
+            token_consumed = False
+            account_limited_halt = False
 
-            while not run_stop_ev.is_set():
-                # 1. 过滤当前仍在进行中的任务
+            while not run_stop_ev.is_set() and not account_limited_halt:
+                # 1. 过滤当前仍在进行中的任务，并快照当前选课阶段
                 with self._lock:
                     active_tasks = [t for t in self.tasks if t.status == GrabStatus.GRABBING]
+                    current_phase = self.config.phase
 
                 if not active_tasks:
                     self.add_log("SUCCESS", "队列中所有任务均已执行完成或已取消，抢课引擎自动结束")
                     break
 
-                # 2. 检查会话并提取当前阶段动态选课上下文 (token / fajhh / sj / referer)
-                try:
-                    select_ctx = self.extract_select_context(session, phase=self.config.phase)
-                    token = select_ctx["token"]
-                    if not student_id and select_ctx.get("student_id"):
-                        student_id = select_ctx["student_id"]
-                    consecutive_context_failures = 0
-                except Exception as e:
-                    if not urp_client.verify_session_alive():
-                        self.add_log("ERROR", f"拉取选课动态 Token 异常: {e}，检测到教务处会话已失效，正在尝试静默重新登录保活...")
-                        ok = urp_client.keep_alive()
-                        if not ok:
-                            self.add_log("ERROR", "自动重登失败，抢课引擎暂停，请在面板重新登录")
+                # 2. 惰性复用选课上下文：仅首轮/无有效 Token/已被消费/阶段变化/超过 45s 时刷新
+                ctx_ttl = max(0.0, float(self.SELECT_CONTEXT_TTL_SECONDS))
+                need_refresh_ctx = (
+                    not cached_token
+                    or token_consumed
+                    or cached_phase != current_phase
+                    or (time.monotonic() - ctx_refreshed_at) >= ctx_ttl
+                )
+                if need_refresh_ctx:
+                    try:
+                        select_ctx = self.extract_select_context(session, phase=current_phase)
+                        cached_token = select_ctx["token"]
+                        cached_sj = select_ctx.get("sj") or "0_0"
+                        cached_referer = select_ctx.get("referer") or ""
+                        cached_phase = current_phase
+                        ctx_refreshed_at = time.monotonic()
+                        token_consumed = False
+                        if not student_id and select_ctx.get("student_id"):
+                            student_id = select_ctx["student_id"]
+                        consecutive_context_failures = 0
+                    except Exception as e:
+                        if not urp_client.verify_session_alive():
+                            self.add_log("ERROR", f"拉取选课动态 Token 异常: {e}，检测到教务处会话已失效，正在尝试静默重新登录保活...")
+                            ok = urp_client.keep_alive()
+                            if not ok:
+                                self.add_log("ERROR", "自动重登失败，抢课引擎暂停，请在面板重新登录")
+                                break
+                        consecutive_context_failures += 1
+                        max_fail = max(1, int(self.config.max_failures))
+                        if consecutive_context_failures >= max_fail:
+                            with self._lock:
+                                now_ts = time.time()
+                                for t in self.tasks:
+                                    if t.status == GrabStatus.GRABBING:
+                                        t.status = GrabStatus.FAILED
+                                        t.error_category = "CAPTCHA_OR_TOKEN"
+                                        t.auto_cancelled = False
+                                        t.last_message = (
+                                            f"连续 {consecutive_context_failures} 次无法获取选课动态 Token，"
+                                            f"已触发安全熔断停止（可能当前未开放选课或页面异常；最后原因：{e}）"
+                                        )
+                                        t.updated_at = now_ts
+                            self.save_tasks()
+                            self.add_log(
+                                "ERROR",
+                                f"⚠️ 连续 {consecutive_context_failures} 次无法获取选课动态 Token（已达 {max_fail} 次上限），"
+                                f"已触发全局安全熔断并自动停止抢课引擎（可能当前未处于选课开放期）",
+                            )
                             break
-                    consecutive_context_failures += 1
-                    max_fail = max(1, int(self.config.max_failures))
-                    if consecutive_context_failures >= max_fail:
+
                         with self._lock:
                             now_ts = time.time()
                             for t in self.tasks:
                                 if t.status == GrabStatus.GRABBING:
-                                    t.status = GrabStatus.FAILED
                                     t.error_category = "CAPTCHA_OR_TOKEN"
-                                    t.auto_cancelled = False
-                                    t.last_message = (
-                                        f"连续 {consecutive_context_failures} 次无法获取选课动态 Token，"
-                                        f"已触发安全熔断停止（可能当前未开放选课或页面异常；最后原因：{e}）"
-                                    )
+                                    t.last_message = f"拉取选课动态 Token 失败 ({consecutive_context_failures}/{max_fail})：{e}"
                                     t.updated_at = now_ts
-                        self.save_tasks()
                         self.add_log(
                             "ERROR",
-                            f"⚠️ 连续 {consecutive_context_failures} 次无法获取选课动态 Token（已达 {max_fail} 次上限），"
-                            f"已触发全局安全熔断并自动停止抢课引擎（可能当前未处于选课开放期）",
+                            f"拉取选课动态 Token 异常 ({consecutive_context_failures}/{max_fail}): {e}，会话仍有效，稍后重试...",
                         )
-                        break
-
-                    with self._lock:
-                        now_ts = time.time()
-                        for t in self.tasks:
-                            if t.status == GrabStatus.GRABBING:
-                                t.error_category = "CAPTCHA_OR_TOKEN"
-                                t.last_message = f"拉取选课动态 Token 失败 ({consecutive_context_failures}/{max_fail})：{e}"
-                                t.updated_at = now_ts
-                    self.add_log(
-                        "ERROR",
-                        f"拉取选课动态 Token 异常 ({consecutive_context_failures}/{max_fail}): {e}，会话仍有效，稍后重试...",
-                    )
-                    _interruptible_wait(run_stop_ev, self.get_sleep_interval())
-                    continue
+                        _interruptible_wait(run_stop_ev, self.get_sleep_interval())
+                        continue
 
                 # 3. 逐一检查并尝试抢课
-                active_token = token
-                active_sj = select_ctx.get("sj") or "0_0"
-                active_referer = select_ctx.get("referer") or ""
-                token_consumed = False
                 for task in active_tasks:
-                    if run_stop_ev.is_set():
+                    if run_stop_ev.is_set() or account_limited_halt:
                         break
 
                     with self._lock:
@@ -3011,7 +3089,7 @@ class CourseGrabberManager:
                         fresh_list = self.search_courses(
                             session,
                             keyword=search_kw,
-                            phase=self.config.phase,
+                            phase=current_phase,
                             major_id=self.config.major_id,
                             force_course_id=bool(course.course_id),
                         )
@@ -3024,6 +3102,9 @@ class CourseGrabberManager:
                                 if not urp_client.keep_alive():
                                     self.add_log("ERROR", "自动重连失败，抢课引擎暂停")
                                     return
+                                # 重登后旧会话上下文立即失效，确保下次刷新
+                                cached_token = ""
+                                token_consumed = True
                             except Exception:
                                 pass
                         curr_search_fail = search_fail_counts.get(course.kc_id, 0) + 1
@@ -3096,15 +3177,24 @@ class CourseGrabberManager:
                         _interruptible_wait(run_stop_ev, self.get_sleep_interval())
                         continue
 
-                    # 同轮存在多门需要提交的课程时，确保 token 有效刷新
-                    if token_consumed:
+                    # 进入实际提交前：若 Token 已消费、为空、阶段变化或超过 45s 有效期，先自动刷新上下文
+                    ctx_ttl = max(0.0, float(self.SELECT_CONTEXT_TTL_SECONDS))
+                    if (
+                        token_consumed
+                        or not cached_token
+                        or cached_phase != current_phase
+                        or (time.monotonic() - ctx_refreshed_at) >= ctx_ttl
+                    ):
                         try:
-                            refreshed_ctx = self.extract_select_context(session, phase=self.config.phase)
-                            active_token = refreshed_ctx["token"]
+                            refreshed_ctx = self.extract_select_context(session, phase=current_phase)
+                            cached_token = refreshed_ctx["token"]
                             if refreshed_ctx.get("sj"):
-                                active_sj = refreshed_ctx["sj"]
+                                cached_sj = refreshed_ctx["sj"]
                             if refreshed_ctx.get("referer"):
-                                active_referer = refreshed_ctx["referer"]
+                                cached_referer = refreshed_ctx["referer"]
+                            cached_phase = current_phase
+                            ctx_refreshed_at = time.monotonic()
+                            token_consumed = False
                         except Exception as tok_err:
                             max_fail = max(1, int(self.config.max_failures))
                             with self._lock:
@@ -3126,9 +3216,14 @@ class CourseGrabberManager:
                                     "ERROR",
                                     f"⚠️ 《{course.name}》刷新 Token 连续失败达到 {max_fail} 次上限，自动熔断停止: {tok_err}",
                                 )
+                                _interruptible_wait(run_stop_ev, self.get_sleep_interval())
                             else:
-                                self.add_log("WARNING", f"刷新多任务提交 Token 失败 ({curr_fail}/{max_fail}): {tok_err}")
-                            _interruptible_wait(run_stop_ev, self.get_sleep_interval())
+                                backoff_wait = self.compute_captcha_backoff(self.get_sleep_interval(), curr_fail)
+                                self.add_log(
+                                    "WARNING",
+                                    f"刷新多任务提交 Token 失败 ({curr_fail}/{max_fail}): {tok_err}，触发防风控退避等待 {backoff_wait:.1f}s",
+                                )
+                                _interruptible_wait(run_stop_ev, backoff_wait)
                             continue
 
                     # 查询余量或刷新 Token 的网络 I/O 期间队列可能已变更，二次校验任务仍有效且未停止
@@ -3144,17 +3239,22 @@ class CourseGrabberManager:
                     attempt_res = self.attempt_single_grab(
                         session=session,
                         course=matched,
-                        token=active_token,
-                        phase=self.config.phase,
+                        token=cached_token,
+                        phase=current_phase,
                         student_id=student_id,
-                        sj=active_sj,
-                        referer=active_referer,
+                        sj=cached_sj,
+                        referer=cached_referer,
                         stop_event=run_stop_ev,
                     )
                     token_consumed = True
                     if attempt_res.new_token:
-                        active_token = attempt_res.new_token
+                        cached_token = attempt_res.new_token
+                        ctx_refreshed_at = time.monotonic()
                         token_consumed = False
+
+                    wait_sec: Optional[float] = None
+                    need_cancel_peers = False
+                    log_entry: Tuple[str, str] = ("INFO", "")
 
                     with self._lock:
                         is_success = attempt_res.outcome == GrabOutcomeKind.SUCCESS or attempt_res.ok
@@ -3163,9 +3263,27 @@ class CourseGrabberManager:
                         # 若选课已真实成功但中途刚好点击停止导致状态切回 WAITING，绝不吞掉成功结果！
                         if not still_active and not (is_success and still_in_queue and task.status == GrabStatus.WAITING):
                             continue
-                        task.updated_at = time.time()
+                        now_ts = time.time()
+                        task.updated_at = now_ts
 
-                        if is_success:
+                        if attempt_res.error_category == "ACCOUNT_SUBMIT_LIMITED":
+                            task.status = GrabStatus.FAILED
+                            task.auto_cancelled = False
+                            task.error_category = "ACCOUNT_SUBMIT_LIMITED"
+                            task.last_message = (
+                                f"{attempt_res.message}（请暂停自动化抢课，稍后在教务系统网页手动核查或联系学院教务老师处理）"
+                            )
+                            for other in self.tasks:
+                                if other is not task and other.status == GrabStatus.GRABBING:
+                                    other.status = GrabStatus.WAITING
+                                    other.updated_at = now_ts
+                            account_limited_halt = True
+                            log_entry = (
+                                "ERROR",
+                                f"🚨【全局急停】教务系统返回账号级选课提交限制（《{course.name}》{course.display_id}：{attempt_res.message}）！"
+                                "已立即停止整个抢课引擎并暂停队列中其余全部任务，请暂停自动化抢课，稍后在教务系统网页手动核查或联系学院教务老师处理。",
+                            )
+                        elif is_success:
                             self._consecutive_failures[course.kc_id] = 0
                             task.status = GrabStatus.SUCCESS
                             task.error_category = ""
@@ -3180,7 +3298,6 @@ class CourseGrabberManager:
                             task.auto_cancelled = True
                             task.error_category = attempt_res.error_category
                             task.last_message = f"已自动取消抢课（{cat_label}）：{attempt_res.message}"
-                            need_cancel_peers = False
                             log_entry = (
                                 "ERROR",
                                 f"⛔ 《{course.name}》({course.display_id}) 触发不可重试校验错误（{cat_label}），已自动取消抢课：{attempt_res.message}",
@@ -3190,12 +3307,10 @@ class CourseGrabberManager:
                             self._consecutive_failures[course.kc_id] = 0
                             task.error_category = "SEATS_FULL"
                             task.last_message = attempt_res.message
-                            need_cancel_peers = False
                             log_entry = ("WARNING", f"《{course.name}》({course.display_id}) 名额已满，继续蹲守捡漏：{attempt_res.message}")
                         else:
                             task.error_category = attempt_res.error_category
                             task.last_message = attempt_res.message
-                            need_cancel_peers = False
                             curr_fail = self._consecutive_failures.get(course.kc_id, 0) + 1
                             self._consecutive_failures[course.kc_id] = curr_fail
                             if attempt_res.error_category == "CAPTCHA_OR_TOKEN":
@@ -3204,6 +3319,13 @@ class CourseGrabberManager:
                                 task.status = GrabStatus.FAILED
                                 task.last_message = f"连续失败 {curr_fail} 次，已触发安全熔断停止（最后原因：{attempt_res.message}）"
                                 log_entry = ("ERROR", f"⚠️ 《{course.name}》连续失败达到 {self.config.max_failures} 次上限，自动熔断停止")
+                            elif attempt_res.error_category == "CAPTCHA_OR_TOKEN":
+                                wait_sec = self.compute_captcha_backoff(self.get_sleep_interval(), curr_fail)
+                                log_entry = (
+                                    "WARNING",
+                                    f"提交《{course.name}》验证码/Token 异常 ({curr_fail}/{self.config.max_failures})：{attempt_res.message}，"
+                                    f"已触发防风控指数退避，等待 {wait_sec:.1f}s 后重试",
+                                )
                             else:
                                 log_entry = ("ERROR", f"提交《{course.name}》未成功: {attempt_res.message}")
 
@@ -3212,7 +3334,10 @@ class CourseGrabberManager:
                         self._cancel_group_peers(task)
                     self.save_tasks()
 
-                    _interruptible_wait(run_stop_ev, self.get_sleep_interval())
+                    if account_limited_halt:
+                        break
+
+                    _interruptible_wait(run_stop_ev, wait_sec if wait_sec is not None else self.get_sleep_interval())
         except Exception as fatal_err:
             logger.exception("后台抢课线程遭遇未预期异常")
             self.add_log("ERROR", f"抢课引擎遭遇未预期异常并安全停止: {fatal_err}")

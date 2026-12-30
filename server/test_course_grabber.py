@@ -10,6 +10,8 @@ SCU 智能选课与抢课引擎专项自动化回归测试：
 import json
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -19,11 +21,14 @@ if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
 from course_grabber import (
+    CAPTCHA_SUBMIT_DELAY_RANGE,
     CourseGrabberManager,
     CourseItem,
+    ERROR_CATEGORY_LABELS,
     GrabOutcomeKind,
     GrabStatus,
     PHASE_META,
+    SELECT_CONTEXT_TTL_SECONDS,
     _looks_like_course_code,
 )
 
@@ -1589,6 +1594,338 @@ class TestCourseGrabber(unittest.TestCase):
             depart_index_gets = [g for g in warm_gets if "departCourse/index" in g[0]]
             self.assertEqual(len(depart_index_gets), 1)
             self.assertEqual(depart_index_gets[0][1].get("fajhh"), "9182")
+
+    def test_19_classify_account_submit_limited(self):
+        self.assertEqual(ERROR_CATEGORY_LABELS.get("ACCOUNT_SUBMIT_LIMITED"), "账号已被限制提交选课")
+        limited_messages = [
+            "您已被限制提交选课，请联系管理员处理!",
+            "您已被限制提交选课，请联系管理员处理！",
+            "您的账号已被限制选课，请稍后再试",
+            "提交过于频繁，请稍后重试",
+            "操作过于频繁，请稍后再试",
+            "选课过于频繁，系统已临时拦截",
+            "检测到频繁提交请求，已拒绝",
+            "当前账号已被限制选课权限",
+        ]
+        for msg in limited_messages:
+            with self.subTest(msg=msg):
+                kind, cat = CourseGrabberManager.classify_grab_message(msg)
+                self.assertEqual(kind, GrabOutcomeKind.FATAL_STOP)
+                self.assertEqual(cat, "ACCOUNT_SUBMIT_LIMITED")
+
+        # 确认普通“课程异常，请联系管理员处理！”仍归类为单课 COURSE_ABNORMAL，不误伤
+        kind_abn, cat_abn = CourseGrabberManager.classify_grab_message("202276010_01:课程异常，请联系管理员处理！")
+        self.assertEqual(kind_abn, GrabOutcomeKind.FATAL_STOP)
+        self.assertEqual(cat_abn, "COURSE_ABNORMAL")
+
+    def test_20_account_submit_limited_triggers_global_halt_without_fajhh_hint(self):
+        for mode in ("async_query", "sync_submit"):
+            with self.subTest(mode=mode):
+                with tempfile.TemporaryDirectory(prefix=f"scu_limit_{mode}_") as tmpdir:
+                    gm = CourseGrabberManager(tmpdir)
+                    gm.config.sleep_time = 0.01
+                    gm.config.sleep_jitter = 0.0
+                    gm.config.max_failures = 5
+                    gm.config.major_id = ""  # 刻意置空 fajhh，校验绝不误加 fajhh 提示
+
+                    c1 = _make_course(course_id="202276010", seq_no="01", name="限流测试课A", seats_free=5)
+                    c2 = _make_course(course_id="202276020", seq_no="01", name="限流测试课B", seats_free=5)
+                    gm.add_task(c1)
+                    gm.add_task(c2)
+
+                    submit_by_course = {"202276010": 0, "202276020": 0}
+                    limit_msg = "您已被限制提交选课，请联系管理员处理!"
+
+                    def on_get(url, **kwargs):
+                        if "getYzmPic" in url:
+                            return _DummyResp(content=b"fakeimg")
+                        # 刻意不返回 fajhh，保持 fajhh 为空
+                        return _DummyResp(text='<input id="tokenValue" value="12121212121212121212121212121212" />')
+
+                    def on_post(url, data=None, **kwargs):
+                        if "freeCourse/courseList" in url:
+                            kch = (data or {}).get("kch", "")
+                            if kch == "202276010":
+                                return _DummyResp(json_data={
+                                    "rwRxkZlList": [{
+                                        "kch": "202276010", "kxh": "01", "kcm": "限流测试课A",
+                                        "bkskyl": 5, "zxjxjhh": "2026-2027-1-1",
+                                    }]
+                                })
+                            if kch == "202276020":
+                                return _DummyResp(json_data={
+                                    "rwRxkZlList": [{
+                                        "kch": "202276020", "kxh": "01", "kcm": "限流测试课B",
+                                        "bkskyl": 5, "zxjxjhh": "2026-2027-1-1",
+                                    }]
+                                })
+                            return _DummyResp(json_data={"rwRxkZlList": []})
+                        if "checkInputCodeAndSubmit" in url:
+                            kc_ids = str((data or {}).get("kcIds", ""))
+                            for cid in submit_by_course:
+                                if cid in kc_ids:
+                                    submit_by_course[cid] += 1
+                            if mode == "sync_submit":
+                                return _DummyResp(text=limit_msg)
+                            return _DummyResp(text="ok")
+                        if "selectResult/query" in url:
+                            return _DummyResp(json_data={"isFinish": True, "result": [limit_msg]})
+                        return _DummyResp(text="")
+
+                    client = _DummyUrpClient(_DummySession(on_get, on_post))
+                    with mock.patch.object(CourseGrabberManager, "ocr", new_callable=mock.PropertyMock, return_value=_DummyOcr("4321")), \
+                         mock.patch("course_grabber.time.sleep", return_value=None):
+                        ok, _ = gm.start_engine(client)
+                        self.assertTrue(ok)
+                        gm._worker_thread.join(timeout=5)
+
+                    self.assertFalse(gm.is_running)
+                    self.assertEqual(submit_by_course["202276010"], 1)
+                    self.assertEqual(submit_by_course["202276020"], 0)
+
+                    t1 = gm.get_task(c1.kc_id)
+                    t2 = gm.get_task(c2.kc_id)
+                    self.assertEqual(t1.status, GrabStatus.FAILED)
+                    self.assertFalse(t1.auto_cancelled)
+                    self.assertEqual(t1.error_category, "ACCOUNT_SUBMIT_LIMITED")
+                    self.assertIn(limit_msg, t1.last_message)
+                    self.assertIn("请暂停自动化抢课", t1.last_message)
+                    self.assertNotIn("fajhh", t1.last_message)
+                    self.assertNotIn("方案计划号", t1.last_message)
+
+                    self.assertEqual(t2.status, GrabStatus.WAITING)
+                    self.assertEqual(t2.attempts, 0)
+
+                    logs = gm.get_logs(since_id=0)
+                    self.assertTrue(any(l["level"] == "ERROR" and "全局急停" in l["message"] for l in logs))
+
+    def test_21_captcha_or_token_exponential_backoff(self):
+        # 1) 单元校验指数退避阶梯与封顶
+        self.assertEqual(CourseGrabberManager.compute_captcha_backoff(1.0, 1), 3.0)
+        self.assertEqual(CourseGrabberManager.compute_captcha_backoff(1.0, 2), 6.0)
+        self.assertEqual(CourseGrabberManager.compute_captcha_backoff(1.0, 3), 12.0)
+        self.assertEqual(CourseGrabberManager.compute_captcha_backoff(1.0, 4), 15.0)
+        self.assertEqual(CourseGrabberManager.compute_captcha_backoff(1.0, 6), 15.0)
+        self.assertEqual(CourseGrabberManager.compute_captcha_backoff(20.0, 1), 20.0)
+
+        # 2) 端到端校验连续 CAPTCHA_OR_TOKEN 失败触发 3s -> 6s -> 12s 指数退避，第 4 次熔断停止
+        self.gm.config.sleep_time = 0.5
+        self.gm.config.sleep_jitter = 0.0
+        self.gm.config.max_failures = 4
+        course = _make_course(course_id="309001010", seq_no="01", name="退避测试课", seats_free=2)
+        self.gm.add_task(course)
+
+        sleep_calls = []
+
+        def record_sleep(sec):
+            sleep_calls.append(sec)
+
+        def on_get(url, **kwargs):
+            if "getYzmPic" in url:
+                return _DummyResp(content=b"fakeimg")
+            return _DummyResp(text='<input id="tokenValue" value="56565656565656565656565656565656" />')
+
+        def on_post(url, data=None, **kwargs):
+            if "freeCourse/courseList" in url:
+                return _DummyResp(json_data={
+                    "rwRxkZlList": [{
+                        "kch": "309001010", "kxh": "01", "kcm": "退避测试课",
+                        "bkskyl": 2, "zxjxjhh": "2026-2027-1-1",
+                    }]
+                })
+            if "checkInputCodeAndSubmit" in url:
+                return _DummyResp(text="验证码错误")
+            return _DummyResp(text="")
+
+        client = _DummyUrpClient(_DummySession(on_get, on_post))
+        with mock.patch.object(CourseGrabberManager, "ocr", new_callable=mock.PropertyMock, return_value=_DummyOcr("0000")), \
+             mock.patch("course_grabber.time.sleep", side_effect=record_sleep):
+            ok, _ = self.gm.start_engine(client)
+            self.assertTrue(ok)
+            self.gm._worker_thread.join(timeout=5)
+
+        self.assertEqual(self.gm.get_task(course.kc_id).status, GrabStatus.FAILED)
+        # 前 3 次未熔断失败对应 3.0 / 6.0 / 12.0，第 4 次触发熔断按基础间隔 0.5
+        self.assertEqual(sleep_calls[:3], [3.0, 6.0, 12.0])
+        logs_text = "\n".join(x["message"] for x in self.gm.get_logs(since_id=0))
+        self.assertIn("指数退避", logs_text)
+
+    def test_22_lazy_select_context_reuse_during_empty_seat_polling(self):
+        self.assertEqual(SELECT_CONTEXT_TTL_SECONDS, 45.0)
+        course = _make_course(course_id="308001010", seq_no="01", name="纯蹲守复用测试课", seats_free=0)
+        self.gm.add_task(course)
+
+        query_count = {"n": 0}
+        index_gets = {"n": 0}
+        submit_tokens = []
+        tok_seq = iter([
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2",
+        ])
+
+        def on_get(url, **kwargs):
+            if "getYzmPic" in url:
+                return _DummyResp(content=b"fakeimg")
+            if "courseSelect/index" in url:
+                index_gets["n"] += 1
+            tok = next(tok_seq, "ccccccccccccccccccccccccccccccc3")
+            return _DummyResp(text=f'<input id="tokenValue" value="{tok}" />')
+
+        def on_post(url, data=None, **kwargs):
+            if "freeCourse/courseList" in url:
+                query_count["n"] += 1
+                if query_count["n"] >= 4:
+                    self.gm.stop_engine()
+                return _DummyResp(json_data={
+                    "rwRxkZlList": [{
+                        "kch": "308001010", "kxh": "01", "kcm": "纯蹲守复用测试课",
+                        "bkskyl": 0, "zxjxjhh": "2026-2027-1-1",
+                    }]
+                })
+            return _DummyResp(text="")
+
+        client = _DummyUrpClient(_DummySession(on_get, on_post))
+        with mock.patch.object(self.gm, "extract_select_context", wraps=self.gm.extract_select_context) as spy_ctx, \
+             mock.patch("course_grabber.time.sleep", return_value=None):
+            ok, _ = self.gm.start_engine(client)
+            self.assertTrue(ok)
+            self.gm._worker_thread.join(timeout=5)
+            ctx_calls = spy_ctx.call_count
+
+        self.assertGreaterEqual(query_count["n"], 4)
+        # 连续 4 轮纯查余量且在 45s TTL 内，仅首轮调用 1 次 extract_select_context()
+        self.assertEqual(ctx_calls, 1)
+        self.assertEqual(index_gets["n"], 1)
+
+        # 子场景：超过 TTL 后进入实际提交前自动刷新上下文
+        with tempfile.TemporaryDirectory(prefix="scu_ttl_refresh_") as tmp2:
+            gm2 = CourseGrabberManager(tmp2)
+            gm2.config.sleep_time = 0.01
+            gm2.config.sleep_jitter = 0.0
+            c2 = _make_course(course_id="308002010", seq_no="01", name="过期自动刷新课", seats_free=0)
+            gm2.add_task(c2)
+
+            mono_clock = {"t": 1000.0}
+            q2 = {"n": 0}
+            tok_counter = {"n": 0}
+
+            def fake_monotonic():
+                return mono_clock["t"]
+
+            def on_get2(url, **kwargs):
+                if "getYzmPic" in url:
+                    return _DummyResp(content=b"fakeimg")
+                if "courseSelect/index" in url:
+                    tok_counter["n"] += 1
+                tok = f"{tok_counter['n']:032d}"
+                return _DummyResp(text=f'<input id="tokenValue" value="{tok}" />')
+
+            def on_post2(url, data=None, **kwargs):
+                if "freeCourse/courseList" in url:
+                    q2["n"] += 1
+                    if q2["n"] == 1:
+                        # 第 1 轮余量为 0，查完后时间推进 50 秒（超过 45s TTL）
+                        mono_clock["t"] += 50.0
+                        seats = 0
+                    else:
+                        seats = 1
+                    return _DummyResp(json_data={
+                        "rwRxkZlList": [{
+                            "kch": "308002010", "kxh": "01", "kcm": "过期自动刷新课",
+                            "bkskyl": seats, "zxjxjhh": "2026-2027-1-1",
+                        }]
+                    })
+                if "checkInputCodeAndSubmit" in url:
+                    submit_tokens.append((data or {}).get("tokenValue"))
+                    return _DummyResp(text="ok")
+                if "selectResult/query" in url:
+                    return _DummyResp(json_data={"isFinish": True, "result": ["选课成功！"]})
+                return _DummyResp(text="")
+
+            client2 = _DummyUrpClient(_DummySession(on_get2, on_post2))
+            with mock.patch("course_grabber.time.monotonic", side_effect=fake_monotonic), \
+                 mock.patch.object(CourseGrabberManager, "ocr", new_callable=mock.PropertyMock, return_value=_DummyOcr("8888")), \
+                 mock.patch("course_grabber.time.sleep", return_value=None):
+                ok, _ = gm2.start_engine(client2)
+                self.assertTrue(ok)
+                gm2._worker_thread.join(timeout=5)
+
+            self.assertEqual(gm2.get_task(c2.kc_id).status, GrabStatus.SUCCESS)
+            self.assertEqual(len(submit_tokens), 1)
+            # 确认第 2 轮已因 TTL 过期重新刷新并使用了新 Token（而非首轮旧 Token）
+            self.assertNotEqual(submit_tokens[0], f"{1:032d}")
+
+    def test_23_human_captcha_submit_delay_and_interruptible_stop(self):
+        self.assertEqual(CAPTCHA_SUBMIT_DELAY_RANGE, (0.65, 1.15))
+        course = _make_course(course_id="307001010", seq_no="01", name="拟人延迟测试课", seats_free=3)
+
+        # 1) 非 mocked time.sleep 下，启用的拟人停顿真实生效并顺利提交
+        post_calls = {"n": 0}
+
+        def on_get(url, **kwargs):
+            if "getYzmPic" in url:
+                return _DummyResp(content=b"fakeimg")
+            return _DummyResp(text='<input id="tokenValue" value="78787878787878787878787878787878" />')
+
+        def on_post(url, data=None, **kwargs):
+            if "checkInputCodeAndSubmit" in url:
+                post_calls["n"] += 1
+                return _DummyResp(text="ok")
+            if "selectResult/query" in url:
+                return _DummyResp(json_data={"isFinish": True, "result": ["选课成功！"]})
+            return _DummyResp(text="")
+
+        sess = _DummySession(on_get, on_post)
+        self.gm.config.major_id = "9182"
+        with mock.patch.object(CourseGrabberManager, "ocr", new_callable=mock.PropertyMock, return_value=_DummyOcr("ab12")), \
+             mock.patch.object(self.gm, "CAPTCHA_SUBMIT_DELAY_RANGE", (0.08, 0.10)), \
+             mock.patch.object(self.gm, "_poll_select_result", return_value="选课成功！"):
+            t0 = time.monotonic()
+            res = self.gm.attempt_single_grab(
+                session=sess,
+                course=course,
+                token="78787878787878787878787878787878",
+                phase="free",
+                student_id="2024141460001",
+                stop_event=threading.Event(),
+            )
+            elapsed = time.monotonic() - t0
+
+        self.assertTrue(res.ok)
+        self.assertEqual(post_calls["n"], 1)
+        self.assertGreaterEqual(elapsed, 0.07)
+
+        # 2) 等待拟人停顿期间收到 stop_event 信号：及时中断返回，绝不发 POST
+        post_calls_stop = {"n": 0}
+
+        def on_post_forbidden(url, data=None, **kwargs):
+            if "checkInputCodeAndSubmit" in url:
+                post_calls_stop["n"] += 1
+            return _DummyResp(text="ok")
+
+        sess_stop = _DummySession(on_get, on_post_forbidden)
+        stop_ev = threading.Event()
+        stopper = threading.Timer(0.05, stop_ev.set)
+        stopper.start()
+        try:
+            with mock.patch.object(CourseGrabberManager, "ocr", new_callable=mock.PropertyMock, return_value=_DummyOcr("ab12")), \
+                 mock.patch.object(self.gm, "CAPTCHA_SUBMIT_DELAY_RANGE", (0.65, 1.15)):
+                t0 = time.monotonic()
+                res_stop = self.gm.attempt_single_grab(
+                    session=sess_stop,
+                    course=course,
+                    token="78787878787878787878787878787878",
+                    phase="free",
+                    student_id="2024141460001",
+                    stop_event=stop_ev,
+                )
+                elapsed_stop = time.monotonic() - t0
+        finally:
+            stopper.cancel()
+
+        self.assertFalse(res_stop.ok)
+        self.assertEqual(post_calls_stop["n"], 0)
+        self.assertLess(elapsed_stop, 0.45)
 
 
 if __name__ == "__main__":

@@ -10,6 +10,30 @@ const outDir = path.join(rootDir, 'dist-web')
 const outJsFile = path.join(outDir, 'app.js')
 const isWatch = process.argv.includes('--watch')
 
+function buildBaseCssContent() {
+  return `html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+}
+#root {
+  display: flex;
+  flex-direction: column;
+}
+@media (prefers-color-scheme: dark) {
+  html,
+  body {
+    background: #121316;
+    color: #eceef2;
+    color-scheme: dark;
+  }
+}
+`
+}
+
 function buildHtmlContent() {
   return `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -19,28 +43,7 @@ function buildHtmlContent() {
     <title>川大教务助手</title>
     <link rel="icon" type="image/png" href="./icon.png" />
     <link rel="icon" type="image/svg+xml" href="./icon.svg" />
-    <style>
-      html,
-      body,
-      #root {
-        margin: 0;
-        padding: 0;
-        width: 100%;
-        height: 100%;
-      }
-      #root {
-        display: flex;
-        flex-direction: column;
-      }
-      @media (prefers-color-scheme: dark) {
-        html,
-        body {
-          background: #121316;
-          color: #eceef2;
-          color-scheme: dark;
-        }
-      }
-    </style>
+    <link rel="stylesheet" href="./base.css" />
   </head>
   <body>
     <div id="root"></div>
@@ -52,6 +55,7 @@ function buildHtmlContent() {
 
 function prepareStaticAssets() {
   fs.mkdirSync(outDir, { recursive: true })
+  fs.writeFileSync(path.join(outDir, 'base.css'), buildBaseCssContent(), 'utf-8')
   fs.writeFileSync(path.join(outDir, 'index.html'), buildHtmlContent(), 'utf-8')
   const tauriIconPath = path.join(rootDir, 'src-tauri', 'icons', 'icon.png')
   const rootIconPngPath = path.join(rootDir, 'icon.png')
